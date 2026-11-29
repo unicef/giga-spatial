@@ -2,8 +2,8 @@
 Tests for the GEM Global Seismic Hazard Map handler.
 
 Run with:
-    pytest tests/handlers/gshm/test_gshm.py -v
-    pytest tests/handlers/gshm/test_gshm.py -m live -v
+    pytest tests/handlers/test_gshm.py -v
+    pytest tests/handlers/test_gshm.py -m live -v
 """
 
 from __future__ import annotations
