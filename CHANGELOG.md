@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.12.0] - 2026-11-30
+
 ### Added
 
 -   **STORM tropical cyclone wind speeds (`gigaspatial/fetchers/storm.py`)**
