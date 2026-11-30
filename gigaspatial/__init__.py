@@ -24,6 +24,7 @@ __getattr__, __dir__, _exports = attach(
         "gigaspatial.handlers.ghsl": ["GHSLDataHandler"],
         "gigaspatial.handlers.gshm": ["GSHMHandler"],
         "gigaspatial.handlers.google_open_buildings": ["GoogleOpenBuildingsHandler"],
+        "gigaspatial.handlers.google_obt": ["GoogleOBTHandler"],
         "gigaspatial.handlers.microsoft_global_buildings": ["MSBuildingsHandler"],
         "gigaspatial.handlers.google_ms_combined_buildings": [
             "GoogleMSBuildingsHandler"
@@ -111,6 +112,7 @@ if TYPE_CHECKING:
     from gigaspatial.handlers.ghsl import GHSLDataHandler
     from gigaspatial.handlers.gshm import GSHMHandler
     from gigaspatial.handlers.google_open_buildings import GoogleOpenBuildingsHandler
+    from gigaspatial.handlers.google_obt import GoogleOBTHandler
     from gigaspatial.handlers.microsoft_global_buildings import MSBuildingsHandler
     from gigaspatial.handlers.google_ms_combined_buildings import (
         GoogleMSBuildingsHandler,

@@ -37,6 +37,26 @@ Every handler is importable from `gigaspatial`. Its config, downloader, and read
         - load_into_dataframe
         - load_into_geodataframe
 
+## Google OBT building stock
+
+`GoogleOBTHandler` loads WorldPop's Google Open Buildings Temporal grids, release `v1_2_S`, building-presence threshold `T_0_5`. Each file is one country, one year, and one measurement: building count, total perimeter, surface, height variance, or volume, at about 100 m in EPSG:4326. `layer` is required. `year` defaults to 2023 and accepts 2016–2023. A source is a country name or code. `load_data` returns a `TifProcessor`. A country file is already that country, so it is not cropped. Licence: CC BY 4.0. DOI: [10.5258/SOTON/WP00887](https://dx.doi.org/10.5258/SOTON/WP00887).
+
+```python
+from gigaspatial import GoogleOBTHandler
+
+buildings = GoogleOBTHandler(layer="count", year=2023).load_data("RWA")
+```
+
+::: gigaspatial.handlers.google_obt.GoogleOBTHandler
+    options:
+      show_source: false
+      inherited_members: true
+      members:
+        - load_data
+        - download_and_load
+        - ensure_data_available
+        - get_available_data_info
+
 ## Google Open Buildings
 
 ::: gigaspatial.handlers.google_open_buildings.GoogleOpenBuildingsHandler

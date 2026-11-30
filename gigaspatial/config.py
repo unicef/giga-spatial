@@ -148,6 +148,7 @@ class Config(BaseSettings):
     DATA_TYPES: Dict[str, str] = Field(
         default={
             "google_open_buildings": "google_open_buildings",
+            "google_obt": "google_obt",
             "mapbox_image": "mapbox_images",
             "microsoft_global_buildings": "microsoft_global_buildings",
             "google_microsoft_buildings": "google_microsoft_buildings",

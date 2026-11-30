@@ -25,6 +25,12 @@ __getattr__, __dir__, __all__ = attach(
             "GoogleOpenBuildingsReader",
             "GoogleOpenBuildingsHandler",
         ],
+        "gigaspatial.handlers.google_obt": [
+            "GoogleOBTConfig",
+            "GoogleOBTDownloader",
+            "GoogleOBTReader",
+            "GoogleOBTHandler",
+        ],
         "gigaspatial.handlers.microsoft_global_buildings": [
             "MSBuildingsConfig",
             "MSBuildingsDownloader",
@@ -124,6 +130,12 @@ if TYPE_CHECKING:
         GoogleOpenBuildingsDownloader,
         GoogleOpenBuildingsReader,
         GoogleOpenBuildingsHandler,
+    )
+    from gigaspatial.handlers.google_obt import (
+        GoogleOBTConfig,
+        GoogleOBTDownloader,
+        GoogleOBTReader,
+        GoogleOBTHandler,
     )
     from gigaspatial.handlers.microsoft_global_buildings import (
         MSBuildingsConfig,
