@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+-   **Google OBT building stock (`gigaspatial/handlers/google_obt.py`)**
+    -   `GoogleOBTHandler` keeps WorldPop's Google Open Buildings Temporal grids for release `v1_2_S` at threshold `T_0_5` and loads one country GeoTIFF. `layer` is required (`count`, `perimeter`, `surface`, `varh`, or `volume`) and `year` defaults to 2023 (2016–2023). A source is a country name or code. `load_data` returns a `TifProcessor`. A country file is not cropped. Licence: CC BY 4.0. DOI: 10.5258/SOTON/WP00887.
+
 ## [v0.12.0] - 2026-11-30
 
 ### Added
