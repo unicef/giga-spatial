@@ -773,6 +773,10 @@ class BaseViewGenerator:
         ``map_radius_meters=None``, and to ``"intersects"`` for buffered POIs or
         zonal generators. Passing ``predicate="at_point"`` on a zonal generator or
         with ``map_radius_meters`` set raises ``ValueError``.
+
+        Under ``"at_point"`` a POI lying exactly on a boundary shared by several
+        polygons matches all of them, so ``"count"`` can exceed 1 and numeric
+        aggregations combine their values.
         """
         fill_values, target_gdf, spatial_predicate = self._prepare_polygon_mapping(
             value_columns=value_columns,
