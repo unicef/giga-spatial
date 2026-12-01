@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **Raster pixel zonal views (`gigaspatial/generators/zonal/base.py`, `gigaspatial/processing/tif_processor.py`)**
+    -   Added `ZonalViewGenerator.from_raster(raster, *, source=None, cells="all", value_column=None, band=1, source_crs=None, data_store=None, logger=None, ensure_available=True)` to build a zonal view directly from an axis-aligned raster's pixel grid (`TifProcessor`, `str`, or `Path`) in the raster's native CRS, with deterministic `"r{row}_c{col}"` zone IDs in original raster coordinates, `cells="all" | "nonzero"` filtering (always excluding nodata and non-finite float values), optional `source` geometry cropping via `TifProcessor.clip_to_geometry`, optional `value_column` retention, and `INFO`-level cell count logging prior to vectorised geometry construction.
+    -   Added vectorised `TifProcessor.pixel_boxes(transform, rows, cols)` and updated `TifProcessor.to_geodataframe()` to use it instead of per-pixel Python loops.
+    -   Added `filled: bool = True` to `TifProcessor.clip_to_geometry(...)` (for `return_clipped_processor=False`) so callers can obtain an unfilled `MaskedArray` distinguishing outside-geometry pixels from valid zeros on rasters without nodata, and guarded `TifProcessor._load_metadata` when `src.crs` is `None`.
+    -   Made `ZonalViewGenerator.zone_dict` a lazy cached property for GeoDataFrame inputs to avoid eager dictionary allocation on multi-million-cell grids.
+
 -   **Google OBT building stock (`gigaspatial/handlers/google_obt.py`)**
     -   `GoogleOBTHandler` keeps WorldPop's Google Open Buildings Temporal grids for release `v1_2_S` at threshold `T_0_5` and loads one country GeoTIFF. `layer` is required (`count`, `perimeter`, `surface`, `varh`, or `volume`) and `year` defaults to 2023 (2016–2023). A source is a country name or code. `load_data` returns a `TifProcessor`. A country file is not cropped. Licence: CC BY 4.0. DOI: 10.5258/SOTON/WP00887.
 

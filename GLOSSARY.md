@@ -97,7 +97,7 @@ A location analysed in its own right, such as a school, clinic, or cell site. A 
 _Avoid_: site, location, feature, object
 
 **Zone**:
-A named area that dataset attributes are summarised into, such as an administrative boundary or a grid cell.
+A named area that dataset attributes are summarised into, such as an administrative boundary, a grid cell, or a raster pixel.
 _Avoid_: area, region, polygon, layer
 
 **Zonal aggregation**:

@@ -321,6 +321,65 @@ def test_geodataframe_has_one_box_per_pixel_in_the_raster_crs(local_rasters):
     assert gdf["pixel_value"].tolist() == BAND.ravel().tolist()
 
 
+def test_pixel_boxes_builds_exact_axis_aligned_polygons_and_rejects_rotation():
+    from rasterio.transform import Affine
+
+    transform = Affine.translation(12.3456, -7.8912) * Affine.scale(0.01, -0.02)
+    rows = np.array([0, 1, 2])
+    cols = np.array([0, 2, 1])
+
+    boxes = TifProcessor.pixel_boxes(transform, rows, cols)
+
+    assert len(boxes) == 3
+    assert boxes[0].equals_exact(box(12.3456, -7.9112, 12.3556, -7.8912), 1e-12)
+    assert boxes[1].equals_exact(box(12.3656, -7.9312, 12.3756, -7.9112), 1e-12)
+    assert boxes[2].equals_exact(box(12.3556, -7.9512, 12.3656, -7.9312), 1e-12)
+    assert len(TifProcessor.pixel_boxes(transform, [], [])) == 0
+
+    rotated = Affine(0.01, 0.002, 0.0, 0.0, -0.01, 0.0)
+    with pytest.raises(ValueError, match="axis-aligned"):
+        TifProcessor.pixel_boxes(rotated, [0], [0])
+
+
+@pytest.mark.parametrize(
+    "res_x, res_y, crs",
+    [
+        (1000.0, 1000.0, "ESRI:54009"),
+        (100.0, 100.0, "ESRI:54009"),
+        (0.0083333333, 0.0083333333, "EPSG:4326"),
+        (0.0008333333, 0.0008333333, "EPSG:4326"),
+    ],
+)
+def test_to_geodataframe_geometry_matches_legacy_box_construction(
+    tmp_path, res_x, res_y, crs
+):
+    x0, y0 = 12.3456, -7.8912
+    data = BAND.copy()
+    data[1, 2] = DEFAULT_NODATA
+    width, height = data.shape[1], data.shape[0]
+    bounds = (x0, y0 - height * res_y, x0 + width * res_x, y0)
+    from _tif_fakes import write_raster_tif
+
+    tif_path = write_raster_tif(
+        tmp_path / "non_int_origin.tif",
+        data=data,
+        bounds=bounds,
+        crs=crs,
+    )
+    tp = TifProcessor(tif_path)
+
+    gdf = tp.to_geodataframe()
+    df = tp.to_dataframe(check_memory=False)
+    legacy_boxes = [
+        box(lon - res_x / 2, lat - res_y / 2, lon + res_x / 2, lat + res_y / 2)
+        for lon, lat in zip(df["lon"], df["lat"])
+    ]
+
+    assert len(gdf) == len(legacy_boxes)
+    for actual, expected in zip(gdf.geometry, legacy_boxes):
+        assert actual.equals_exact(expected, 1e-9)
+
+
 @pytest.mark.parametrize("chunk_size", [1, 3, None])
 def test_single_band_chunked_matches_to_dataframe(local_rasters, chunk_size):
     data = BAND.copy()
@@ -393,6 +452,85 @@ def test_clip_to_a_non_overlapping_geometry_raises(local_rasters):
 
     with pytest.raises(ValueError, match="does not overlap"):
         tp.clip_to_geometry(box(10, 10, 11, 11))
+
+
+def test_clip_unfilled_masks_outside_pixels_even_with_uint8_no_nodata_and_zeros(
+    tmp_path,
+):
+    from shapely.geometry import Polygon
+    from _tif_fakes import write_raster_tif
+
+    # 3x4 uint8 raster with no nodata and real zero values.
+    data = np.array(
+        [[0, 1, 2, 3], [4, 0, 6, 7], [8, 9, 0, 11]],
+        dtype=np.uint8,
+    )
+    tif_path = write_raster_tif(
+        tmp_path / "uint8_no_nodata.tif",
+        data=data,
+        bounds=(10.0, 17.0, 14.0, 20.0),
+        crs="EPSG:4326",
+        nodata=None,
+    )
+    tp = TifProcessor(tif_path)
+
+    # Diagonal triangle inside cols 1..3, rows 0..2; omits bottom-right cell of window.
+    triangle = Polygon([(11.1, 19.9), (13.9, 19.9), (11.1, 17.1)])
+    clipped, clipped_transform, _ = tp.clip_to_geometry(
+        triangle,
+        crop=True,
+        all_touched=True,
+        filled=False,
+        return_clipped_processor=False,
+    )
+
+    assert isinstance(clipped, np.ma.MaskedArray)
+    mask = np.ma.getmaskarray(clipped)[0]
+    values = np.ma.getdata(clipped)[0]
+
+    col_off_f = (clipped_transform.c - tp.transform.c) / tp.transform.a
+    row_off_f = (clipped_transform.f - tp.transform.f) / tp.transform.e
+    assert col_off_f == pytest.approx(1.0, abs=1e-9)
+    assert row_off_f == pytest.approx(0.0, abs=1e-9)
+
+    # Window is 3x3 (cols 1..3). Interior zero at (row=1, col=1 -> local 1,0) is unmasked.
+    assert not mask[1, 0] and values[1, 0] == 0
+    # Cell (row=2, col=3 -> local 2,2) is outside the triangle and masked out.
+    assert mask[2, 2]
+    # All pixels touching the diagonal triangle are unmasked.
+    expected_inside = np.array(
+        [
+            [True, True, True],
+            [True, True, True],
+            [True, False, False],
+        ]
+    )
+    np.testing.assert_array_equal(~mask, expected_inside)
+
+
+def test_clip_unfilled_with_return_clipped_processor_raises(local_rasters):
+    tp = TifProcessor(local_rasters.put("a.tif"), data_store=local_rasters.store)
+
+    with pytest.raises(ValueError, match="filled=False"):
+        tp.clip_to_geometry(SOUTH_WEST, filled=False, return_clipped_processor=True)
+
+
+def test_opens_raster_without_crs_cleanly(tmp_path):
+    tif_path = tmp_path / "no_crs.tif"
+    with rasterio.open(
+        tif_path,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype="float32",
+        transform=from_bounds(0, 0, 2, 2, 2, 2),
+    ) as dst:
+        dst.write(np.ones((1, 2, 2), dtype=np.float32))
+
+    tp = TifProcessor(tif_path)
+    assert tp.crs is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

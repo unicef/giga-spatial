@@ -2,9 +2,11 @@ import logging
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     Generic,
     List,
+    Literal,
     Optional,
     TypeVar,
     Union,
@@ -19,10 +21,14 @@ from shapely.geometry import MultiPolygon, Polygon
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.generators.base import BaseViewGenerator, BaseViewGeneratorConfig
+from gigaspatial.handlers.base.config import source_geometry
+from gigaspatial.handlers.base.options import ResolveOptions
+from gigaspatial.handlers.base.source import SourceKind, classify_source
 from gigaspatial.handlers.google_open_buildings import GoogleOpenBuildingsHandler
 from gigaspatial.handlers.microsoft_global_buildings import MSBuildingsHandler
 from gigaspatial.processing.buildings_engine import GoogleMSBuildingsEngine
 from gigaspatial.processing.geo import add_area_in_meters, get_centroids
+from gigaspatial.processing.tif_processor import TifProcessor
 
 if TYPE_CHECKING:
     from gigaspatial.handlers.google_ms_combined_buildings import (
@@ -119,7 +125,7 @@ class ZonalViewGenerator(BaseViewGenerator, Generic[T]):
                         f"Zone {zone_id}: Expected (Multi)Polygon, got {type(geom).__name__}"
                     )
 
-            self.zone_dict = zone_data
+            self._zone_dict: Optional[Dict[T, Union[Polygon, MultiPolygon]]] = zone_data
             zone_gdf = gpd.GeoDataFrame(
                 {
                     "zone_id": list(zone_data.keys()),
@@ -157,7 +163,7 @@ class ZonalViewGenerator(BaseViewGenerator, Generic[T]):
             zone_gdf = zone_data.rename(columns={zone_id_column: "zone_id"}).copy()
             if zone_gdf.active_geometry_name != "geometry":
                 zone_gdf = zone_gdf.rename_geometry("geometry")
-            self.zone_dict = dict(zip(zone_data[zone_id_column], zone_data.geometry))
+            self._zone_dict = None
 
         super().__init__(
             base_gdf=zone_gdf,
@@ -167,6 +173,201 @@ class ZonalViewGenerator(BaseViewGenerator, Generic[T]):
             logger=logger,
         )
         self._zone_gdf = self._base_gdf
+
+    @classmethod
+    def from_raster(
+        cls,
+        raster: Union[TifProcessor, str, Path],
+        *,
+        source: Optional[Any] = None,
+        cells: Literal["all", "nonzero"] = "all",
+        value_column: Optional[str] = None,
+        band: int = 1,
+        source_crs: Optional[str] = None,
+        data_store: Optional[DataStore] = None,
+        logger: Optional[logging.Logger] = None,
+        ensure_available: bool = True,
+    ) -> "ZonalViewGenerator[str]":
+        """Create a ZonalViewGenerator whose zones are pixels of a raster.
+
+        Args:
+            raster: A ``TifProcessor`` or a path (``str`` or ``Path``) to a GeoTIFF.
+            source: Optional place (country, geometry, GeoDataFrame, DataFrame,
+                or points) to crop the raster grid to before building zones.
+            cells: ``"all"`` keeps all non-nodata finite pixels; ``"nonzero"``
+                additionally excludes zero-valued pixels.
+            value_column: Optional column name under which to keep the source
+                raster band values on the view.
+            band: 1-based band index to read. Defaults to 1.
+            source_crs: CRS of ``source`` when ``source`` carries none.
+            data_store: Data store for the generator (and for opening ``raster``
+                when it is a path). When ``raster`` is a ``TifProcessor`` and
+                ``data_store`` is None, inherits ``raster.data_store``.
+            logger: Optional logger instance.
+            ensure_available: Passed through to ``ZonalViewGenerator``.
+
+        Returns:
+            A ``ZonalViewGenerator`` keyed by ``"r{row}_c{col}"`` zone IDs in
+            original raster coordinates and in the raster's native CRS.
+        """
+        if cells not in ("all", "nonzero"):
+            raise ValueError(
+                f"Invalid cells mode {cells!r}; expected 'all' or 'nonzero'."
+            )
+        if value_column in (cls.id_column, "geometry"):
+            raise ValueError(
+                f"value_column cannot be '{value_column}', which is reserved."
+            )
+        if isinstance(band, bool) or not isinstance(band, int):
+            raise ValueError(f"band must be an integer >= 1, got {band!r}.")
+
+        owned_tp = False
+        if isinstance(raster, TifProcessor):
+            tp = raster
+        elif isinstance(raster, (str, Path)):
+            try:
+                tp = TifProcessor(raster, data_store=data_store)
+            except ValueError as exc:
+                if "SINGLE mode requires a 1-band TIF file" not in str(exc):
+                    raise
+                tp = TifProcessor(raster, data_store=data_store, mode="multi")
+            owned_tp = True
+        else:
+            raise TypeError(
+                f"raster must be a TifProcessor, str, or Path; got {type(raster).__name__}."
+            )
+
+        eff_data_store = data_store if data_store is not None else tp.data_store
+        eff_logger = logger or global_config.get_logger(cls.__name__)
+
+        try:
+            if tp.crs is None:
+                raise ValueError(
+                    "Raster has no CRS; assign a CRS before building zones."
+                )
+            if band < 1 or band > tp.count:
+                raise ValueError(
+                    f"Band {band} out of range for raster with {tp.count} band(s)."
+                )
+
+            orig_transform = tp.transform
+            if orig_transform.b != 0 or orig_transform.d != 0:
+                raise ValueError(
+                    "Rotated or sheared rasters are not supported (transform must be axis-aligned)."
+                )
+
+            country: Optional[str] = None
+            if source is not None:
+                source_kind = classify_source(source)
+                if source_kind is SourceKind.PATHS:
+                    raise ValueError(
+                        "source must be a place (country, geometry, GeoDataFrame, DataFrame, or points), not a file path."
+                    )
+                if source_kind is SourceKind.COUNTRY:
+                    country = source
+
+                crop_geom = source_geometry(
+                    source,
+                    crs=tp.crs,
+                    options=ResolveOptions(
+                        crs=source_crs,
+                        country_data_store=eff_data_store,
+                    ),
+                )
+                crop_gs = gpd.GeoSeries([crop_geom], crs=tp.crs)
+                clipped_data, clipped_transform, _ = tp.clip_to_geometry(
+                    crop_gs,
+                    crop=True,
+                    all_touched=True,
+                    filled=False,
+                    return_clipped_processor=False,
+                )
+                if (
+                    abs(clipped_transform.a - orig_transform.a) > 1e-9
+                    or abs(clipped_transform.e - orig_transform.e) > 1e-9
+                ):
+                    raise ValueError(
+                        "Clipped raster transform resolution does not match the original raster transform."
+                    )
+                col_off_f = (clipped_transform.c - orig_transform.c) / orig_transform.a
+                row_off_f = (clipped_transform.f - orig_transform.f) / orig_transform.e
+                col_off = round(col_off_f)
+                row_off = round(row_off_f)
+                if abs(col_off_f - col_off) > 1e-6 or abs(row_off_f - row_off) > 1e-6:
+                    raise ValueError(
+                        "Clipped window transform is not aligned to integer pixel offsets of the original raster."
+                    )
+
+                band_masked = clipped_data[band - 1]
+                values = np.ma.getdata(band_masked)
+                keep = ~np.ma.getmaskarray(band_masked)
+            else:
+                with tp.open_dataset() as src:
+                    values = src.read(band)
+                keep = np.ones(values.shape, dtype=bool)
+                row_off = 0
+                col_off = 0
+
+            nodata = tp.nodata
+            if nodata is not None and not (
+                isinstance(nodata, (float, np.floating)) and np.isnan(nodata)
+            ):
+                keep &= values != nodata
+            if np.issubdtype(values.dtype, np.floating):
+                keep &= np.isfinite(values)
+            if cells == "nonzero":
+                keep &= values != 0
+
+            local_rows, local_cols = np.nonzero(keep)
+            n_cells = int(local_rows.size)
+            if n_cells == 0:
+                raise ValueError(
+                    "No valid raster cells remain after filtering; cannot create an empty ZonalViewGenerator."
+                )
+
+            orig_rows = local_rows + row_off
+            orig_cols = local_cols + col_off
+
+            eff_logger.info(
+                f"Building {n_cells} pixel zone geometries from raster ({tp.crs})"
+            )
+            geometries = TifProcessor.pixel_boxes(orig_transform, orig_rows, orig_cols)
+            zone_ids = [
+                f"r{r}_c{c}" for r, c in zip(orig_rows.tolist(), orig_cols.tolist())
+            ]
+
+            gdf_data: Dict[str, Any] = {"zone_id": zone_ids}
+            if value_column is not None:
+                gdf_data[value_column] = values[local_rows, local_cols]
+            zone_gdf = gpd.GeoDataFrame(gdf_data, geometry=geometries, crs=tp.crs)
+
+            gen = cls(
+                zone_data=zone_gdf,
+                zone_id_column="zone_id",
+                zone_data_crs=tp.crs,
+                data_store=eff_data_store,
+                logger=eff_logger,
+                ensure_available=ensure_available,
+            )
+            if country is not None:
+                gen._country = country
+            return gen
+        finally:
+            if owned_tp:
+                tp.cleanup()
+
+    @property
+    def zone_dict(self) -> Dict[T, Union[Polygon, MultiPolygon]]:
+        """Mapping of zone identifiers to geometries, built lazily on first access."""
+        if self._zone_dict is None:
+            self._zone_dict = dict(
+                zip(self._base_gdf["zone_id"], self._base_gdf.geometry)
+            )
+        return self._zone_dict
+
+    @zone_dict.setter
+    def zone_dict(self, value: Dict[T, Union[Polygon, MultiPolygon]]) -> None:
+        self._zone_dict = value
 
     def get_zonal_geometries(self) -> List[Polygon]:
         """Get the geometry of each zone."""
