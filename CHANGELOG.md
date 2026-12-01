@@ -9,6 +9,16 @@ All notable changes to this project will be documented in this file.
 -   **Google OBT building stock (`gigaspatial/handlers/google_obt.py`)**
     -   `GoogleOBTHandler` keeps WorldPop's Google Open Buildings Temporal grids for release `v1_2_S` at threshold `T_0_5` and loads one country GeoTIFF. `layer` is required (`count`, `perimeter`, `surface`, `varh`, or `volume`) and `year` defaults to 2023 (2016–2023). A source is a country name or code. `load_data` returns a `TifProcessor`. A country file is not cropped. Licence: CC BY 4.0. DOI: 10.5258/SOTON/WP00887.
 
+-   **Geometry-aware default predicate and point sampling (`gigaspatial/generators/base.py`)**
+    -   `map_wp_pop`, `map_ghsl_pop`, `map_rwi`, and `map_polygons` now default to `predicate=None`. On a `PoiViewGenerator` without `map_radius_meters` it resolves to the new `"at_point"` predicate, which takes the raster pixel or polygon each POI sits on; buffered POIs and zonal generators resolve to `"intersects"` as before. Explicit predicates are unchanged, and `"at_point"` on a zonal generator or with a radius raises `ValueError`. Previously, mapping bare POIs onto WorldPop with the default raised an error. ([#77](https://github.com/unicef/giga-spatial/pull/77))
+
+### Fixed
+
+-   **RWI quadkeys (`gigaspatial/handlers/rwi.py`)**
+    -   `RWIHandler.load_data` passed `(latitude, longitude)` to `MercatorTiles.get_quadkeys_from_points`, which expects `(lon, lat)`, so RWI files without a `quadkey` column produced tiles at swapped coordinates and empty joins. ([#77](https://github.com/unicef/giga-spatial/pull/77))
+-   **S2 neighbours (`gigaspatial/grid/s2.py`)**
+    -   `S2Cells.get_neighbors(direct_only=False)` now returns the 8 same-level edge and corner neighbours. It previously returned cells from mixed coarse levels and raised `AssertionError` at low levels. Thanks to @chenyangsu. ([#76](https://github.com/unicef/giga-spatial/pull/76))
+
 ## [v0.12.0] - 2026-11-30
 
 ### Added
