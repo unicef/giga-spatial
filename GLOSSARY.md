@@ -104,6 +104,10 @@ _Avoid_: area, region, polygon, layer
 Summarising a dataset's values within each zone, for example a sum of population or a count of buildings. It is one kind of enrichment.
 _Avoid_: zonal stats (for the general idea), spatial join
 
+**Point sampling**:
+Looking up a dataset's value directly at each point of interest (the raster pixel or polygon it sits on), without buffering it into a zone. Contrasts with zonal aggregation.
+_Avoid_: point join, pixel lookup, centroid within (for bare points)
+
 **Grid system**:
 A scheme that divides geography into discrete cells used as zones, such as H3, S2, or Mercator tiles.
 _Avoid_: tiling, index (on its own)

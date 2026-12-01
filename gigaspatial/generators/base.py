@@ -381,6 +381,39 @@ class BaseViewGenerator:
 
         return self._base_gdf[[self.id_column, "geometry"]]
 
+    def _resolve_predicate(
+        self,
+        predicate: Optional[str],
+        map_radius_meters: Optional[float],
+        *,
+        allowed: tuple[str, ...],
+    ) -> str:
+        """Resolve an optional spatial predicate from the generator's target geometry."""
+        if predicate is None:
+            return (
+                "at_point"
+                if (self._is_point_generator and map_radius_meters is None)
+                else "intersects"
+            )
+
+        if predicate not in allowed:
+            allowed_str = ", ".join(repr(p) for p in allowed)
+            raise ValueError(
+                f"Unsupported predicate: '{predicate}'. Must be one of: {allowed_str}."
+            )
+
+        if predicate == "at_point":
+            if not self._is_point_generator:
+                raise ValueError(
+                    "predicate='at_point' is only supported on PoiViewGenerator."
+                )
+            if map_radius_meters is not None:
+                raise ValueError(
+                    "predicate='at_point' cannot be used with map_radius_meters."
+                )
+
+        return predicate
+
     def _get_transformed_geometries(self, target_crs) -> List:
         key = str(target_crs)
         if key not in self._transformed_geoms_cache:
@@ -630,18 +663,23 @@ class BaseViewGenerator:
         self,
         value_columns: Optional[Union[str, List[str]]],
         aggregation: Union[str, Dict[str, str]],
-        predicate: Literal["intersects", "within", "fractional"],
+        predicate: Optional[Literal["at_point", "intersects", "within", "fractional"]],
         output_suffix: str,
         output_column: Optional[str],
         map_radius_meters: Optional[float],
-    ) -> tuple[Dict[str, Any], gpd.GeoDataFrame]:
+    ) -> tuple[Dict[str, Any], gpd.GeoDataFrame, Literal["intersects", "within", "fractional"]]:
+        resolved_predicate = self._resolve_predicate(
+            predicate,
+            map_radius_meters,
+            allowed=("at_point", "intersects", "within", "fractional"),
+        )
         if (
             self._is_point_generator
             and map_radius_meters is None
-            and predicate in ("within", "fractional")
+            and resolved_predicate in ("within", "fractional")
         ):
             raise ValueError(
-                f"map_radius_meters must be provided on PoiViewGenerator for predicate='{predicate}'."
+                f"map_radius_meters must be provided on PoiViewGenerator for predicate='{resolved_predicate}'."
             )
 
         fill_values = self._resolve_spatial_output_schema(
@@ -654,7 +692,10 @@ class BaseViewGenerator:
         target_gdf = self._resolve_target_geometries(
             map_radius_meters, require_polygons=False
         )
-        return fill_values, target_gdf
+        spatial_predicate: Literal["intersects", "within", "fractional"] = (
+            "intersects" if resolved_predicate == "at_point" else resolved_predicate  # type: ignore[assignment]
+        )
+        return fill_values, target_gdf, spatial_predicate
 
     def _compute_polygon_aggregation(
         self,
@@ -685,12 +726,14 @@ class BaseViewGenerator:
         polygons: Union[pd.DataFrame, gpd.GeoDataFrame],
         value_columns: Optional[Union[str, List[str]]] = None,
         aggregation: Union[str, Dict[str, str]] = "count",
-        predicate: Literal["intersects", "within", "fractional"] = "intersects",
+        predicate: Optional[
+            Literal["at_point", "intersects", "within", "fractional"]
+        ] = None,
         output_suffix: str = "",
         output_column: Optional[str] = None,
         map_radius_meters: Optional[float] = None,
     ) -> pd.DataFrame:
-        fill_values, target_gdf = self._prepare_polygon_mapping(
+        fill_values, target_gdf, spatial_predicate = self._prepare_polygon_mapping(
             value_columns=value_columns,
             aggregation=aggregation,
             predicate=predicate,
@@ -704,7 +747,7 @@ class BaseViewGenerator:
             output_cols=list(fill_values.keys()),
             value_columns=value_columns,
             aggregation=aggregation,
-            predicate=predicate,
+            predicate=spatial_predicate,
             output_suffix=output_suffix,
             output_column=output_column,
         )
@@ -714,15 +757,24 @@ class BaseViewGenerator:
         polygons: Union[pd.DataFrame, gpd.GeoDataFrame],
         value_columns: Optional[Union[str, List[str]]] = None,
         aggregation: Union[str, Dict[str, str]] = "count",
-        predicate: Literal["intersects", "within", "fractional"] = "intersects",
+        predicate: Optional[
+            Literal["at_point", "intersects", "within", "fractional"]
+        ] = None,
         output_suffix: str = "",
         output_column: Optional[str] = None,
         map_radius_meters: Optional[float] = None,
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
-        """Aggregate polygon data onto generator zones or POIs/buffers and update ``self.view``."""
-        fill_values, target_gdf = self._prepare_polygon_mapping(
+        """Aggregate polygon data onto generator zones or POIs/buffers and update ``self.view``.
+
+        When ``predicate`` is ``None``, resolves to ``"at_point"`` (point sampling
+        against the polygon each POI sits on) on ``PoiViewGenerator`` with
+        ``map_radius_meters=None``, and to ``"intersects"`` for buffered POIs or
+        zonal generators. Passing ``predicate="at_point"`` on a zonal generator or
+        with ``map_radius_meters`` set raises ``ValueError``.
+        """
+        fill_values, target_gdf, spatial_predicate = self._prepare_polygon_mapping(
             value_columns=value_columns,
             aggregation=aggregation,
             predicate=predicate,
@@ -747,7 +799,7 @@ class BaseViewGenerator:
             output_cols=list(fill_values.keys()),
             value_columns=value_columns,
             aggregation=aggregation,
-            predicate=predicate,
+            predicate=spatial_predicate,
             output_suffix=output_suffix,
             output_column=output_column,
         )
@@ -864,16 +916,28 @@ class BaseViewGenerator:
         country: Optional[Union[str, List[str]]] = None,
         map_radius_meters: Optional[float] = None,
         resolution: int = 1000,
-        predicate: Literal[
-            "centroid_within", "intersects", "fractional", "within"
-        ] = "intersects",
+        predicate: Optional[
+            Literal["at_point", "centroid_within", "intersects", "fractional", "within"]
+        ] = None,
         output_column: str = "population",
         handler: Optional[WPPopulationHandler] = None,
         ensure_available: Optional[bool] = None,
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
-        """Map WorldPop population data onto POIs or zones and update ``self.view``."""
+        """Map WorldPop population data onto POIs or zones and update ``self.view``.
+
+        When ``predicate`` is ``None``, resolves to ``"at_point"`` (point sampling at
+        the raster pixel each POI sits on) on ``PoiViewGenerator`` with
+        ``map_radius_meters=None``, and to ``"intersects"`` for buffered POIs or
+        zonal generators. Passing ``predicate="at_point"`` on a zonal generator or
+        with ``map_radius_meters`` set raises ``ValueError``.
+        """
+        resolved_predicate = self._resolve_predicate(
+            predicate,
+            map_radius_meters,
+            allowed=("at_point", "centroid_within", "intersects", "fractional", "within"),
+        )
         self._validate_output_columns([output_column], overwrite=overwrite)
         country = self._resolve_country(country)
         eff_ensure = self._resolve_ensure_available(ensure_available)
@@ -898,13 +962,13 @@ class BaseViewGenerator:
             f"Mapping WorldPop Population data (year: {handler.config.year}, resolution: {handler.config.resolution}m)"
         )
 
-        if predicate == "fractional" and handler.config.resolution == 100:
+        if resolved_predicate == "fractional" and handler.config.resolution == 100:
             self.logger.warning(
                 "Fractional aggregations only supported for datasets with 1000m resolution. Using `intersects` as predicate"
             )
-            predicate = "intersects"
+            resolved_predicate = "intersects"
 
-        if predicate == "centroid_within":
+        if resolved_predicate in ("at_point", "centroid_within"):
             if handler.config.project == "age_structures":
                 iso = countries_list[0]
                 raw = handler.load_data(
@@ -962,6 +1026,12 @@ class BaseViewGenerator:
                 self._cleanup_tifs(tif_processors)
 
         # Polygon-based path ("intersects", "fractional", "within")
+        if self._is_point_generator and map_radius_meters is None:
+            raise ValueError(
+                f"map_radius_meters must be provided on PoiViewGenerator for "
+                f"predicate='{resolved_predicate}'. Pass predicate='at_point' or "
+                f"omit predicate to sample at the POI."
+            )
         self._resolve_target_geometries(map_radius_meters, require_polygons=True)
         gdf_pop = pd.concat(
             [
@@ -976,7 +1046,7 @@ class BaseViewGenerator:
             polygons=gdf_pop,
             value_columns="pixel_value",
             aggregation=stat,
-            predicate=predicate,
+            predicate=resolved_predicate,
             output_column=output_column,
             map_radius_meters=map_radius_meters,
             overwrite=overwrite,
@@ -1113,7 +1183,7 @@ class BaseViewGenerator:
         resolution: int = 100,
         stat: str = "sum",
         output_column: str = "ghsl_pop",
-        predicate: Literal["intersects", "fractional"] = "intersects",
+        predicate: Optional[Literal["at_point", "intersects", "fractional"]] = None,
         year: int = 2020,
         map_radius_meters: Optional[float] = None,
         handler: Optional[GHSLDataHandler] = None,
@@ -1121,7 +1191,19 @@ class BaseViewGenerator:
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
-        """Map GHSL Population (GHS_POP) data and update ``self.view``."""
+        """Map GHSL Population (GHS_POP) data and update ``self.view``.
+
+        When ``predicate`` is ``None``, resolves to ``"at_point"`` (point sampling
+        at the raster pixel each POI sits on) on ``PoiViewGenerator`` with
+        ``map_radius_meters=None``, and to ``"intersects"`` for buffered POIs or
+        zonal generators. Passing ``predicate="at_point"`` on a zonal generator or
+        with ``map_radius_meters`` set raises ``ValueError``.
+        """
+        resolved_predicate = self._resolve_predicate(
+            predicate,
+            map_radius_meters,
+            allowed=("at_point", "intersects", "fractional"),
+        )
         self._validate_output_columns([output_column], overwrite=overwrite)
         eff_ensure = self._resolve_ensure_available(ensure_available)
         handler = handler or GHSLDataHandler(
@@ -1132,12 +1214,12 @@ class BaseViewGenerator:
             **kwargs,
         )
 
-        if predicate == "fractional":
+        if resolved_predicate == "fractional":
             if handler.config.resolution == 100:
                 self.logger.warning(
                     "Fractional aggregations only supported for datasets with 1000m resolution. Using `intersects` as predicate"
                 )
-                predicate = "intersects"
+                resolved_predicate = "intersects"
             else:
                 target_gdf = self._resolve_target_geometries(
                     map_radius_meters, require_polygons=True
@@ -1170,7 +1252,9 @@ class BaseViewGenerator:
     def map_rwi(
         self,
         country: Optional[Union[str, List[str]]] = None,
-        predicate: Literal["intersects", "within", "centroid_within"] = "intersects",
+        predicate: Optional[
+            Literal["at_point", "intersects", "within", "centroid_within"]
+        ] = None,
         aggregation: Literal["mean", "median", "max", "min"] = "mean",
         output_column: Optional[str] = None,
         map_radius_meters: Optional[float] = None,
@@ -1179,7 +1263,19 @@ class BaseViewGenerator:
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
-        """Map Relative Wealth Index (RWI) data and update ``self.view``."""
+        """Map Relative Wealth Index (RWI) data and update ``self.view``.
+
+        When ``predicate`` is ``None``, resolves to ``"at_point"`` (point sampling
+        against the RWI tile each POI sits on) on ``PoiViewGenerator`` with
+        ``map_radius_meters=None``, and to ``"intersects"`` for buffered POIs or
+        zonal generators. Passing ``predicate="at_point"`` on a zonal generator or
+        with ``map_radius_meters`` set raises ``ValueError``.
+        """
+        resolved_predicate = self._resolve_predicate(
+            predicate,
+            map_radius_meters,
+            allowed=("at_point", "intersects", "within", "centroid_within"),
+        )
         target_col = (
             output_column if output_column is not None else f"rwi_{aggregation}"
         )
@@ -1192,7 +1288,7 @@ class BaseViewGenerator:
         if not handler.config.get_relevant_data_units(country):
             raise ValueError(f"No RWI data units found for country '{country}'.")
 
-        if predicate == "centroid_within":
+        if resolved_predicate == "centroid_within":
             data = handler.load_data(country, ensure_available=eff_ensure)
             return self.map_points(
                 points=data,
@@ -1208,7 +1304,7 @@ class BaseViewGenerator:
             polygons=data,
             value_columns="rwi",
             aggregation=aggregation,
-            predicate=predicate,
+            predicate=resolved_predicate,
             output_column=target_col,
             map_radius_meters=map_radius_meters,
             overwrite=overwrite,
