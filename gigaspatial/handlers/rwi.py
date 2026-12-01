@@ -247,7 +247,7 @@ class RWIHandler(HDXHandler):
         data = super().load_data(source, crop_to_source, ensure_available, **kwargs)
         if "quadkey" not in data:
             quadkeys = MercatorTiles.get_quadkeys_from_points(
-                data[["latitude", "longitude"]].to_numpy(), zoom_level=14
+                data[["longitude", "latitude"]].to_numpy(), zoom_level=14
             )
             if len(quadkeys) != len(data):
                 self.logger.warning(
