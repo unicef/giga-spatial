@@ -405,16 +405,11 @@ class S2Cells(BaseModel):
         all_neighbors = set()
         for cell_id in self.cells:
             cell = CellId(cell_id)
-            # Get edge neighbors
-            for i in range(4):
+            if direct_only:
                 neighbors = cell.get_edge_neighbors()
-                all_neighbors.update([n.id() for n in neighbors])
-
-            if not direct_only:
-                # Get corner neighbors
-                for i in range(4):
-                    vertex_neighbors = cell.get_vertex_neighbors(i)
-                    all_neighbors.update([n.id() for n in vertex_neighbors])
+            else:
+                neighbors = cell.get_all_neighbors(cell.level())
+            all_neighbors.update(n.id() for n in neighbors)
 
         self.logger.info(f"Found {len(all_neighbors)} total cells including neighbors.")
 

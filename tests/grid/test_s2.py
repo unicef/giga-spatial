@@ -1,5 +1,6 @@
 import logging
 
+from s2sphere import CellId
 from shapely.geometry import Point
 
 from gigaspatial.core.io.local_data_store import LocalDataStore
@@ -92,3 +93,29 @@ def test_to_geodataframe_empty_cells():
     assert gdf.empty
     assert list(gdf.columns) == ["cell_id", "cell_token", "geometry"]
     assert str(gdf.crs) == "EPSG:4326"
+
+
+def test_get_neighbors_includes_same_level_corner_neighbors():
+    grid = S2Cells.from_points([Point(2.3522, 48.8566)], level=10)
+    cell_id = grid.cells[0]
+
+    direct = grid.get_neighbors(direct_only=True)
+    all_neighbors = grid.get_neighbors(direct_only=False)
+
+    assert len(direct.cells) == 4
+    assert {CellId(c).level() for c in direct.cells} == {10}
+    assert len(all_neighbors.cells) == 8
+    assert {CellId(c).level() for c in all_neighbors.cells} == {10}
+    assert cell_id not in all_neighbors.cells
+    assert set(direct.cells).issubset(set(all_neighbors.cells))
+
+
+def test_get_neighbors_all_works_at_low_levels():
+    grid = S2Cells.from_points([Point(2.3522, 48.8566)], level=2)
+    cell_id = grid.cells[0]
+
+    all_neighbors = grid.get_neighbors(direct_only=False)
+
+    assert len(all_neighbors.cells) == 8
+    assert {CellId(c).level() for c in all_neighbors.cells} == {2}
+    assert cell_id not in all_neighbors.cells
