@@ -1326,3 +1326,19 @@ def test_zonal_map_rasters_merges_clipped_processors_on_a_non_local_store(tmp_pa
     view = gen.map_rasters(clips, stat="mean", output_column="value")
 
     assert view.set_index("zone_id")["value"].tolist() == [11.5, 13.5]
+
+
+def test_zonal_zone_dict_is_lazy_for_geodataframe_and_eager_for_dict(tmp_path):
+    gen = _make_generator(tmp_path)
+    assert gen._zone_dict is None
+
+    zdict = gen.zone_dict
+    assert set(zdict.keys()) == {"z1", "z2"}
+    assert zdict["z1"].equals(box(0, 0, 1, 1))
+    assert gen.zone_dict is zdict
+
+    poly_a = box(0, 0, 1, 1)
+    dict_gen = ZonalViewGenerator(
+        {"a": poly_a}, data_store=LocalDataStore(base_path=tmp_path)
+    )
+    assert dict_gen.zone_dict == {"a": poly_a}

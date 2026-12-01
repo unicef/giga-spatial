@@ -16,3 +16,4 @@ These records explain decisions that are hard to reverse or surprising without c
 | [0010](0010-view-generator-base-and-contract.md) | Point-of-interest and zonal view generators share an internal `BaseViewGenerator` and a uniform `self.view` return and overwrite contract. |
 | [0011](0011-fetcher-and-handler-by-artifact.md) | A handler persists files and loads them for a source. A fetcher returns its result in memory and imposes no data-store layout. |
 | [0012](0012-tif-processor-working-file-and-derivations.md) | A `TifProcessor` reads one working file through one owner, copies non-local stored files locally once, and derives new processors; `to_crs` replaces `reproject_to`. |
+| [0013](0013-raster-zones-on-zonal-view-generator.md) | Raster pixel zones are built via `ZonalViewGenerator.from_raster` in the raster's native CRS with stable `"r{row}_c{col}"` IDs in original raster coordinates. |

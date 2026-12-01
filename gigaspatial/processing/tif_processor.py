@@ -14,6 +14,7 @@ from typing import List, Optional, Tuple, Union, Literal, Callable, Dict, Any
 from pydantic import ConfigDict, field_validator
 from pydantic.dataclasses import dataclass
 from contextlib import contextmanager
+from shapely import box as shapely_box
 from shapely.geometry import box, Polygon, MultiPolygon, MultiPoint
 from pathlib import Path
 import rasterio
@@ -707,7 +708,9 @@ class TifProcessor:
         try:
             with self.open_dataset() as src:
                 self._cache["transform"] = src.transform
-                self._cache["crs"] = src.crs.to_string()
+                self._cache["crs"] = (
+                    src.crs.to_string() if src.crs is not None else None
+                )
                 self._cache["bounds"] = src.bounds
                 self._cache["width"] = src.width
                 self._cache["height"] = src.height
@@ -869,21 +872,50 @@ class TifProcessor:
         if check_memory:
             self._memory_guard("conversion", threshold_percent=80.0)
 
+        t = self.transform
+        self._require_axis_aligned(t)
+
         # Get filtered DataFrame - geometry creation happens AFTER filtering
         df = self.to_dataframe(
             check_memory=False, min_value=min_value, max_value=max_value, **kwargs
         )
 
-        x_res, y_res = self.resolution
-
-        # create bounding box for each pixel
-        geometries = [
-            box(lon - x_res / 2, lat - y_res / 2, lon + x_res / 2, lat + y_res / 2)
-            for lon, lat in zip(df["lon"], df["lat"])
-        ]
+        cols = np.rint((df["lon"].to_numpy() - t.c) / t.a - 0.5).astype(np.int64)
+        rows = np.rint((df["lat"].to_numpy() - t.f) / t.e - 0.5).astype(np.int64)
+        geometries = self.pixel_boxes(t, rows, cols)
 
         gdf = gpd.GeoDataFrame(df, geometry=geometries, crs=self.crs)
         return gdf
+
+    @staticmethod
+    def _require_axis_aligned(transform: rasterio.Affine) -> None:
+        if transform.b != 0 or transform.d != 0:
+            raise ValueError(
+                "Rotated or sheared rasters are not supported (transform must be axis-aligned)."
+            )
+
+    @staticmethod
+    def pixel_boxes(
+        transform: rasterio.Affine,
+        rows: Union[np.ndarray, List[int], Tuple[int, ...]],
+        cols: Union[np.ndarray, List[int], Tuple[int, ...]],
+    ) -> np.ndarray:
+        """Build vectorised Shapely pixel polygons for axis-aligned raster cells."""
+        TifProcessor._require_axis_aligned(transform)
+        rows_arr = np.asarray(rows, dtype=np.int64)
+        cols_arr = np.asarray(cols, dtype=np.int64)
+        if rows_arr.shape != cols_arr.shape:
+            raise ValueError("rows and cols must have the same shape.")
+        if rows_arr.size == 0:
+            return np.empty(0, dtype=object)
+
+        x0 = transform.c + cols_arr * transform.a
+        x1 = x0 + transform.a
+        y0 = transform.f + rows_arr * transform.e
+        y1 = y0 + transform.e
+        xmin, xmax = (x0, x1) if transform.a >= 0 else (x1, x0)
+        ymin, ymax = (y0, y1) if transform.e >= 0 else (y1, y0)
+        return shapely_box(xmin, ymin, xmax, ymax)
 
     def to_dataframe_chunked(
         self, drop_nodata=True, chunk_size=None, target_memory_mb=500, **kwargs
@@ -936,6 +968,7 @@ class TifProcessor:
         pad: bool = False,
         pad_width: float = 0.5,
         return_clipped_processor: bool = True,
+        filled: bool = True,
     ) -> Union["TifProcessor", tuple]:
         """
         Clip the raster to the boundaries of specific geometries.
@@ -949,14 +982,23 @@ class TifProcessor:
             pad: Whether to pad the geometry before clipping.
             pad_width: Width of the padding in pixels.
             return_clipped_processor: If True, returns a new TifProcessor instance.
+            filled: Passed to ``rasterio.mask.mask``. When False (only valid with
+                ``return_clipped_processor=False``), returns a MaskedArray whose
+                mask marks pixels outside ``geometry`` and nodata pixels.
 
         Returns:
             A new TifProcessor instance (if return_clipped_processor is True) or
             a tuple of (clipped_array, transform, metadata).
 
         Raises:
-            ValueError: If the geometry does not overlap with the raster or CRS is incompatible.
+            ValueError: If the geometry does not overlap with the raster, CRS is
+                incompatible, or ``filled=False`` with ``return_clipped_processor=True``.
         """
+        if not filled and return_clipped_processor:
+            raise ValueError(
+                "filled=False is only supported when return_clipped_processor=False."
+            )
+
         # Handle different geometry input types
         shapes = self._prepare_geometry_for_clipping(geometry)
 
@@ -975,7 +1017,7 @@ class TifProcessor:
                     nodata=nodata,
                     pad=pad,
                     pad_width=pad_width,
-                    filled=True,
+                    filled=filled,
                 )
 
                 # Update metadata for the clipped raster
