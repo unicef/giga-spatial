@@ -20,6 +20,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   **Buildings engine CRS alignment (`gigaspatial/processing/buildings_engine.py`)**
+    -   `GoogleMSBuildingsEngine` (`create_partitioned_jobs_for_zones`, `count_buildings_in_zones`, `create_partitioned_jobs_for_pois`, and `nearest_buildings_to_pois`) now validates that input GeoDataFrames have a defined CRS (raising `ValueError` when `crs` is `None`, including on single-file shortcuts) and reprojects a working copy to `EPSG:4326` using semantic `pyproj.CRS` comparison when needed, leaving caller inputs, `zone_id`s, and generator CRSs unchanged. Projected zonal views (such as `ZonalViewGenerator.from_raster` on `ESRI:54009` or UTM rasters) previously produced zero or wrong tile matches and counts in `map_buildings`.
+    -   `GoogleMSBuildingsEngine.nearest_buildings_to_pois` now maps per-tile distances back to `global_min_dists` using `subset_pois.poi_id` rather than `groupby` order, keeping metric distances aligned by `poi_id` across partitioned tiles.
 -   **GHSL download URLs (`gigaspatial/handlers/ghsl.py`)**
     -   `GHSLDataConfig.compute_dataset_url` now strips slashes from path segments and drops empty segments before joining, avoiding double slashes after the base URL and before the filename on untiled requests. Dropped the trailing slash from the default `GHSL_DB_BASE_URL`.
 -   **RWI quadkeys (`gigaspatial/handlers/rwi.py`)**

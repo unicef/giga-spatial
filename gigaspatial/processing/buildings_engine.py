@@ -14,11 +14,13 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
+from pyproj import CRS
 
 from gigaspatial.config import config
 from gigaspatial.processing.geo import buffer_geodataframe, calculate_distance
 
 LOGGER = config.get_logger("GoogleMSBuildingsEngine")
+_BUILDINGS_CRS = CRS.from_epsg(4326)
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,21 @@ class GoogleMSBuildingsEngine:
     # -----------------------------
     # Shared S2 job creation
     # -----------------------------
+    @staticmethod
+    def _align_to_buildings_crs(
+        gdf: gpd.GeoDataFrame,
+        *,
+        name: str,
+    ) -> gpd.GeoDataFrame:
+        """Validate that ``gdf`` has a CRS and return it in EPSG:4326 without mutating ``gdf``."""
+        if gdf.crs is None:
+            raise ValueError(
+                f"{name} must have a defined CRS; assign a CRS before calling GoogleMSBuildingsEngine."
+            )
+        if CRS.from_user_input(gdf.crs).equals(_BUILDINGS_CRS):
+            return gdf
+        return gdf.to_crs(_BUILDINGS_CRS)
+
     @staticmethod
     def _s2_grid_gdf_from_building_files(
         building_files: Sequence[Path],
@@ -81,10 +98,11 @@ class GoogleMSBuildingsEngine:
         Returns:
             List of (filepath, zone_id_array) tuples.
         """
+        zones_aligned = cls._align_to_buildings_crs(zones_gdf, name="zones_gdf")
         grid_gdf = cls._s2_grid_gdf_from_building_files(building_files)
 
         zone_to_cell_map = gpd.sjoin(
-            zones_gdf,
+            zones_aligned,
             grid_gdf,
             how="inner",
             predicate=predicate,
@@ -119,10 +137,11 @@ class GoogleMSBuildingsEngine:
         Returns:
             List of (filepath, poi_id_array) tuples.
         """
+        pois_aligned = cls._align_to_buildings_crs(pois_gdf, name="pois_gdf")
         grid_gdf = cls._s2_grid_gdf_from_building_files(building_files)
 
         buffered_pois = buffer_geodataframe(
-            pois_gdf,
+            pois_aligned,
             buffer_distance_meters=search_radius_m,
         )
 
@@ -168,14 +187,15 @@ class GoogleMSBuildingsEngine:
         from shapely.strtree import STRtree
 
         logger = logger or LOGGER
+        zones_aligned = cls._align_to_buildings_crs(zones_gdf, name="zones_gdf")
 
-        global_counts = pd.Series(0, index=zones_gdf.zone_id, dtype=int)
+        global_counts = pd.Series(0, index=zones_aligned.zone_id, dtype=int)
 
         def _iter_jobs() -> Iterable[Tuple[Path, np.ndarray, bool]]:
             if len(building_files) == 1:
-                yield (building_files[0], zones_gdf.zone_id.values, True)
+                yield (building_files[0], zones_aligned.zone_id.values, True)
                 return
-            jobs = cls.create_partitioned_jobs_for_zones(zones_gdf, building_files)
+            jobs = cls.create_partitioned_jobs_for_zones(zones_aligned, building_files)
             for fp, zone_ids in jobs:
                 yield (fp, zone_ids, False)
 
@@ -195,7 +215,9 @@ class GoogleMSBuildingsEngine:
                     logger.debug(f"No buildings in {filepath.name}")
                     continue
 
-                subset_zones = zones_gdf.loc[zones_gdf.zone_id.isin(zone_ids)].copy()
+                subset_zones = zones_aligned.loc[
+                    zones_aligned.zone_id.isin(zone_ids)
+                ].copy()
                 subset_zones = subset_zones.reset_index(drop=True)
 
                 # Instantly vectorize 2D numpy array into Shapely C-struct points
@@ -249,16 +271,17 @@ class GoogleMSBuildingsEngine:
         from scipy.spatial import cKDTree
 
         logger = logger or LOGGER
+        pois_aligned = cls._align_to_buildings_crs(pois_gdf, name="pois_gdf")
 
-        global_min_dists = pd.Series(np.inf, index=pois_gdf.poi_id, dtype=float)
+        global_min_dists = pd.Series(np.inf, index=pois_aligned.poi_id, dtype=float)
 
         if len(building_files) == 1:
             jobs: List[Tuple[Path, np.ndarray, bool]] = [
-                (building_files[0], pois_gdf.poi_id.values, True)
+                (building_files[0], pois_aligned.poi_id.values, True)
             ]
         else:
             jobs_list = cls.create_partitioned_jobs_for_pois(
-                pois_gdf,
+                pois_aligned,
                 building_files,
                 search_radius_m=search_radius_m,
             )
@@ -279,7 +302,7 @@ class GoogleMSBuildingsEngine:
                     logger.debug(f"No buildings in {filepath.name}")
                     continue
 
-                subset_pois = pois_gdf.loc[pois_gdf.poi_id.isin(poi_ids)]
+                subset_pois = pois_aligned.loc[pois_aligned.poi_id.isin(poi_ids)]
                 if len(subset_pois) == 0:
                     continue
 
@@ -299,17 +322,20 @@ class GoogleMSBuildingsEngine:
                     lon2=nearest_b_coords[:, 0],
                 )
 
+                poi_id_array = subset_pois.poi_id.values
                 if is_single_file:
-                    global_min_dists.loc[poi_ids] = distances_meters
+                    global_min_dists.loc[poi_id_array] = distances_meters
                 else:
-                    current_bests = global_min_dists.loc[poi_ids].values
+                    current_bests = global_min_dists.loc[poi_id_array].values
                     improvement_mask = distances_meters < current_bests
                     if improvement_mask.any():
-                        improved_poi_ids = poi_ids[improvement_mask]
+                        improved_poi_ids = poi_id_array[improvement_mask]
                         improved_dists = distances_meters[improvement_mask]
                         global_min_dists.loc[improved_poi_ids] = improved_dists
 
-                logger.info(f"Processed {filepath.name} - updated {len(poi_ids)} POIs")
+                logger.info(
+                    f"Processed {filepath.name} - updated {len(poi_id_array)} POIs"
+                )
             except Exception as e:
                 logger.error(f"Failed to process {filepath.name}: {str(e)}")
 
