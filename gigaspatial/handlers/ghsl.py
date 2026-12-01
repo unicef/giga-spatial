@@ -58,7 +58,7 @@ class GHSLDataConfig(BaseHandlerConfig):
 
     # base config
     GHSL_DB_BASE_URL: HttpUrl = Field(
-        default="https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/"
+        default="https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL"
     )
     TILES_URL: str = "https://ghsl.jrc.ec.europa.eu/download/GHSL_data_{}_shapefile.zip"
 
@@ -271,7 +271,9 @@ class GHSLDataConfig(BaseHandlerConfig):
             + ".zip",
         ]
 
-        return "/".join(path_segments)
+        return "/".join(
+            cleaned for segment in path_segments if (cleaned := segment.strip("/"))
+        )
 
     def _get_product_info(self) -> dict:
         """Generate and return common product information used in multiple methods."""

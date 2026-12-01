@@ -20,6 +20,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   **GHSL download URLs (`gigaspatial/handlers/ghsl.py`)**
+    -   `GHSLDataConfig.compute_dataset_url` now strips slashes from path segments and drops empty segments before joining, avoiding double slashes after the base URL and before the filename on untiled requests. Dropped the trailing slash from the default `GHSL_DB_BASE_URL`.
 -   **RWI quadkeys (`gigaspatial/handlers/rwi.py`)**
     -   `RWIHandler.load_data` passed `(latitude, longitude)` to `MercatorTiles.get_quadkeys_from_points`, which expects `(lon, lat)`, so RWI files without a `quadkey` column produced tiles at swapped coordinates and empty joins. ([#77](https://github.com/unicef/giga-spatial/pull/77))
 -   **S2 neighbours (`gigaspatial/grid/s2.py`)**
