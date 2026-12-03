@@ -18,7 +18,21 @@ All notable changes to this project will be documented in this file.
 -   **Geometry-aware default predicate and point sampling (`gigaspatial/generators/base.py`)**
     -   `map_wp_pop`, `map_ghsl_pop`, `map_rwi`, and `map_polygons` now default to `predicate=None`. On a `PoiViewGenerator` without `map_radius_meters` it resolves to the new `"at_point"` predicate, which takes the raster pixel or polygon each POI sits on; buffered POIs and zonal generators resolve to `"intersects"` as before. Explicit predicates are unchanged, and `"at_point"` on a zonal generator or with a radius raises `ValueError`. Previously, mapping bare POIs onto WorldPop with the default raised an error. ([#77](https://github.com/unicef/giga-spatial/pull/77))
 
+### Changed
+
+-   **`SpatialNetwork` accessor immutability (`gigaspatial/processing/network/core.py`, `algorithms.py`)**
+    -   `SpatialNetwork.adjacency()` now returns a fresh `csr_matrix` wrapper backed by read-only `data`, `indices`, and `indptr` arrays; callers that need to modify the matrix in place should call `.copy()` first.
+    -   `SpatialNetwork.adjacency()`, `nodes_gdf`, `edges_gdf`, and `node_index` now return a new wrapper or shallow copy on each access (`is` identity no longer holds across repeated accesses).
+
 ### Fixed
+
+-   **SpatialNetwork immutability leaks (`gigaspatial/processing/network/core.py`, `algorithms.py`, `editing.py`, `kinds.py`)**
+    -   `_prepare_nodes` and `_prepare_edges` now copy caller coordinates, endpoints, custom weight columns, categorical kinds, indices, and all attribute columns at construction, and `_assigned` copies array-like inputs passed to `set_node_attribute` and `set_edge_attribute`, so mutating caller data after construction or attribute assignment leaves the network and its cached structures unchanged.
+    -   `adjacency()` now marks the cached CSR `data`, `indices`, and `indptr` arrays (and cached transposed matrix) read-only and returns a zero-copy `csr_matrix` wrapper, so in-place writes raise `ValueError` and attribute rebinding (`adj.data = ...`) does not poison cached routing matrices.
+    -   `nodes_gdf` and `edges_gdf` now cache the built GeoDataFrames internally and return shallow copies on each access (and in `to_geodataframes()`), preventing column additions and in-place drops from persisting on the cache.
+    -   `SpatialNetwork.__init__`, `metadata`, and `to_networkx()` now deep-copy `metadata` at public boundaries, isolating nested edits across caller inputs, `metadata`, `info()`, `to_networkx()`, derived networks, and `concat()` (including `"parts"`).
+    -   `node_index` now returns `self._nodes.index.copy(deep=False)`, preventing `.name` mutations from renaming the network's index while keeping the warm lookup hash table.
+    -   Added regression tests in `tests/processing/test_spatial_network_immutability.py` covering both pandas 3 (Copy-on-Write on) and pandas 2.2.3 (Copy-on-Write off).
 
 -   **Buildings engine CRS alignment (`gigaspatial/processing/buildings_engine.py`)**
     -   `GoogleMSBuildingsEngine` (`create_partitioned_jobs_for_zones`, `count_buildings_in_zones`, `create_partitioned_jobs_for_pois`, and `nearest_buildings_to_pois`) now validates that input GeoDataFrames have a defined CRS (raising `ValueError` when `crs` is `None`, including on single-file shortcuts) and reprojects a working copy to `EPSG:4326` using semantic `pyproj.CRS` comparison when needed, leaving caller inputs, `zone_id`s, and generator CRSs unchanged. Projected zonal views (such as `ZonalViewGenerator.from_raster` on `ESRI:54009` or UTM rasters) previously produced zero or wrong tile matches and counts in `map_buildings`.

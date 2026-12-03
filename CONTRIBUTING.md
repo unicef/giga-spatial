@@ -32,6 +32,31 @@ The contract lives here because it describes this repository's code; update it w
 
 Tests marked `live` reach real data sources and are skipped by default. Run them with `pytest -m live`.
 
+### Testing on minimum supported dependencies (pandas 2.2.3, CoW off)
+
+`pyproject.toml` declares `pandas>=2.2.3` and `scipy>=1.15.1`, while modern Python 3.14 environments install pandas 3 where Copy-on-Write (CoW) is always enabled. To catch aliasing or shallow-copy issues that only appear on pandas 2 with CoW off, create a Python 3.11 environment pinned to the declared floors (`pyogrio==0.9.0` is needed for NumPy 2 ABI compatibility):
+
+```bash
+conda create -y -n gs-min-deps python=3.11 pip
+conda run -n gs-min-deps pip install \
+    numpy==2.2.2 pandas==2.2.3 geopandas==1.0.1 scipy==1.15.1 \
+    shapely==2.0.7 networkx==3.2.1 pyarrow==17.0.0 pyproj==3.5.0 \
+    pydantic==2.10.6 pydantic-settings==2.7.1 pycountry==24.6.1 \
+    psutil==6.0.0 tqdm==4.65.0 requests==2.32.4 urllib3==1.26.20 \
+    httpx==0.27.0 s3fs==2024.12.0 rasterio==1.3.10 pyogrio==0.9.0 \
+    beautifulsoup4==4.12.0 lxml==5.0.0 plotly==5.24.0 mercantile==1.2.1 \
+    h3==4.2.0 s2sphere==0.2.5 pytest
+conda run -n gs-min-deps pip install --no-build-isolation --no-deps -e .
+```
+
+Run the spatial network test suite with CoW off:
+
+```bash
+conda run -n gs-min-deps pytest tests/processing/test_spatial_network_*.py tests/processing/test_connection_planning.py
+```
+
+Note that `networkx==3.2.1` has an upstream `KeyError: 'length'` bug in `_mehlhorn_steiner_tree` when `weight="length"`, which affects the two `networkx` Steiner-tree comparison tests (`test_steiner_matches_networkx` and `test_rooted_tree_matches_networkx_on_the_virtual_root_graph`); `networkx>=3.3` does not have this issue.
+
 ## Publishing the docs
 
 Docs versions are the package version's minor. A release `0.11.1` updates the `0.11` docs and points `latest` at them. It does not create a `0.11.1` site. From a checkout of that release, with mike installed:

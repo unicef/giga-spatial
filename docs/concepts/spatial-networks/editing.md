@@ -166,7 +166,7 @@ The two halves overlap, and together they are exactly the Kigali box clipped ear
 | `update_nodes`, `update_edges` | Set several columns from a table |
 | `add_nodes` | Add unconnected nodes from a points table |
 | `drop_geometry()` | Remove edge geometry, to save memory when only the topology matters |
-| `nodes_gdf`, `edges_gdf` | The tables as GeoDataFrames, built once and cached; missing edge geometries become straight lines |
+| `nodes_gdf`, `edges_gdf` | Shallow copies of the tables as GeoDataFrames, built once and cached; missing edge geometries become straight lines |
 | `to_geodataframes(crs=)` | Both GeoDataFrames, projected if asked |
 | `degree(directed=)` | Edges per node |
 | `total_length(by=)` | Total length in metres, optionally by a column such as `kind` |

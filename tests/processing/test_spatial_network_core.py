@@ -492,7 +492,8 @@ def test_unknown_node_ids_raise_key_error(kigali):
 
 
 def test_geodataframes(kigali):
-    assert kigali.nodes_gdf is kigali.nodes_gdf
+    assert kigali.nodes_gdf is not kigali.nodes_gdf
+    pd.testing.assert_frame_equal(kigali.nodes_gdf, kigali.nodes_gdf)
     assert kigali.nodes_gdf.crs == "EPSG:4326"
     edges = kigali.edges_gdf
     assert edges.geometry.notna().all()

@@ -59,7 +59,7 @@ print(list(topology.edges.columns), f"{time.perf_counter() - started:.3f} s")
 
 ## GeoDataFrames
 
-`nodes_gdf` and `edges_gdf` are the tables as GeoDataFrames in EPSG:4326, built once and cached; edges without geometry get straight lines. `to_geodataframes(crs=)` returns both, projected if you ask:
+`nodes_gdf` and `edges_gdf` return shallow copies of the tables as GeoDataFrames in EPSG:4326, built once and cached; edges without geometry get straight lines. `to_geodataframes(crs=)` returns both, projected if you ask:
 
 ```python
 nodes_utm, edges_utm = network.to_geodataframes(crs="EPSG:32735")

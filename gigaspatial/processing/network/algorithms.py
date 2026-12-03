@@ -42,7 +42,9 @@ class AlgorithmsMixin:
         """Sparse adjacency matrix by node position (see ``node_index``).
 
         Parallel edges keep the smallest weight. An undirected network, or
-        ``directed=False``, gives a symmetric matrix.
+        ``directed=False``, gives a symmetric matrix. Returns a wrapper over
+        read-only arrays (``data``, ``indices``, ``indptr``) shared with the
+        network; call ``.copy()`` if you need a writable matrix.
 
         Args:
             weight: Edge column. The network's weight otherwise.
@@ -51,7 +53,8 @@ class AlgorithmsMixin:
         Raises:
             ValueError: If the weight is missing or negative on some edge.
         """
-        return self._graph(weight, directed).matrix
+        matrix = self._graph(weight, directed).matrix
+        return csr_matrix((matrix.data, matrix.indices, matrix.indptr), shape=matrix.shape, copy=False)
 
     def _graph(self, weight: Optional[str] = None, directed: Optional[bool] = None) -> Graph:
         weight = weight or self._weight
@@ -79,7 +82,7 @@ class AlgorithmsMixin:
         first[1:] = keys[order][1:] != keys[order][:-1]
         chosen = order[first]
         entry_keys = keys[chosen]
-        matrix = csr_matrix((w[chosen], (entry_keys // n, entry_keys % n)), shape=(n, n))
+        matrix = _freeze_csr(csr_matrix((w[chosen], (entry_keys // n, entry_keys % n)), shape=(n, n)))
         return Graph(matrix, entry_keys, r[chosen], w[chosen], n)
 
     def _transposed(self, weight: Optional[str], directed: Optional[bool]) -> csr_matrix:
@@ -89,7 +92,7 @@ class AlgorithmsMixin:
         cache = self.__dict__.setdefault("_transposed_cache", {})
         key = (weight or self._weight, True)
         if key not in cache:
-            cache[key] = graph.matrix.T.tocsr()
+            cache[key] = _freeze_csr(graph.matrix.T.tocsr())
         return cache[key]
 
     def _edge_weights(self, weight: str) -> np.ndarray:
@@ -548,6 +551,14 @@ class AlgorithmsMixin:
 
 
 # ----- helpers
+
+
+def _freeze_csr(matrix: csr_matrix) -> csr_matrix:
+    """Mark a CSR matrix's backing arrays read-only so callers cannot mutate cached weights."""
+    matrix.data.flags.writeable = False
+    matrix.indices.flags.writeable = False
+    matrix.indptr.flags.writeable = False
+    return matrix
 
 
 def _dijkstra_blocks(matrix: csr_matrix, sources: np.ndarray, limit: float = np.inf, predecessors: bool = False):

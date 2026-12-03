@@ -4,7 +4,7 @@ Every algorithm runs on scipy's sparse graph routines (`scipy.sparse.csgraph`) b
 
 ## The adjacency matrix
 
-Every algorithm starts from a sparse matrix of the network: row and column \(i\) are the node at position \(i\) of `node_index`, and an entry is the weight of the edge between two nodes. Parallel edges keep their smallest weight. The matrix is built on first use and cached per weight and direction, so later calls pay nothing.
+Every algorithm starts from a sparse matrix of the network: row and column \(i\) are the node at position \(i\) of `node_index`, and an entry is the weight of the edge between two nodes. Parallel edges keep their smallest weight. The matrix is built on first use and cached per weight and direction, so later calls pay nothing. `adjacency()` returns a wrapper over read-only arrays (`data`, `indices`, `indptr`); call `.copy()` if you need to modify the matrix in place.
 
 ```python
 started = time.perf_counter()
