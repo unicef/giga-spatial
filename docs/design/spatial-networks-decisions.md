@@ -72,7 +72,7 @@ On the current code, a built network of simplified Rwanda takes 350 MB with its 
 
 **Decision.** Every edit returns a new `SpatialNetwork`, and there is no `inplace=` option. We discussed keeping one for familiarity, and I left it out for the reasons above.
 
-**Consequences and limits.** The `nodes` and `edges` properties return shallow copies of the tables. Adding a column to them is safe, but changing their values in place could reach another network that shares the column, so the docs say not to.
+**Consequences and limits.** The `nodes` and `edges` properties return shallow copies of the tables. Adding a column to them is safe, but changing their values in place could reach another network that shares the column on pandas 2 without Copy-on-Write, so the docs say not to. The same shallow-copy rule applies to `nodes_gdf` and `edges_gdf`, while `node_index` returns a shallow copy of the index, `metadata` is deep-copied at public boundaries, and `adjacency()` returns a wrapper over read-only CSR arrays (call `.copy()` to mutate).
 
 ### Decision 3: lengths by haversine, with osmnx's Earth radius
 

@@ -1,5 +1,6 @@
 """Spatial networks: places as nodes with coordinates, joined by weighted edges."""
 
+import copy
 import gc
 from contextlib import contextmanager
 from functools import cached_property
@@ -50,9 +51,9 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
     is identified by ``(u, v, key)``.
 
     A network never changes after it is built: methods that edit it return a
-    new network. The tables returned by ``nodes`` and ``edges`` are shallow
-    copies; adding columns to them does not change the network, but do not
-    modify their values in place.
+    new network. The tables returned by ``nodes``, ``edges``, ``nodes_gdf``,
+    and ``edges_gdf`` are shallow copies; adding or dropping columns on them
+    does not change the network, but do not modify their values in place.
 
     Args:
         nodes: Node table, indexed by node ID or with a ``node_id`` column,
@@ -87,7 +88,7 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
         self._edges = edges
         self._directed = bool(directed)
         self._weight = weight
-        self._metadata = dict(metadata or {})
+        self._metadata = copy.deepcopy(dict(metadata)) if metadata else {}
         self.__dict__["_edge_positions"] = positions
 
     @classmethod
@@ -389,13 +390,13 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
 
     @property
     def metadata(self) -> Dict[str, Any]:
-        return dict(self._metadata)
+        return copy.deepcopy(self._metadata)
 
     @property
     def node_index(self) -> pd.Index:
         """Node IDs by position: ``node_index[i]`` is the ID at position ``i``,
         and ``node_index.get_indexer(ids)`` gives positions."""
-        return self._nodes.index
+        return self._nodes.index.copy(deep=False)
 
     def __len__(self) -> int:
         return len(self._nodes)
@@ -428,8 +429,7 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
         return positions
 
     @cached_property
-    def nodes_gdf(self) -> gpd.GeoDataFrame:
-        """Nodes as a GeoDataFrame of Points in EPSG:4326."""
+    def _nodes_gdf(self) -> gpd.GeoDataFrame:
         return gpd.GeoDataFrame(
             self._nodes,
             geometry=gpd.points_from_xy(self._nodes["x"], self._nodes["y"]),
@@ -437,10 +437,19 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
         )
 
     @cached_property
-    def edges_gdf(self) -> gpd.GeoDataFrame:
-        """Edges as a GeoDataFrame in EPSG:4326, with straight lines where geometry is missing."""
+    def _edges_gdf(self) -> gpd.GeoDataFrame:
         table = self._edges.drop(columns="geometry", errors="ignore")
         return gpd.GeoDataFrame(table, geometry=self._filled_geometries, crs=WGS84)
+
+    @property
+    def nodes_gdf(self) -> gpd.GeoDataFrame:
+        """Nodes as a GeoDataFrame of Points in EPSG:4326 (shallow copy)."""
+        return self._nodes_gdf.copy(deep=False)
+
+    @property
+    def edges_gdf(self) -> gpd.GeoDataFrame:
+        """Edges as a GeoDataFrame in EPSG:4326, with straight lines where geometry is missing (shallow copy)."""
+        return self._edges_gdf.copy(deep=False)
 
     @cached_property
     def _filled_geometries(self) -> np.ndarray:
@@ -474,10 +483,9 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
 
     def to_geodataframes(self, crs: Any = None) -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
         """Nodes and edges as GeoDataFrames, projected to ``crs`` if given."""
-        nodes, edges = self.nodes_gdf, self.edges_gdf
         if crs is None:
-            return nodes.copy(deep=False), edges.copy(deep=False)
-        return nodes.to_crs(crs), edges.to_crs(crs)
+            return self.nodes_gdf, self.edges_gdf
+        return self._nodes_gdf.to_crs(crs), self._edges_gdf.to_crs(crs)
 
     def node_coordinates(self, ids: Any = None, crs: Any = None) -> np.ndarray:
         """Node coordinates as an array of ``(y, x)`` rows.
@@ -592,7 +600,7 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
         """
         directed = self._directed if directed is None else bool(directed)
         G = nx.MultiDiGraph() if directed else nx.MultiGraph()
-        G.graph.update(self._metadata)
+        G.graph.update(copy.deepcopy(self._metadata))
         G.graph["crs"] = WGS84
 
         with _collector_paused():
@@ -645,8 +653,8 @@ def _prepare_nodes(nodes: pd.DataFrame, crs: Any) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Nodes need {missing} columns")
 
-    x = table["x"].to_numpy(dtype=np.float64)
-    y = table["y"].to_numpy(dtype=np.float64)
+    x = table["x"].to_numpy(dtype=np.float64, copy=True)
+    y = table["y"].to_numpy(dtype=np.float64, copy=True)
     if np.isnan(x).any() or np.isnan(y).any():
         raise ValueError("Node coordinates must not be missing")
     if not is_wgs84(source_crs):
@@ -658,8 +666,8 @@ def _prepare_nodes(nodes: pd.DataFrame, crs: Any) -> pd.DataFrame:
         "y": np.asarray(y, dtype=np.float64),
         "kind": kinds,
     }
-    columns.update({c: table[c] for c in table.columns if c not in RESERVED_NODE_COLUMNS})
-    return pd.DataFrame(columns, index=table.index, copy=False)
+    columns.update({c: table[c].copy(deep=True) for c in table.columns if c not in RESERVED_NODE_COLUMNS})
+    return pd.DataFrame(columns, index=table.index.copy(deep=True), copy=False)
 
 
 def _prepare_edges(
@@ -695,7 +703,7 @@ def _prepare_edges(
     key = table["key"].to_numpy()
     if len(key) and (key.min() < 0 or key.max() > np.iinfo(np.int16).max):
         raise ValueError("Edge keys must be between 0 and 32767")
-    key = key.astype(np.int16)
+    key = key.astype(np.int16, copy=True)
     if directed:
         repeated = repeated_rows(pu, pv, key)
     else:
@@ -705,7 +713,7 @@ def _prepare_edges(
         raise ValueError(f"{int(repeated.sum())} edges repeat a (u, v, key), for example {sample}")
 
     if "geometry" in table.columns:
-        geoms = table["geometry"].to_numpy(dtype=object).copy()
+        geoms = table["geometry"].to_numpy(dtype=object, copy=True)
         absent = pd.isna(geoms)
         geoms[absent] = None
         present = np.flatnonzero(~absent)
@@ -719,7 +727,7 @@ def _prepare_edges(
         geoms = None
 
     if "length" in table.columns:
-        length = table["length"].to_numpy(dtype=np.float64).copy()
+        length = table["length"].to_numpy(dtype=np.float64, copy=True)
     else:
         length = np.full(len(table), np.nan)
     todo = np.flatnonzero(np.isnan(length))
@@ -733,14 +741,14 @@ def _prepare_edges(
 
     kinds = as_kinds(table["kind"] if "kind" in table.columns else None, "road", EDGE_KINDS, len(table))
     columns = {
-        "u": table["u"].to_numpy(),
-        "v": table["v"].to_numpy(),
+        "u": table["u"].to_numpy(copy=True),
+        "v": table["v"].to_numpy(copy=True),
         "key": key,
         "length": length,
         "kind": kinds,
     }
     skip = (*_EDGE_ID_COLUMNS, "length", "kind", "geometry")
-    columns.update({c: table[c] for c in table.columns if c not in skip})
+    columns.update({c: table[c].copy(deep=True) for c in table.columns if c not in skip})
     if geoms is not None:
         columns["geometry"] = geoms
     prepared = pd.DataFrame(columns, index=table.index, copy=False)

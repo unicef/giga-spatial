@@ -70,7 +70,7 @@ Network-level fields:
 
 ### Immutability and caching
 
-Every edit returns a new `SpatialNetwork` (ADR 0004). There is no `inplace=` option. Unchanged columns are shared between the old and new network, not copied. Never mutate a table that another network may share; build a new column or a new table instead.
+Every edit returns a new `SpatialNetwork` (ADR 0004). There is no `inplace=` option. The constructor copies caller tables so edits to input frames cannot mutate the network, while derived networks share unchanged columns rather than copying them. Never mutate a table that another network may share; build a new column or a new table instead. Accessors preserve this boundary: `nodes`, `edges`, `nodes_gdf`, `edges_gdf`, and `node_index` return shallow copies, `metadata` is deep-copied at public boundaries, and `adjacency()` returns a wrapper over read-only CSR arrays.
 
 Each instance caches its derived structures lazily:
 
@@ -109,8 +109,8 @@ Because networks never change, these caches never need to be invalidated.
 
 | Accessor | Returns |
 |---|---|
-| `nodes`, `edges` | the tables; cheap |
-| `nodes_gdf`, `edges_gdf` | GeoDataFrames in EPSG:4326, built on first access and cached; missing edge geometries are filled with straight lines in one vectorized call |
+| `nodes`, `edges` | shallow copies of the tables; cheap |
+| `nodes_gdf`, `edges_gdf` | shallow copies of GeoDataFrames in EPSG:4326, built on first access and cached; missing edge geometries are filled with straight lines in one vectorized call |
 | `to_geodataframes(crs=None)` | `(nodes_gdf, edges_gdf)`, projected if `crs` is given |
 | `node_coordinates(ids=None, crs=None)` | numpy array of `(y, x)` |
 | `degree(directed=None)` | Series of node degrees |
@@ -118,8 +118,8 @@ Because networks never change, these caches never need to be invalidated.
 | `total_length(by=None)` | meters, optionally grouped by a column such as `kind` |
 | `to_networkx(directed=None)` | a new networkx graph each call, not cached: `MultiDiGraph` or `MultiGraph` with all attributes |
 | `to_pandana(weight=None)` | a pandana network with `twoway` set to `not directed`; IDs are validated first, because pandana raises a cryptic dtype error on unknown IDs |
-| `adjacency(weight=None, directed=None)` | scipy CSR matrix; parallel edges keep the minimum weight |
-| `node_index` | maps adjacency positions to node IDs and back |
+| `adjacency(weight=None, directed=None)` | scipy CSR matrix over read-only arrays (call `.copy()` to mutate); parallel edges keep the minimum weight |
+| `node_index` | shallow copy of the node ID index, mapping adjacency positions to node IDs and back |
 | `clip(geometry, predicate="intersects")` | the edges matching the predicate and their endpoints |
 | `len()`, `info()`, `repr` | size and summary |
 

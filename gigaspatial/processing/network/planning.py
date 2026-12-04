@@ -259,7 +259,7 @@ class ConnectionPlanner:
             raise ValueError("The plan was made for other terminals; improve it with the planner that made it")
         started = time.perf_counter()
         deadline = np.inf if time_limit is None else started + float(time_limit)
-        ids = self.network.node_index
+        ids = self.network._nodes.index
         reached = plan.terminals["status"].isin(["connected", "root"]).to_numpy()
         planned = np.unique(self._terminal[reached])
         graph = self._graph
@@ -356,7 +356,7 @@ class ConnectionPlanner:
         if rollout is not None:
             terminals = _with_rollout(terminals, self._terminal, self._root, *rollout)
         summed = ("length",) if self.weight == "length" else ("length", self.weight)
-        contracted = sub.simplify(keep=self.network.node_index.take(kept), sum_columns=summed)
+        contracted = sub.simplify(keep=self.network._nodes.index.take(kept), sum_columns=summed)
         status = terminals["status"].value_counts()
         metadata = {
             "method": method,
@@ -413,7 +413,7 @@ class ConnectionPlanner:
             at = self._terminal
             found = reached & (nearest[at] >= 0)
             distance[found] = dist[at[found]]
-            root[found] = self.network.node_index.take(nearest[at[found]]).to_numpy()
+            root[found] = self.network._nodes.index.take(nearest[at[found]]).to_numpy()
             if bridge.any():
                 bridged = _uses_bridge(predecessors, pairs[bridge], n)[at] & found
         elif bridge.any():
@@ -488,7 +488,7 @@ def _bridge_table(
     network: "SpatialNetwork", bridges: _Bridges, link: np.ndarray, bridge_cost: float, weight: str
 ) -> pd.DataFrame:
     a, b, length = bridges.a[link], bridges.b[link], bridges.length[link]
-    ids = network.node_index
+    ids = network._nodes.index
     columns = {
         "u": ids.take(a),
         "v": ids.take(b),
