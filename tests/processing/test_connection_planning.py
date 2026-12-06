@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import shapely
 from networkx.algorithms.approximation import steiner_tree
+from packaging.version import Version
 from scipy.sparse.csgraph import dijkstra
 
 from gigaspatial.processing.network import ConnectionPlan, ConnectionPlanner, SpatialNetwork
@@ -67,6 +68,10 @@ def test_the_methods_on_a_chain(chain):
     assert nearest.terminals.loc["B", "root"] == "R2" and nearest.terminals.loc["B", "distance"] == 10.5
 
 
+@pytest.mark.skipif(
+    Version(nx.__version__) < Version("3.3"),
+    reason="networkx < 3.3 ignores custom weight in _mehlhorn_steiner_tree (networkx PR #6681)",
+)
 def test_rooted_tree_matches_networkx_on_the_virtual_root_graph(connected, chosen):
     terminals, roots = chosen
     plan = ConnectionPlanner(connected, terminals, roots=roots).plan("steiner")

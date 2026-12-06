@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from networkx.algorithms.approximation import steiner_tree
+from packaging.version import Version
 from shapely.geometry import LineString
 
 from gigaspatial.processing.network import SpatialNetwork
@@ -166,6 +167,10 @@ def chosen(connected):
     return list(ids[rng.choice(len(ids), 30, replace=False)]), list(ids[rng.choice(len(ids), 3, replace=False)])
 
 
+@pytest.mark.skipif(
+    Version(nx.__version__) < Version("3.3"),
+    reason="networkx < 3.3 ignores custom weight in _mehlhorn_steiner_tree (networkx PR #6681)",
+)
 def test_steiner_matches_networkx(connected, chosen):
     terminals, _ = chosen
     tree = connected.connecting_subnetwork(terminals, method="steiner")
