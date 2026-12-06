@@ -49,7 +49,7 @@ So insert all your points in one call where you can, rather than in many calls o
 
 **Totals on split and joined edges.** Only the weight column is shared between the pieces of a split road and added up when edges are joined. A total such as a cost per edge is copied to both pieces when a road is split. Keep a rate per metre beside it and compute totals after inserting points (see [Editing](editing.md#attributes-and-weights)).
 
-**Do not change the tables in place.** `network.nodes` and `network.edges` share their columns with the network. Assigning to a cell of them can change other networks that share the column. Use `set_node_attribute`, `update_edges`, and the other editing methods.
+**Do not change the tables in place.** `network.nodes`, `network.edges`, `network.nodes_gdf`, and `network.edges_gdf` share their underlying columns with the network or its cache. On pandas 2 without Copy-on-Write, assigning to a cell of them can change other networks or cached GeoDataFrames that share the column. Use `set_node_attribute`, `update_edges`, and the other editing methods.
 
 **`concat` and overlapping roads.** `SpatialNetwork.concat` keeps one edge per `(u, v, key)`. Two networks fetched separately from Overpass for overlapping areas can number parallel edges differently, so the same road can appear twice. Load overlapping areas through `OSMRoadsHandler`, which combines extracts by OpenStreetMap way, or fetch one area that covers both.
 

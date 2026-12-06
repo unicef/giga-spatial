@@ -573,7 +573,11 @@ def _assigned(values: Any, n: int, current: Optional[pd.Series], lookup) -> Any:
         return np.full(n, values, dtype=object if isinstance(values, str) or values is None else None)
     if len(values) != n:
         raise ValueError(f"Expected {n} values, got {len(values)}")
-    return values
+    if isinstance(values, (pd.api.extensions.ExtensionArray, pd.Index)):
+        return values.copy()
+    if isinstance(values, np.ndarray):
+        return np.array(values, copy=True)
+    return list(values)
 
 
 def _merged(n: int, positions: np.ndarray, values: pd.Series, current: Optional[pd.Series], skip_missing: bool) -> Any:

@@ -41,7 +41,10 @@ def test_adjacency_keeps_the_shortest_parallel_edge_and_is_cached():
     net = line()
     matrix = net.adjacency()
     assert matrix[0, 1] == 10.0 and matrix[1, 0] == 0 and matrix.nnz == 3
-    assert net.adjacency() is matrix
+    again = net.adjacency()
+    assert again is not matrix
+    assert np.shares_memory(again.data, matrix.data)
+    assert (again != matrix).nnz == 0
     symmetric = net.adjacency(directed=False)
     assert symmetric[1, 0] == 10.0 and symmetric.nnz == 6
     assert (line(directed=False).adjacency() != symmetric).nnz == 0

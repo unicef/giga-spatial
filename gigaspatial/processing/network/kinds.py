@@ -17,7 +17,7 @@ def as_kinds(values: Any, default: str, known: Tuple[str, ...], length: int) -> 
     if np.ndim(values) == 0:
         values = np.full(length, values, dtype=object)
     if isinstance(getattr(values, "dtype", None), pd.CategoricalDtype) and not pd.isna(values).any():
-        categorical = pd.Categorical(values)
+        categorical = pd.Categorical(values).copy()
     else:
         categorical = pd.Categorical(pd.Series(values, dtype=object).fillna(default))
     extra = [c for c in categorical.categories if c not in known]
