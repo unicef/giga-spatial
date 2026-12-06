@@ -49,6 +49,7 @@ profile.share
 
 # tests
 *.ipynb
+!examples/*.ipynb
 !overrides/
 !overrides/**/*.html
 !tests/data/**/*.parquet
