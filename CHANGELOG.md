@@ -26,6 +26,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   **NetworkX < 3.3 Steiner test compatibility (`tests/processing/test_spatial_network_reduction.py`, `tests/processing/test_connection_planning.py`)**
+    -   Skipped `test_steiner_matches_networkx` and `test_rooted_tree_matches_networkx_on_the_virtual_root_graph` when `networkx < 3.3` due to upstream custom-weight bug in `_mehlhorn_steiner_tree` (networkx PR #6681).
+
 -   **SpatialNetwork immutability leaks (`gigaspatial/processing/network/core.py`, `algorithms.py`, `editing.py`, `kinds.py`)**
     -   `_prepare_nodes` and `_prepare_edges` now copy caller coordinates, endpoints, custom weight columns, categorical kinds, indices, and all attribute columns at construction, and `_assigned` copies array-like inputs passed to `set_node_attribute` and `set_edge_attribute`, so mutating caller data after construction or attribute assignment leaves the network and its cached structures unchanged.
     -   `adjacency()` now marks the cached CSR `data`, `indices`, and `indptr` arrays (and cached transposed matrix) read-only and returns a zero-copy `csr_matrix` wrapper, so in-place writes raise `ValueError` and attribute rebinding (`adj.data = ...`) does not poison cached routing matrices.
