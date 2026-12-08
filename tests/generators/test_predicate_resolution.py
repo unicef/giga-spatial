@@ -65,8 +65,9 @@ def test_wp_pop_explicit_intersects_without_radius_raises_with_hint(
 ):
     handler = make_worldpop_handler()
     gen = _make_poi_gen(tmp_path)
-    with pytest.raises(ValueError, match="at_point"):
-        gen.map_wp_pop(country="RWA", predicate="intersects", handler=handler)
+    for bad_pred in ("intersects", "fractional", "within"):
+        with pytest.raises(ValueError, match="at_point"):
+            gen.map_wp_pop(country="RWA", predicate=bad_pred, handler=handler)
 
 
 def test_wp_pop_at_point_rejected_with_radius_or_on_zonal_generator(
@@ -255,7 +256,7 @@ def test_map_rwi_predicate_resolution_and_at_point(tmp_path):
 
 
 def test_map_ghsl_pop_predicate_resolution_and_at_point(
-    tmp_path, make_ghsl_handler
+    tmp_path, make_ghsl_handler, caplog
 ):
     store = LocalDataStore(base_path=tmp_path)
     handler = make_ghsl_handler(
@@ -289,10 +290,11 @@ def test_map_ghsl_pop_predicate_resolution_and_at_point(
             resolution=1000, predicate="at_point", handler=handler
         )
 
-    with pytest.raises(ValueError, match="at_point"):
-        _make_poi_gen(tmp_path).map_ghsl_pop(
-            resolution=1000, predicate="intersects", handler=handler
-        )
+    for bad_pred in ("intersects", "fractional"):
+        with pytest.raises(ValueError, match="at_point"):
+            _make_poi_gen(tmp_path).map_ghsl_pop(
+                resolution=1000, predicate=bad_pred, handler=handler
+            )
 
     poi_default = _make_poi_gen(tmp_path).map_ghsl_pop(
         resolution=1000, map_radius_meters=500, handler=handler
@@ -304,6 +306,25 @@ def test_map_ghsl_pop_predicate_resolution_and_at_point(
         handler=handler,
     )
     pd.testing.assert_frame_equal(poi_default, poi_intersects)
+
+    handler_100 = make_ghsl_handler(
+        product="GHS_POP",
+        resolution=100,
+        coord_system=4326,
+        store=store,
+        subdir="gp100",
+    )
+    poi_100_gen = _make_poi_gen(tmp_path)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=poi_100_gen.logger.name):
+        poi_100_frac = poi_100_gen.map_ghsl_pop(
+            resolution=100, map_radius_meters=500, predicate="fractional", handler=handler_100
+        )
+    poi_100_intersects = _make_poi_gen(tmp_path).map_ghsl_pop(
+        resolution=100, map_radius_meters=500, predicate="intersects", handler=handler_100
+    )
+    assert any("Using `intersects` as predicate" in rec.message for rec in caplog.records)
+    pd.testing.assert_frame_equal(poi_100_frac, poi_100_intersects)
 
     zonal_default = _make_straddling_zonal_gen(tmp_path).map_ghsl_pop(
         resolution=1000, handler=handler

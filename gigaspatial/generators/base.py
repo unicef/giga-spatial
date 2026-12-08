@@ -316,6 +316,7 @@ class BaseViewGenerator:
         *,
         allowed: tuple[str, ...],
         zonal_default: str = "intersects",
+        require_radius_for: tuple[str, ...] = (),
     ) -> str:
         """Resolve an optional spatial predicate from the generator's target geometry."""
         if predicate is None:
@@ -339,7 +340,30 @@ class BaseViewGenerator:
                     "predicate='at_point' cannot be used with map_radius_meters."
                 )
 
+        if (
+            self._is_point_generator
+            and map_radius_meters is None
+            and predicate in require_radius_for
+        ):
+            raise ValueError(
+                f"map_radius_meters must be provided on PoiViewGenerator for "
+                f"predicate='{predicate}'. Pass predicate='at_point' or "
+                f"omit predicate to sample at the POI."
+            )
+
         return predicate
+
+    def _resolve_100m_fractional_fallback(
+        self, resolved_predicate: str, resolution: int
+    ) -> str:
+        """Fall back from unsupported 100m fractional aggregation to a supported predicate."""
+        if resolved_predicate == "fractional" and resolution == 100:
+            fallback = "intersects" if self._is_point_generator else "centroid_within"
+            self.logger.warning(
+                f"Fractional aggregations only supported for datasets with 1000m resolution. Using `{fallback}` as predicate"
+            )
+            return fallback
+        return resolved_predicate
 
     def _warn_if_subpixel_zones(
         self,
@@ -902,17 +926,8 @@ class BaseViewGenerator:
             map_radius_meters,
             allowed=("at_point", "centroid_within", "intersects", "fractional", "within"),
             zonal_default="centroid_within",
+            require_radius_for=("intersects", "fractional", "within"),
         )
-        if (
-            self._is_point_generator
-            and map_radius_meters is None
-            and resolved_predicate in ("intersects", "fractional", "within")
-        ):
-            raise ValueError(
-                f"map_radius_meters must be provided on PoiViewGenerator for "
-                f"predicate='{resolved_predicate}'. Pass predicate='at_point' or "
-                f"omit predicate to sample at the POI."
-            )
         self._validate_output_columns([output_column], overwrite=overwrite)
         country = self._resolve_country(country)
         eff_ensure = self._resolve_ensure_available(ensure_available)
@@ -937,12 +952,9 @@ class BaseViewGenerator:
             f"Mapping WorldPop Population data (year: {handler.config.year}, resolution: {handler.config.resolution}m)"
         )
 
-        if resolved_predicate == "fractional" and handler.config.resolution == 100:
-            fallback = "intersects" if self._is_point_generator else "centroid_within"
-            self.logger.warning(
-                f"Fractional aggregations only supported for datasets with 1000m resolution. Using `{fallback}` as predicate"
-            )
-            resolved_predicate = fallback
+        resolved_predicate = self._resolve_100m_fractional_fallback(
+            resolved_predicate, handler.config.resolution
+        )
 
         if resolved_predicate in ("at_point", "centroid_within", "intersects"):
             all_touched = resolved_predicate == "intersects"
@@ -1048,7 +1060,7 @@ class BaseViewGenerator:
         overwrite: bool,
         all_touched: bool = False,
         warn_subpixel: bool = False,
-        kwargs: Dict[str, Any],
+        **kwargs,
     ) -> pd.DataFrame:
         coord_system = kwargs.pop("coord_system", None)
         if handler is None:
@@ -1111,7 +1123,7 @@ class BaseViewGenerator:
             map_radius_meters=map_radius_meters,
             ensure_available=ensure_available,
             overwrite=overwrite,
-            kwargs=kwargs,
+            **kwargs,
         )
 
     def map_built_s(
@@ -1215,17 +1227,8 @@ class BaseViewGenerator:
             map_radius_meters,
             allowed=("at_point", "centroid_within", "intersects", "fractional"),
             zonal_default="centroid_within",
+            require_radius_for=("intersects", "fractional"),
         )
-        if (
-            self._is_point_generator
-            and map_radius_meters is None
-            and resolved_predicate in ("intersects", "fractional")
-        ):
-            raise ValueError(
-                f"map_radius_meters must be provided on PoiViewGenerator for "
-                f"predicate='{resolved_predicate}'. Pass predicate='at_point' or "
-                f"omit predicate to sample at the POI."
-            )
         self._validate_output_columns([output_column], overwrite=overwrite)
         eff_ensure = self._resolve_ensure_available(ensure_available)
         handler = handler or GHSLDataHandler(
@@ -1236,12 +1239,9 @@ class BaseViewGenerator:
             **kwargs,
         )
 
-        if resolved_predicate == "fractional" and handler.config.resolution == 100:
-            fallback = "intersects" if self._is_point_generator else "centroid_within"
-            self.logger.warning(
-                f"Fractional aggregations only supported for datasets with 1000m resolution. Using `{fallback}` as predicate"
-            )
-            resolved_predicate = fallback
+        resolved_predicate = self._resolve_100m_fractional_fallback(
+            resolved_predicate, handler.config.resolution
+        )
 
         if resolved_predicate == "fractional":
             target_gdf = self._resolve_target_geometries(
@@ -1271,7 +1271,7 @@ class BaseViewGenerator:
             overwrite=overwrite,
             all_touched=(resolved_predicate == "intersects"),
             warn_subpixel=(resolved_predicate == "centroid_within"),
-            kwargs=kwargs,
+            **kwargs,
         )
 
     def map_rwi(
