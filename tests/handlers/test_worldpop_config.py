@@ -729,3 +729,31 @@ class TestFilterPathsMixedCorpus:
         assert "RWA_F_5_2020.tif" in names
         assert "RWA_T_Under_18_2020.tif" not in names
         assert "RWA_F_M_PRIMARY_2020.tif" not in names
+
+
+def test_documented_under_18_and_school_age_handler_configs(tmp_path):
+    """Handler constructions documented in population-accessibility.md succeed without warnings."""
+    from gigaspatial import WPPopulationHandler
+
+    under_18 = WPPopulationHandler(
+        project="age_structures",
+        under_18=True,
+        resolution=100,
+        base_path=tmp_path,
+    )
+    assert under_18.config.release == "GR2"
+    assert under_18.config.resolution == 100
+    assert under_18.config.dataset_category == "G2_Age_U18_R25A_100m"
+
+    school_age = WPPopulationHandler(
+        release="GR1",
+        project="age_structures",
+        year=2020,
+        constrained=False,
+        school_age=True,
+        base_path=tmp_path,
+    )
+    assert school_age.config.release == "GR1"
+    assert school_age.config.year == 2020
+    assert school_age.config.constrained is False
+    assert school_age.config.dataset_category == "sapya1km"

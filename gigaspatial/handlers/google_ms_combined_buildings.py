@@ -229,7 +229,7 @@ class GoogleMSBuildingsConfig(BaseHandlerConfig):
         """
         if not isinstance(source, str):
             raise ValueError(
-                f"Unsupported source type: {type(source)}"
+                f"Unsupported source type: {type(source)}. "
                 "Please use country-based (str) filtering."
             )
 
@@ -551,16 +551,14 @@ class GoogleMSBuildingsHandler(BaseHandler):
 
     Features:
     - Cloud-native GeoParquet streaming
-    - Automatic partition discovery by geometry
+    - Automatic partition discovery by country (name or ISO code)
     - Source filtering (Google/Microsoft)
     - Confidence score filtering
     - Local caching for repeated access
 
     Example:
-        >>> config = GoogleMSBuildingsConfig()
-        >>> handler = GoogleMSBuildingsHandler(config)
-        >>> geometry = Polygon([...])  # Your area of interest
-        >>> buildings = handler.load_data(geometry)
+        >>> handler = GoogleMSBuildingsHandler()
+        >>> buildings = handler.load_data("RWA")
     """
 
     def __init__(
@@ -752,7 +750,7 @@ class GoogleMSBuildingsHandler(BaseHandler):
         Automatically generates the caches if they do not exist.
 
         Args:
-            source: specification of the data to load (e.g., iso3 code, geometry).
+            source: Country name, ISO code, or explicit stored file paths.
             force: If True, forces regeneration of the cache.
             **kwargs: Resolve and download options.
 

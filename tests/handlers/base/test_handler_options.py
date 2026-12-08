@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import geopandas as gpd
 import pandas as pd
 import pytest
-from shapely.geometry import Point, box, mapping
+from shapely.geometry import Point, Polygon, box, mapping
 
 from gigaspatial.core.io.local_data_store import LocalDataStore
 
@@ -690,6 +690,17 @@ def test_google_ms_lists_the_units_of_every_available_country(google_ms, monkeyp
 
     assert formats == [google_ms.config.data_format]
     assert [u for u in units if "KEN" in u] and [u for u in units if "RWA" in u]
+
+
+def test_google_ms_rejects_geometry_source(google_ms):
+    geometry = Polygon([(30.0, -2.0), (30.2, -2.0), (30.2, -1.8), (30.0, -1.8)])
+    pattern = r"Unsupported source type: .*\. Please use country-based \(str\) filtering\."
+
+    with pytest.raises(ValueError, match=pattern):
+        google_ms.config.get_relevant_data_units(geometry)
+
+    with pytest.raises(ValueError, match=pattern):
+        google_ms.load_data(geometry, ensure_available=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
