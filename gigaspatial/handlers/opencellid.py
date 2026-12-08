@@ -15,7 +15,7 @@ import logging
 import dataclasses
 from typing import List, Optional, Tuple, Union
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from bs4 import BeautifulSoup
 import pycountry
 from pydantic.dataclasses import dataclass
@@ -52,6 +52,67 @@ def _unmasked_url_variants(url: str, token: str) -> Tuple[str, ...]:
     if path_and_query and path_and_query != url:
         variants.append(path_and_query)
     return tuple(variants)
+
+
+def _normalize_download_url(download_url: str) -> str:
+    """Strip any legacy ``token`` query parameter from ``download_url``."""
+    parsed = urlparse(download_url)
+    filtered_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() != "token"
+    ]
+    return urlunparse(parsed._replace(query=urlencode(filtered_params)))
+
+
+def _normalize_header(text: str) -> str:
+    """Normalize an HTML table header for case- and whitespace-insensitive matching."""
+    return " ".join(text.split()).lower()
+
+
+def _table_column_indices(table) -> Optional[Tuple[int, int]]:
+    """Return ``(country_code_idx, files_idx)`` if ``table`` has both columns."""
+    header_row = table.find("thead")
+    if header_row is not None:
+        header_cells = header_row.find_all("th")
+    else:
+        first_tr = next((tr for tr in table.find_all("tr") if tr.find("th")), None)
+        header_cells = first_tr.find_all("th") if first_tr is not None else []
+    headers = [_normalize_header(th.get_text(" ", strip=True)) for th in header_cells]
+    code_idx = next((i for i, h in enumerate(headers) if h == "country code"), None)
+    files_idx = next((i for i, h in enumerate(headers) if "files" in h), None)
+    if code_idx is None or files_idx is None:
+        return None
+    return code_idx, files_idx
+
+
+def _find_downloads_table(soup: BeautifulSoup):
+    """Find the OpenCellID downloads table and its (country_code, files) column indices."""
+    preferred = soup.find("table", {"id": "regions"})
+    if preferred is not None:
+        indices = _table_column_indices(preferred)
+        if indices is not None:
+            return preferred, indices[0], indices[1]
+
+    for table in soup.find_all("table"):
+        indices = _table_column_indices(table)
+        if indices is not None:
+            return table, indices[0], indices[1]
+    return None
+
+
+def _extract_table_rows(table) -> list:
+    """Return data rows from ``table``, with or without a ``<tbody>`` element."""
+    container = table.tbody if table.tbody is not None else table
+    return [tr for tr in container.find_all("tr") if tr.find("td")]
+
+
+def _check_api_error_text(text: str, cause: Optional[BaseException] = None) -> None:
+    """Raise a clear RuntimeError if ``text`` carries an OpenCellID error marker."""
+    if "RATE_LIMITED" in text:
+        raise RuntimeError("OpenCellID API rate limit exceeded.") from cause
+    if "INVALID_TOKEN" in text:
+        raise RuntimeError("OpenCellID rejected the API token as invalid.") from cause
 
 
 class _OpenCellIDUnit(dict):
@@ -100,7 +161,7 @@ class OpenCellIDConfig(BaseHandlerConfig):
 
     base_path: Path = Field(default=global_config.get_path("opencellid", "bronze"))
     api_token: str = Field(default=global_config.OPENCELLID_ACCESS_TOKEN)
-    download_url: str = "https://opencellid.org/downloads.php?token="
+    download_url: str = "https://opencellid.org/downloads.php"
 
     units_match_country = True
     options_type = ResolveOptions
@@ -140,61 +201,68 @@ class OpenCellIDConfig(BaseHandlerConfig):
         Returns:
             A list of dictionaries containing 'url' and 'country'.
         """
-        url = f"{self.download_url}{self.api_token}"
+        if not self.api_token or not self.api_token.strip():
+            raise ValueError(
+                "OpenCellID API token is not set; set OPENCELLID_ACCESS_TOKEN or pass api_token."
+            )
+
+        endpoint_url = _normalize_download_url(self.download_url)
         country_alpha2 = search_key.upper()
+        secrets = tuple(
+            dict.fromkeys(
+                (
+                    *_unmasked_url_variants(self.download_url, self.api_token),
+                    *_unmasked_url_variants(endpoint_url, self.api_token),
+                    self.api_token,
+                )
+            )
+        )
 
         try:
             self.logger.info(f"Fetching download links for country: {country_alpha2}")
-            response = requests.get(url, timeout=30)
+            response = requests.post(
+                endpoint_url,
+                data={"token": self.api_token},
+                timeout=30,
+            )
             response.raise_for_status()
-            html_content = response.text
-            soup = BeautifulSoup(html_content, "lxml")
-            table = soup.find("table", {"id": "regions"})
+            soup = BeautifulSoup(response.text, "lxml")
+            found = _find_downloads_table(soup)
 
-            if not table:
+            if found is None:
                 raise ValueError(
-                    "Could not find cell tower data table on OpenCellID website"
+                    "OpenCellID returned no download table; the token may be invalid or the page layout changed."
                 )
 
-            # Parse table headers
-            t_headers = []
-            for th in table.find_all("th"):
-                t_headers.append(th.text.replace("\n", " ").strip())
+            table, code_idx, files_idx = found
+            min_cols = max(code_idx, files_idx) + 1
+            for tr in _extract_table_rows(table):
+                tds = tr.find_all("td")
+                if len(tds) < min_cols:
+                    continue
+                row_code = tds[code_idx].get_text(strip=True).upper()
+                if row_code == country_alpha2:
+                    links = [
+                        urljoin(endpoint_url, href.strip())
+                        for a in tds[files_idx].find_all("a")
+                        for href in [a.get("href")]
+                        if isinstance(href, str) and href.strip()
+                    ]
+                    if not links:
+                        raise ValueError(
+                            f"OpenCellID lists {country_alpha2} but has no files for it right now."
+                        )
+                    return [
+                        _OpenCellIDUnit({"url": link, "country": country_alpha2})
+                        for link in links
+                    ]
 
-            # Parse table data
-            table_data = []
-            for tr in table.tbody.find_all("tr"):
-                t_row = {}
-                for td, th in zip(tr.find_all("td"), t_headers):
-                    if "Files" in th:
-                        t_row[th] = [a.get("href") for a in td.find_all("a")]
-                    else:
-                        t_row[th] = td.text.replace("\n", "").strip()
-                table_data.append(t_row)
-
-            cell_dict = pd.DataFrame(table_data)
-
-            if "Country Code" not in cell_dict.columns:
-                raise ValueError(
-                    "Could not find 'Country Code' column in OpenCellID table."
-                )
-
-            if country_alpha2 not in cell_dict["Country Code"].values:
-                raise ValueError(
-                    f"Country code {country_alpha2} not found in OpenCellID database"
-                )
-
-            links = cell_dict[cell_dict["Country Code"] == country_alpha2][
-                "Files (grouped by MCC)"
-            ].values[0]
-
-            return [
-                _OpenCellIDUnit({"url": link, "country": country_alpha2})
-                for link in links
-            ]
+            raise ValueError(
+                f"Country code {country_alpha2} not found in OpenCellID database."
+            )
 
         except Exception as e:
-            _sanitize_exception(e, _unmasked_url_variants(url, self.api_token))
+            _sanitize_exception(e, secrets)
             self.logger.error(f"Error fetching download links: {e}")
             raise
 
@@ -213,7 +281,7 @@ class OpenCellIDConfig(BaseHandlerConfig):
         country = unit["country"].lower()
 
         # Extract filename from URL parameters if possible, otherwise use a hash or parts of the URL
-        # OpenCellID link example: https://opencellid.org/ocid/downloads?token=...&file=MCC-XXX.csv.gz
+        # OpenCellID link example: https://opencellid.org/ocid/downloads?token=...&type=mcc&file=648.csv.gz
         parsed_url = urlparse(url)
         params = parse_qs(parsed_url.query)
 
@@ -338,20 +406,23 @@ class OpenCellIDReader(BaseHandlerReader):
                     names=ocid_columns,
                     low_memory=False,
                 )
-                dfs.append(df)
             except Exception as e:
                 self.logger.error(f"Error reading file {path}: {e}")
-                # Check if it was a rate limit or token error hidden in the file
+                # Check if an API error marker was written instead of a gzipped CSV
+                snippet = ""
                 try:
-                    with self.data_store.open(str(path), "r") as ef:
-                        first_line = ef.readline()
-                        if "RATE_LIMITED" in first_line:
-                            raise RuntimeError("API rate limit exceeded!")
-                        if "INVALID_TOKEN" in first_line:
-                            raise RuntimeError("Invalid API token!")
-                except:
+                    with self.data_store.open(str(path), "rb") as ef:
+                        snippet = ef.read(1024).decode("utf-8", errors="replace")
+                except Exception:
                     pass
+                if snippet:
+                    _check_api_error_text(
+                        (snippet.splitlines() or [""])[0], cause=e
+                    )
                 raise
+            if not df.empty:
+                _check_api_error_text(str(df.iat[0, 0]))
+            dfs.append(df)
 
         if not dfs:
             return gpd.GeoDataFrame() if as_geodataframe else pd.DataFrame()

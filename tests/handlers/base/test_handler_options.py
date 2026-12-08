@@ -786,8 +786,8 @@ def test_opencellid_read_options_reach_the_reader(opencellid, tmp_path):
 def _opencellid_regions_html(link: str, country: str = "KE") -> str:
     return (
         "<table id='regions'>"
-        "<thead><tr><th>Country Code</th><th>Files (grouped by MCC)</th></tr></thead>"
-        f"<tbody><tr><td>{country}</td><td><a href='{link}'>MCC-639</a></td></tr></tbody>"
+        "<thead><tr><th>Country</th><th>Country code</th><th>Files by MCC</th></tr></thead>"
+        f"<tbody><tr><td>Kenya</td><td>{country}</td><td><a href='{link}'>639</a></td></tr></tbody>"
         "</table>"
     )
 
@@ -811,22 +811,24 @@ def test_opencellid_download_logs_redact_access_token(tmp_path, monkeypatch):
     from gigaspatial.handlers.opencellid import OpenCellIDHandler
 
     secret = "secret-ocid-token-123"
-    download_link = f"https://opencellid.org/ocid/downloads?token={secret}&file=MCC-639.csv.gz"
-    seen_urls = []
+    download_link = (
+        f"https://opencellid.org/ocid/downloads?token={secret}&type=mcc&file=639.csv.gz"
+    )
+    seen_calls = []
 
-    def _fake_get(url, **kwargs):
-        seen_urls.append(url)
+    def _fake_post(url, data=None, **kwargs):
+        seen_calls.append((url, data))
         return SimpleNamespace(
             text=_opencellid_regions_html(download_link),
             raise_for_status=lambda: None,
         )
 
     def _fake_stream(url, path, store, **kwargs):
-        seen_urls.append(url)
+        seen_calls.append(url)
         store.write_file(str(path), b"payload")
         return Path(path)
 
-    monkeypatch.setattr(ocid_module.requests, "get", _fake_get)
+    monkeypatch.setattr(ocid_module.requests, "post", _fake_post)
     monkeypatch.setattr(ocid_module, "stream_to_store", _fake_stream)
 
     logger, stream = _capture_logger("test.opencellid.info")
@@ -835,15 +837,15 @@ def test_opencellid_download_logs_redact_access_token(tmp_path, monkeypatch):
     )
 
     assert handler.ensure_data_available("KEN") is True
-    assert seen_urls == [
-        f"https://opencellid.org/downloads.php?token={secret}",
+    assert seen_calls == [
+        ("https://opencellid.org/downloads.php", {"token": secret}),
         download_link,
     ]
     logs = stream.getvalue()
     assert secret not in logs
     assert (
         "INFO:Downloading OpenCellID data from "
-        "https://opencellid.org/ocid/downloads?token=***&file=MCC-639.csv.gz"
+        "https://opencellid.org/ocid/downloads?token=***&type=mcc&file=639.csv.gz"
     ) in logs
 
 
@@ -856,7 +858,9 @@ def test_opencellid_error_logs_and_exceptions_redact_access_token(
     from gigaspatial.handlers.opencellid import OpenCellIDHandler
 
     secret = "secret-ocid-token-123"
-    download_link = f"https://opencellid.org/ocid/downloads?token={secret}&file=MCC-639.csv.gz"
+    download_link = (
+        f"https://opencellid.org/ocid/downloads?token={secret}&type=mcc&file=639.csv.gz"
+    )
 
     # 1. Discovery failure (HTTPError carrying tokenized URL)
     resp = requests.Response()
@@ -869,7 +873,7 @@ def test_opencellid_error_logs_and_exceptions_redact_access_token(
             text="",
         )
 
-    monkeypatch.setattr(ocid_module.requests, "get", _fail_discovery)
+    monkeypatch.setattr(ocid_module.requests, "post", _fail_discovery)
 
     logger, stream = _capture_logger("test.opencellid.errors")
     handler = OpenCellIDHandler(
@@ -891,7 +895,7 @@ def test_opencellid_error_logs_and_exceptions_redact_access_token(
 
     monkeypatch.setattr(
         ocid_module.requests,
-        "get",
+        "post",
         lambda url, **kwargs: SimpleNamespace(
             text=_opencellid_regions_html(download_link),
             raise_for_status=lambda: None,
@@ -900,7 +904,7 @@ def test_opencellid_error_logs_and_exceptions_redact_access_token(
 
     def _fail_stream(url, path, store, **kwargs):
         max_retry = urllib3.exceptions.MaxRetryError(
-            None, f"/ocid/downloads?token={secret}&file=MCC-639.csv.gz"
+            None, f"/ocid/downloads?token={secret}&type=mcc&file=639.csv.gz"
         )
         try:
             raise max_retry

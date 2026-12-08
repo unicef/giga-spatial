@@ -41,6 +41,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   **OpenCellID POST token discovery and error handling (`gigaspatial/handlers/opencellid.py`)**
+    -   `OpenCellIDConfig` now defaults `download_url` to `https://opencellid.org/downloads.php`, strips any legacy `token` query parameter at request time, and submits `api_token` as POST form data (`token`) instead of a `?token=` GET URL.
+    -   Table discovery now prefers `id="regions"` with a header-matching fallback and matches `Country code` and `Files` columns case-insensitively, normalizes extracted `href`s with `urljoin`, fails fast on empty tokens, and raises clear `ValueError` messages when no download table is returned or a listed country has no files.
+    -   Fixed `OpenCellIDReader.load_from_paths` swallowing `INVALID_TOKEN` and `RATE_LIMITED` `RuntimeError`s inside `except: pass`, and checked decoded single-cell error payloads as well.
+
 -   **OSM POI Overpass URL routing (`gigaspatial/fetchers/osm/pois.py`, `gigaspatial/config.py`, `docs/getting-started/configuration.md`)**
     -   `OSMLocationFetcher` (resolving `base_url=None` to `config.OVERPASS_URL` on initialization, plus `get_admin_names` and `get_osm_countries`) now routes requests through `config.OVERPASS_URL` instead of hardcoding `https://overpass-api.de/api/interpreter`.
 
