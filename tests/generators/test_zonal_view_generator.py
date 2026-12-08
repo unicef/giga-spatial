@@ -303,8 +303,10 @@ def test_zonal_map_wp_pop_intersects_sum(tmp_path, make_worldpop_handler):
 
     by_id = view.set_index("zone_id")["wp_pop_sum"]
     assert by_id["sw_four"] == pytest.approx(46.0)
-    # half_top_c2 shares x=0.020 and y=0.030 edges with pixels (0,1)=2, (1,1)=6, (1,2)=7 -> 2 + 3 + 6 + 7 = 18.0
-    assert by_id["half_top_c2"] == pytest.approx(18.0)
+    # Under raster all_touched=True semantics, half_top_c2 (x in [0.020, 0.025],
+    # y in [0.030, 0.040]) touches only pixel (0, 2)=3; zero-area edge touches
+    # on x=0.020 / y=0.030 are excluded (changed from 18.0 in v0.13).
+    assert by_id["half_top_c2"] == pytest.approx(3.0)
     assert np.isnan(by_id["outside"])
 
 
@@ -348,6 +350,8 @@ def test_zonal_map_wp_pop_degree_of_urbanization_forces_median(
 
     by_id = view.set_index("zone_id")["dug_median"]
     assert by_id["sw_four"] == pytest.approx(12.5)
+    # Under raster all_touched=True semantics, half_top_c2 touches only pixel (0, 2)=12
+    # (zero-area edge touches with (0,1)=11, (1,1)=12, (1,2)=21 are excluded); median is 12.0.
     assert by_id["half_top_c2"] == pytest.approx(12.0)
     assert np.isnan(by_id["outside"])
 
@@ -492,11 +496,12 @@ def test_zonal_map_wp_pop_fractional_1000m_vs_100m_fallback_warning(
             handler=handler_100,
         )
 
-    assert any("intersects" in rec.message for rec in caplog.records)
-    # Falls back to edge-inclusive intersects (2 + 3 + 6 + 7 = 18.0)
-    assert view_100.set_index("zone_id").loc["half_top_c2", "pop_100"] == pytest.approx(
-        18.0
-    )
+    assert any("centroid_within" in rec.message for rec in caplog.records)
+    # Zonal 100m fractional falls back to centroid_within (rasterio includes center at x=0.025 -> 3.0, vs 18.0 under old polygonize)
+    by_id_100 = view_100.set_index("zone_id")["pop_100"]
+    assert by_id_100["sw_four"] == pytest.approx(46.0)
+    assert by_id_100["half_top_c2"] == pytest.approx(3.0)
+    assert np.isnan(by_id_100["outside"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -617,10 +622,11 @@ def test_zonal_map_ghsl_pop_intersects_and_fractional_1000m_vs_100m_fallback(
             handler=pop_100_h,
         )
 
-    assert any("intersects" in rec.message for rec in caplog.records)
-    assert view.set_index("zone_id").loc[
-        "sw_four", "ghsl_pop_100_fallback"
-    ] == pytest.approx(46.0)
+    assert any("centroid_within" in rec.message for rec in caplog.records)
+    by_id_ghsl_100 = view.set_index("zone_id")["ghsl_pop_100_fallback"]
+    assert by_id_ghsl_100["sw_four"] == pytest.approx(46.0)
+    assert by_id_ghsl_100["half_top_c2"] == pytest.approx(3.0)
+    assert np.isnan(by_id_ghsl_100["outside"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -764,7 +770,8 @@ def test_zonal_country_default_resolution_and_missing_country_raises(
         country="RWA", admin_level=1, admin_path=admin_path, data_store=store
     )
     view = admin_gen.map_wp_pop(output_column="wp_population", handler=wp_handler)
-    assert view.set_index("zone_id").loc["adm1", "wp_population"] == pytest.approx(136.0)
+    # Default predicate is centroid_within (9 interior/tie-broken pixel centers -> 108.0; intersects -> 136.0)
+    assert view.set_index("zone_id").loc["adm1", "wp_population"] == pytest.approx(108.0)
 
     plain_gen = _make_raster_zones(tmp_path)
     with pytest.raises(ValueError, match="country"):

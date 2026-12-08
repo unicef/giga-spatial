@@ -1,6 +1,10 @@
 """Tests for geometry-aware default predicate resolution and 'at_point'."""
 
+import logging
+from types import SimpleNamespace
+
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pytest
 from shapely.geometry import Polygon
@@ -84,7 +88,21 @@ def test_wp_pop_at_point_rejected_with_radius_or_on_zonal_generator(
         zonal_gen.map_wp_pop(country="RWA", predicate="at_point", handler=handler)
 
 
-def test_wp_pop_buffered_poi_and_zonal_default_to_intersects(
+def _make_straddling_zonal_gen(tmp_path):
+    """Zone whose interior covers 4 pixel centers but crosses into 5 neighbor pixels."""
+    zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["straddle"],
+            "geometry": [
+                Polygon([(0.002, 0.002), (0.002, 0.022), (0.022, 0.022), (0.022, 0.002)])
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    return ZonalViewGenerator(zones, data_store=LocalDataStore(base_path=tmp_path))
+
+
+def test_wp_pop_buffered_poi_defaults_to_intersects_and_zonal_to_centroid_within(
     tmp_path, make_worldpop_handler
 ):
     handler = make_worldpop_handler()
@@ -97,11 +115,18 @@ def test_wp_pop_buffered_poi_and_zonal_default_to_intersects(
     )
     pd.testing.assert_frame_equal(poi_default, poi_intersects)
 
-    zonal_default = _make_zonal_gen(tmp_path).map_wp_pop(country="RWA", handler=handler)
-    zonal_intersects = _make_zonal_gen(tmp_path).map_wp_pop(
+    zonal_default = _make_straddling_zonal_gen(tmp_path).map_wp_pop(
+        country="RWA", handler=handler
+    )
+    zonal_centroid = _make_straddling_zonal_gen(tmp_path).map_wp_pop(
+        country="RWA", predicate="centroid_within", handler=handler
+    )
+    zonal_intersects = _make_straddling_zonal_gen(tmp_path).map_wp_pop(
         country="RWA", predicate="intersects", handler=handler
     )
-    pd.testing.assert_frame_equal(zonal_default, zonal_intersects)
+    pd.testing.assert_frame_equal(zonal_default, zonal_centroid)
+    assert zonal_default.loc[0, "population"] == pytest.approx(46.0)
+    assert zonal_intersects.loc[0, "population"] == pytest.approx(90.0)
 
 
 def _make_two_tile_polygons():
@@ -264,6 +289,11 @@ def test_map_ghsl_pop_predicate_resolution_and_at_point(
             resolution=1000, predicate="at_point", handler=handler
         )
 
+    with pytest.raises(ValueError, match="at_point"):
+        _make_poi_gen(tmp_path).map_ghsl_pop(
+            resolution=1000, predicate="intersects", handler=handler
+        )
+
     poi_default = _make_poi_gen(tmp_path).map_ghsl_pop(
         resolution=1000, map_radius_meters=500, handler=handler
     )
@@ -275,10 +305,258 @@ def test_map_ghsl_pop_predicate_resolution_and_at_point(
     )
     pd.testing.assert_frame_equal(poi_default, poi_intersects)
 
-    zonal_default = _make_zonal_gen(tmp_path).map_ghsl_pop(
+    zonal_default = _make_straddling_zonal_gen(tmp_path).map_ghsl_pop(
         resolution=1000, handler=handler
     )
-    zonal_intersects = _make_zonal_gen(tmp_path).map_ghsl_pop(
+    zonal_centroid = _make_straddling_zonal_gen(tmp_path).map_ghsl_pop(
+        resolution=1000, predicate="centroid_within", handler=handler
+    )
+    zonal_intersects = _make_straddling_zonal_gen(tmp_path).map_ghsl_pop(
         resolution=1000, predicate="intersects", handler=handler
     )
-    pd.testing.assert_frame_equal(zonal_default, zonal_intersects)
+    pd.testing.assert_frame_equal(zonal_default, zonal_centroid)
+    assert zonal_default.loc[0, "ghsl_pop"] == pytest.approx(46.0)
+    assert zonal_intersects.loc[0, "ghsl_pop"] == pytest.approx(90.0)
+
+
+@pytest.mark.parametrize(
+    ("mapper", "resolution"),
+    [
+        ("wp_pop", 100),
+        ("wp_pop", 1000),
+        ("ghsl_pop", 100),
+        ("ghsl_pop", 1000),
+    ],
+)
+def test_zonal_population_default_conserves_raster_total_while_intersects_overcounts(
+    tmp_path, make_worldpop_handler, make_ghsl_handler, mapper, resolution
+):
+    raster = np.arange(1, 37, dtype=np.float32).reshape(6, 6)
+    expected_total = float(raster.sum())
+    bounds = (0.0, 0.0, 0.06, 0.06)
+    # 2x2 grid splitting across pixel interiors (pixel centers at 0.005 + 0.01*k)
+    zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["sw", "se", "nw", "ne"],
+            "geometry": [
+                Polygon([(0.0, 0.0), (0.0, 0.032), (0.028, 0.032), (0.028, 0.0)]),
+                Polygon([(0.028, 0.0), (0.028, 0.032), (0.06, 0.032), (0.06, 0.0)]),
+                Polygon([(0.0, 0.032), (0.0, 0.06), (0.028, 0.06), (0.028, 0.032)]),
+                Polygon([(0.028, 0.032), (0.028, 0.06), (0.06, 0.06), (0.06, 0.032)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    store = LocalDataStore(base_path=tmp_path)
+
+    if mapper == "wp_pop":
+        handler = make_worldpop_handler(
+            project="pop",
+            resolution=resolution,
+            subdir=f"wp_{resolution}",
+            country_rasters={
+                "RWA": [("https://data.worldpop.org/GIS/Population/rwa.tif", raster, bounds)]
+            },
+        )
+        view_default = ZonalViewGenerator(zones, data_store=store).map_wp_pop(
+            country="RWA", resolution=resolution, handler=handler
+        )
+        view_intersects = ZonalViewGenerator(zones, data_store=store).map_wp_pop(
+            country="RWA",
+            resolution=resolution,
+            predicate="intersects",
+            handler=handler,
+        )
+        col = "population"
+    else:
+        handler = make_ghsl_handler(
+            product="GHS_POP",
+            resolution=resolution,
+            coord_system=4326,
+            data=raster,
+            bounds_4326=bounds,
+            subdir=f"gp_{resolution}",
+        )
+        view_default = ZonalViewGenerator(zones, data_store=store).map_ghsl_pop(
+            resolution=resolution, handler=handler
+        )
+        view_intersects = ZonalViewGenerator(zones, data_store=store).map_ghsl_pop(
+            resolution=resolution, predicate="intersects", handler=handler
+        )
+        col = "ghsl_pop"
+
+    assert float(view_default[col].sum()) == pytest.approx(expected_total)
+    assert float(view_intersects[col].sum()) > expected_total
+
+
+def test_wp_pop_intersects_fast_path_parity_with_polygonize(
+    tmp_path, make_worldpop_handler, monkeypatch
+):
+    handler = make_worldpop_handler(project="pop", resolution=1000)
+    store = LocalDataStore(base_path=tmp_path)
+
+    # Zone edges stay strictly inside pixels (never sitting on 0.00, 0.01, ..., 0.04)
+    zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["z_sw", "z_mid", "z_out"],
+            "geometry": [
+                Polygon([(0.002, 0.002), (0.002, 0.018), (0.018, 0.018), (0.018, 0.002)]),
+                Polygon([(0.013, 0.013), (0.013, 0.027), (0.027, 0.027), (0.027, 0.013)]),
+                Polygon([(5.0, 5.0), (5.0, 5.1), (5.1, 5.1), (5.1, 5.0)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    pop_polys = handler.load_into_geodataframe("RWA")
+    expected_zonal = ZonalViewGenerator(zones, data_store=store).map_polygons(
+        polygons=pop_polys,
+        value_columns="pixel_value",
+        aggregation="sum",
+        predicate="intersects",
+        output_column="population",
+    )
+    expected_poi = _make_poi_gen(tmp_path).map_polygons(
+        polygons=pop_polys,
+        value_columns="pixel_value",
+        aggregation="sum",
+        predicate="intersects",
+        map_radius_meters=500,
+        output_column="population",
+    )
+
+    def _forbid_polygonize(*args, **kwargs):
+        raise AssertionError("intersects should use fast raster masking, not polygonize")
+
+    monkeypatch.setattr(handler, "load_into_geodataframe", _forbid_polygonize)
+
+    actual_zonal = ZonalViewGenerator(zones, data_store=store).map_wp_pop(
+        country="RWA", predicate="intersects", handler=handler
+    )
+    actual_poi = _make_poi_gen(tmp_path).map_wp_pop(
+        country="RWA", map_radius_meters=500, predicate="intersects", handler=handler
+    )
+    pd.testing.assert_frame_equal(actual_zonal, expected_zonal, check_dtype=False)
+    pd.testing.assert_frame_equal(actual_poi, expected_poi, check_dtype=False)
+
+
+def test_wp_pop_fractional_and_within_still_use_polygon_path(
+    tmp_path, make_worldpop_handler
+):
+    handler = make_worldpop_handler(project="pop", resolution=1000)
+    gen = _make_zonal_gen(tmp_path)
+
+    view_within = gen.map_wp_pop(
+        country="RWA",
+        predicate="within",
+        output_column="pop_within",
+        handler=handler,
+    )
+    view_frac = gen.map_wp_pop(
+        country="RWA",
+        predicate="fractional",
+        output_column="pop_frac",
+        handler=handler,
+    )
+    assert view_within.loc[0, "pop_within"] == pytest.approx(136.0)
+    assert view_frac.loc[0, "pop_frac"] == pytest.approx(136.0, rel=1e-2)
+
+
+def test_zonal_subpixel_warning_on_centroid_within_and_crs_alignment(
+    tmp_path, make_worldpop_handler, make_ghsl_handler, caplog
+):
+    store = LocalDataStore(base_path=tmp_path)
+    # Two tiny zones smaller than one 0.01x0.01 pixel, missing all centroids
+    tiny_zones_4326 = gpd.GeoDataFrame(
+        {
+            "zone_id": ["t1", "t2"],
+            "geometry": [
+                Polygon([(0.001, 0.001), (0.001, 0.003), (0.003, 0.003), (0.003, 0.001)]),
+                Polygon([(0.011, 0.011), (0.011, 0.013), (0.013, 0.013), (0.013, 0.011)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+
+    # 1000m WorldPop with zones in EPSG:3857 (verifies CRS reprojection before area comparison)
+    wp_1000 = make_worldpop_handler(project="pop", resolution=1000, subdir="wp_1000")
+    gen_wp_1000 = ZonalViewGenerator(
+        tiny_zones_4326.to_crs("EPSG:3857"),
+        zone_data_crs="EPSG:3857",
+        data_store=store,
+    )
+    with caplog.at_level(logging.WARNING, logger=gen_wp_1000.logger.name):
+        view_wp_1000 = gen_wp_1000.map_wp_pop(country="RWA", handler=wp_1000)
+
+    subpixel_msgs = [r.message for r in caplog.records if "smaller than one raster pixel" in r.message]
+    assert len(subpixel_msgs) == 1
+    assert "fractional" in subpixel_msgs[0]
+    assert view_wp_1000["population"].isna().all()
+
+    # Multi-raster age_structures logs sub-pixel warning once per call, not once per tile
+    age_handler = make_worldpop_handler(
+        release="GR1",
+        project="age_structures",
+        year=2020,
+        resolution=100,
+        constrained=False,
+        un_adjusted=False,
+        subdir="wp_age",
+        country_rasters={
+            "RWA": [
+                ("https://data.worldpop.org/GIS/AgeSex/rwa_f_5_2020.tif", np.full((4, 4), 2.0, dtype=np.float32), (0.0, 0.0, 0.04, 0.04)),
+                ("https://data.worldpop.org/GIS/AgeSex/rwa_m_5_2020.tif", np.full((4, 4), 3.0, dtype=np.float32), (0.0, 0.0, 0.04, 0.04)),
+            ]
+        },
+    )
+    caplog.clear()
+    gen_age = ZonalViewGenerator(tiny_zones_4326, data_store=store)
+    with caplog.at_level(logging.WARNING, logger=gen_age.logger.name):
+        view_age = gen_age.map_wp_pop(country="RWA", resolution=100, handler=age_handler)
+
+    age_msgs = [r.message for r in caplog.records if "smaller than one raster pixel" in r.message]
+    assert len(age_msgs) == 1
+    assert "only supported at 1000m" in age_msgs[0]
+    assert view_age["population"].isna().all()
+
+    # GHSL 1000m in ESRI:54009 with EPSG:4326 zones
+    ghsl_1000_54009 = make_ghsl_handler(
+        product="GHS_POP", resolution=1000, coord_system=54009, store=store, subdir="ghsl_54009"
+    )
+    caplog.clear()
+    gen_ghsl = ZonalViewGenerator(tiny_zones_4326, data_store=store)
+    with caplog.at_level(logging.WARNING, logger=gen_ghsl.logger.name):
+        view_ghsl = gen_ghsl.map_ghsl_pop(resolution=1000, handler=ghsl_1000_54009)
+
+    ghsl_msgs = [r.message for r in caplog.records if "smaller than one raster pixel" in r.message]
+    assert len(ghsl_msgs) == 1
+    assert "fractional" in ghsl_msgs[0]
+    assert view_ghsl["ghsl_pop"].isna().all()
+
+    # Explicit intersects or fractional does not emit centroid_within sub-pixel warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=gen_ghsl.logger.name):
+        gen_ghsl.map_ghsl_pop(
+            resolution=1000, predicate="intersects", output_column="gp_int", handler=ghsl_1000_54009
+        )
+    assert not [r for r in caplog.records if "smaller than one raster pixel" in r.message]
+
+    # Below 10% threshold (1 tiny zone out of 12): no sub-pixel warning
+    big_polys = [
+        Polygon([(0.0, 0.0), (0.0, 0.02), (0.02, 0.02), (0.02, 0.0)])
+        for _ in range(11)
+    ]
+    mixed_zones = gpd.GeoDataFrame(
+        {
+            "zone_id": [f"z{i}" for i in range(12)],
+            "geometry": [
+                Polygon([(0.001, 0.001), (0.001, 0.003), (0.003, 0.003), (0.003, 0.001)]),
+                *big_polys,
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    caplog.clear()
+    gen_mixed = ZonalViewGenerator(mixed_zones, data_store=store)
+    with caplog.at_level(logging.WARNING, logger=gen_mixed.logger.name):
+        gen_mixed.map_wp_pop(country="RWA", handler=wp_1000)
+    assert not [r for r in caplog.records if "smaller than one raster pixel" in r.message]
