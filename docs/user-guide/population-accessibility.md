@@ -40,4 +40,35 @@ view = PoiViewGenerator(schools, poi_id_column="giga_id_school").map_wp_pop(
 print(view[["poi_id", "population"]].head())
 ```
 
-For school-age or under-18 population, pass WorldPop options such as `school_age=True` or `under_18=True` to `map_wp_pop`. See [Points and nearest buildings](points-and-buildings.md) to also attach the nearest building footprint to each school.
+## Under-18 and school-age population
+
+Under-18 population uses the default `GR2` release with `project="age_structures"` at 100 m resolution:
+
+```python
+places = PoiViewGenerator(schools)
+places.map_wp_pop(
+    country="RWA",
+    map_radius_meters=1000,
+    project="age_structures",
+    under_18=True,
+    resolution=100,
+    output_column="under_18_population",
+)
+```
+
+School-age population is published in the `GR1` release (2020, unconstrained, 1 km):
+
+```python
+places.map_wp_pop(
+    country="RWA",
+    map_radius_meters=1000,
+    release="GR1",
+    project="age_structures",
+    year=2020,
+    constrained=False,
+    school_age=True,
+    output_column="school_age_population",
+)
+```
+
+See [Points and nearest buildings](points-and-buildings.md) to also attach the nearest building footprint to each school.
