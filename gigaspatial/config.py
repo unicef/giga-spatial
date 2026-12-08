@@ -166,8 +166,6 @@ class Config(BaseSettings):
             "transmission_node": "transmission_node",
             "wireless_site": "wireless_site",
             "wireless_access_service": "wireless_access_service",
-            "cell_tower": "cell_tower",  # deprecated
-            "cell": "cell",  # deprecated
             "mobile_coverage": "mobile_coverage",
             "wri": "wri",
             "osm": "osm",

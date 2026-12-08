@@ -632,10 +632,8 @@ def test_zonal_view_chaining_exports_and_save_view(
     tmp_path, make_worldpop_handler, make_ghsl_handler
 ):
     import pandas as pd
-    from gigaspatial.generators.zonal.base import ZonalViewGeneratorConfig
 
     store = LocalDataStore(base_path=tmp_path)
-    cfg = ZonalViewGeneratorConfig(base_path=tmp_path / "zonal_views")
     wp_h = make_worldpop_handler(project="pop", resolution=1000, store=store, subdir="wp")
     built_h = make_ghsl_handler(
         product="GHS_BUILT_S",
@@ -664,7 +662,7 @@ def test_zonal_view_chaining_exports_and_save_view(
         },
         crs="EPSG:4326",
     )
-    gen = ZonalViewGenerator(zones, config=cfg, data_store=store)
+    gen = ZonalViewGenerator(zones, data_store=store)
 
     gen.map_wp_pop(country="RWA", output_column="wp_pop", handler=wp_h)
     gen.map_built_s(output_column="built_m2", handler=built_h)
@@ -685,8 +683,8 @@ def test_zonal_view_chaining_exports_and_save_view(
     assert gdf.crs == "EPSG:4326"
     assert expected_cols <= set(gdf.columns)
 
-    csv_path = gen.save_view("zonal_out", output_format="csv")
-    parquet_path = gen.save_view("zonal_out", output_format="parquet")
+    csv_path = gen.save_view(tmp_path / "zonal_views" / "zonal_out.csv")
+    parquet_path = gen.save_view(tmp_path / "zonal_views" / "zonal_out.parquet")
     assert csv_path.exists()
     assert parquet_path.exists()
 
@@ -698,10 +696,7 @@ def test_zonal_view_chaining_exports_and_save_view(
 
 
 def test_zonal_save_view_geojson(tmp_path):
-    from gigaspatial.generators.zonal.base import ZonalViewGeneratorConfig
-
     store = LocalDataStore(base_path=tmp_path)
-    cfg = ZonalViewGeneratorConfig(base_path=tmp_path / "zonal_views")
     zones = gpd.GeoDataFrame(
         {
             "zone_id": ["z1"],
@@ -709,45 +704,29 @@ def test_zonal_save_view_geojson(tmp_path):
         },
         crs="EPSG:4326",
     )
-    gen = ZonalViewGenerator(zones, config=cfg, data_store=store)
-    out_path = gen.save_view("zonal_out", output_format="geojson")
+    gen = ZonalViewGenerator(zones, data_store=store)
+    out_path = gen.save_view(tmp_path / "zonal_views" / "zonal_out.geojson")
     loaded = gpd.read_file(out_path)
     assert list(loaded["zone_id"]) == ["z1"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Hierarchy collapse, deprecation, GeoDataFrame sources & ID validation
+# Hierarchy collapse, GeoDataFrame sources & ID validation
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_zonal_view_generator_public_imports_and_geometry_based_deprecation(tmp_path):
-    from gigaspatial import GeometryBasedZonalViewGenerator as TopDeprecated
+def test_zonal_view_generator_public_imports():
+    import gigaspatial
+    import gigaspatial.generators as gens
+    import gigaspatial.generators.zonal as zonal_gens
     from gigaspatial import ZonalViewGenerator as TopZonal
-    from gigaspatial.generators import (
-        GeometryBasedZonalViewGenerator as GenDeprecated,
-        ZonalViewGenerator as GenZonal,
-    )
-    from gigaspatial.generators.zonal import (
-        GeometryBasedZonalViewGenerator as ZonalPkgDeprecated,
-        ZonalViewGenerator as ZonalPkgZonal,
-    )
+    from gigaspatial.generators import ZonalViewGenerator as GenZonal
+    from gigaspatial.generators.zonal import ZonalViewGenerator as ZonalPkgZonal
 
     assert TopZonal is GenZonal is ZonalPkgZonal
-    assert TopDeprecated is GenDeprecated is ZonalPkgDeprecated
-    assert issubclass(TopDeprecated, TopZonal)
-
-    zones = gpd.GeoDataFrame(
-        {
-            "zone_id": ["z1"],
-            "geometry": [Polygon([(0, 0), (0, 1), (1, 1), (1, 0)])],
-        },
-        crs="EPSG:4326",
-    )
-    with pytest.deprecated_call(match="GeometryBasedZonalViewGenerator"):
-        legacy = TopDeprecated(zones, data_store=LocalDataStore(base_path=tmp_path))
-
-    assert isinstance(legacy, TopZonal)
-    assert list(legacy.view["zone_id"]) == ["z1"]
+    assert not hasattr(gigaspatial, "GeometryBasedZonalViewGenerator")
+    assert not hasattr(gens, "GeometryBasedZonalViewGenerator")
+    assert not hasattr(zonal_gens, "GeometryBasedZonalViewGenerator")
 
 
 def test_zonal_subclasses_inherit_zonal_view_generator_without_override_duplicates():
@@ -859,7 +838,7 @@ def test_zonal_id_uniqueness_and_custom_column_collision_validation(tmp_path):
 
 def test_zonal_inherits_base_and_preserves_projected_crs_on_to_geodataframe(tmp_path):
     import pandas as pd
-    from gigaspatial.generators.base import BaseViewGenerator, BaseViewGeneratorConfig
+    from gigaspatial.generators.base import BaseViewGenerator
 
     assert issubclass(ZonalViewGenerator, BaseViewGenerator)
     projected_zones = gpd.GeoDataFrame(
@@ -876,7 +855,7 @@ def test_zonal_inherits_base_and_preserves_projected_crs_on_to_geodataframe(tmp_
         data_store=LocalDataStore(base_path=tmp_path),
     )
     assert isinstance(gen, BaseViewGenerator)
-    assert isinstance(gen.config, BaseViewGeneratorConfig)
+    assert not hasattr(gen, "config")
 
     # Defensive copy checks
     v = gen.view
@@ -1137,13 +1116,10 @@ def test_zonal_availability_and_resolution_failures_propagate(tmp_path):
         gen.map_rwi(country="RWA", handler=failing_rwi)
 
 
-def test_zonal_ensure_available_deprecations_and_direct_save_view(
-    tmp_path, make_ghsl_handler
-):
+def test_zonal_ensure_available_and_direct_save_view(tmp_path):
     import warnings
     import pandas as pd
     from types import SimpleNamespace
-    from gigaspatial.generators.zonal.base import ZonalViewGeneratorConfig
     from gigaspatial.generators.zonal.h3 import H3ViewGenerator
 
     store = LocalDataStore(base_path=tmp_path)
@@ -1162,7 +1138,6 @@ def test_zonal_ensure_available_deprecations_and_direct_save_view(
     h3_gen.map_ms_buildings(handler=ms_h, ensure_available=True, overwrite=True)
     assert observed == [False, True]
 
-    # Deprecated ZonalViewGeneratorConfig & save_view legacy signature
     zones = gpd.GeoDataFrame(
         {
             "zone_id": ["z1"],
@@ -1172,25 +1147,7 @@ def test_zonal_ensure_available_deprecations_and_direct_save_view(
         },
         crs="EPSG:4326",
     )
-    cfg = ZonalViewGeneratorConfig(base_path=tmp_path / "cfg_zonal")
-    with pytest.deprecated_call(match="ZonalViewGeneratorConfig"):
-        gen_cfg = ZonalViewGenerator(zones, config=cfg, data_store=store)
-    with pytest.deprecated_call(match="save_view"):
-        legacy_p = gen_cfg.save_view("legacy_z")
-    assert legacy_p.exists() and legacy_p.suffix == ".parquet"
-
-    # Deprecated dataset_year / dataset_resolution on zonal
     gen = ZonalViewGenerator(zones, data_store=store)
-    built_h = make_ghsl_handler(
-        product="GHS_BUILT_S", year=2020, resolution=100, coord_system=4326
-    )
-    with pytest.deprecated_call(match="dataset_year"):
-        gen.map_built_s(dataset_year=2020, output_column="bz", handler=built_h)
-    smod_h = make_ghsl_handler(
-        product="GHS_SMOD", year=2020, resolution=1000, coord_system=54009, subdir="sz_al"
-    )
-    with pytest.deprecated_call(match="dataset_resolution"):
-        gen.map_smod(dataset_resolution=1000, output_column="sz", handler=smod_h)
 
     # Direct save_view(path) without DeprecationWarning
     with warnings.catch_warnings(record=True) as caught:

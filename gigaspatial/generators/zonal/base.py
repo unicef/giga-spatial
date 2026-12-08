@@ -15,12 +15,11 @@ from typing import (
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-from pydantic import Field
 from shapely.geometry import MultiPolygon, Polygon
 
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
-from gigaspatial.generators.base import BaseViewGenerator, BaseViewGeneratorConfig
+from gigaspatial.generators.base import BaseViewGenerator
 from gigaspatial.handlers.base.config import source_geometry
 from gigaspatial.handlers.base.options import ResolveOptions
 from gigaspatial.handlers.base.source import SourceKind, classify_source
@@ -34,23 +33,6 @@ if TYPE_CHECKING:
     from gigaspatial.handlers.google_ms_combined_buildings import (
         GoogleMSBuildingsHandler,
     )
-
-
-class ZonalViewGeneratorConfig(BaseViewGeneratorConfig):
-    """Configuration for zonal view generation.
-
-    .. deprecated::
-        Pass ``ensure_available=`` directly to :class:`ZonalViewGenerator` and
-        a target file path directly to :meth:`ZonalViewGenerator.save_view`.
-
-    Attributes:
-        base_path (Path): Base directory path for storing zonal views. Defaults to
-            configured zonal views path.
-        output_format (str): Default output format for saved views. Defaults to "parquet".
-    """
-
-    base_path: Path = Field(default=global_config.get_path("zonal", "views"))
-    output_format: str = "parquet"
 
 
 T = TypeVar("T")  # For zone type
@@ -72,12 +54,10 @@ class ZonalViewGenerator(BaseViewGenerator, Generic[T]):
         zone_data_crs (str): Coordinate reference system of the zone data.
         _zone_gdf (gpd.GeoDataFrame): Internal GeoDataFrame representation of zones.
         data_store (DataStore): The data store for accessing input data.
-        config (ZonalViewGeneratorConfig): Configuration for the generator.
         logger: Logger instance for this class.
     """
 
     id_column = "zone_id"
-    _default_config_cls = ZonalViewGeneratorConfig
     _is_point_generator = False
     _coverage_label = "zones"
 
@@ -86,7 +66,6 @@ class ZonalViewGenerator(BaseViewGenerator, Generic[T]):
         zone_data: Union[Dict[T, Polygon], gpd.GeoDataFrame],
         zone_id_column: str = "zone_id",
         zone_data_crs: str = "EPSG:4326",
-        config: Optional[ZonalViewGeneratorConfig] = None,
         data_store: Optional[DataStore] = None,
         logger: Optional[logging.Logger] = None,
         ensure_available: bool = True,
@@ -101,7 +80,6 @@ class ZonalViewGenerator(BaseViewGenerator, Generic[T]):
                 Only used if ``zone_data`` is a GeoDataFrame. Defaults to "zone_id".
             zone_data_crs (str): Coordinate reference system of the zone data.
                 Defaults to "EPSG:4326" (WGS84).
-            config (ZonalViewGeneratorConfig, optional): Deprecated configuration object.
             data_store (DataStore, optional): Data store for accessing input data.
                 If None, uses LocalDataStore.
             logger (logging.Logger, optional): Custom logger instance.
@@ -168,7 +146,6 @@ class ZonalViewGenerator(BaseViewGenerator, Generic[T]):
         super().__init__(
             base_gdf=zone_gdf,
             ensure_available=ensure_available,
-            config=config,
             data_store=data_store,
             logger=logger,
         )

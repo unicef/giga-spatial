@@ -9,7 +9,6 @@ from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.grid.h3 import H3Hexagons, CountryH3Hexagons
 from gigaspatial.generators.zonal.base import (
     ZonalViewGenerator,
-    ZonalViewGeneratorConfig,
     T,
 )
 
@@ -40,7 +39,6 @@ class H3ViewGenerator(ZonalViewGenerator[T]):
         ],
         resolution: int,
         contain: str = "overlap",
-        config: Optional[ZonalViewGeneratorConfig] = None,
         data_store: Optional[DataStore] = None,
         logger: logging.Logger = None,
         ensure_available: bool = True,
@@ -51,7 +49,6 @@ class H3ViewGenerator(ZonalViewGenerator[T]):
                 source, resolution, contain=contain, data_store=data_store
             ),
             zone_id_column="h3",
-            config=config,
             data_store=data_store,
             logger=logger,
             ensure_available=ensure_available,

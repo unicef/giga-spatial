@@ -6,12 +6,11 @@ from typing import TYPE_CHECKING, List, Literal, Optional, Tuple, Union
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-from pydantic import Field
 from scipy.spatial import cKDTree
 
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
-from gigaspatial.generators.base import BaseViewGenerator, BaseViewGeneratorConfig
+from gigaspatial.generators.base import BaseViewGenerator
 from gigaspatial.handlers.google_open_buildings import GoogleOpenBuildingsHandler
 from gigaspatial.handlers.microsoft_global_buildings import MSBuildingsHandler
 from gigaspatial.processing.buildings_engine import GoogleMSBuildingsEngine
@@ -29,25 +28,6 @@ if TYPE_CHECKING:
     )
 
 
-class PoiViewGeneratorConfig(BaseViewGeneratorConfig):
-    """Configuration for POI (Point of Interest) view generation.
-
-    .. deprecated::
-        Pass ``ensure_available=`` directly to :class:`PoiViewGenerator` and
-        a target file path directly to :meth:`PoiViewGenerator.save_view`.
-
-    Attributes:
-        base_path: The base directory where generated POI views will be saved.
-            Defaults to a path retrieved from `config`.
-        output_format: The default format for saving output files (e.g., "csv", "geojson").
-            Defaults to "csv".
-        ensure_available: If True, ensures datasets are downloaded locally during mapping.
-    """
-
-    base_path: Path = Field(default=global_config.get_path("poi", "views"))
-    output_format: str = "csv"
-
-
 class PoiViewGenerator(BaseViewGenerator):
     """POI View Generator for multi-source attribute enrichment.
 
@@ -60,7 +40,6 @@ class PoiViewGenerator(BaseViewGenerator):
     """
 
     id_column = "poi_id"
-    _default_config_cls = PoiViewGeneratorConfig
     _is_point_generator = True
     _coverage_label = "pois"
     _default_built_s_radius = 150
@@ -72,7 +51,6 @@ class PoiViewGenerator(BaseViewGenerator):
             List[Tuple[float, float]], List[dict], pd.DataFrame, gpd.GeoDataFrame
         ],
         poi_id_column: str = "poi_id",
-        config: Optional[PoiViewGeneratorConfig] = None,
         data_store: Optional[DataStore] = None,
         logger: Optional[logging.Logger] = None,
         ensure_available: bool = True,
@@ -84,7 +62,6 @@ class PoiViewGenerator(BaseViewGenerator):
                 tuples, a list of dicts, a pandas DataFrame, or a GeoDataFrame.
             poi_id_column: The name of the column containing unique IDs for
                 each POI. Defaults to "poi_id".
-            config: Deprecated configuration object.
             data_store: Storage interface for data management. If None,
                 LocalDataStore is used.
             logger: Custom logger. If None, uses a default logger.
@@ -98,7 +75,6 @@ class PoiViewGenerator(BaseViewGenerator):
         super().__init__(
             base_gdf=points_gdf,
             ensure_available=ensure_available,
-            config=config,
             data_store=data_store,
             logger=logger,
         )

@@ -65,7 +65,6 @@ __getattr__, __dir__, _exports = attach(
         # generators
         "gigaspatial.generators.poi": ["PoiViewGenerator"],
         "gigaspatial.generators.zonal.base": ["ZonalViewGenerator"],
-        "gigaspatial.generators.zonal.geometry": ["GeometryBasedZonalViewGenerator"],
         "gigaspatial.generators.zonal.admin": ["AdminBoundariesViewGenerator"],
         "gigaspatial.generators.zonal.mercator": ["MercatorViewGenerator"],
         "gigaspatial.generators.zonal.h3": ["H3ViewGenerator"],
@@ -150,7 +149,6 @@ if TYPE_CHECKING:
     from gigaspatial.image_downloaders.maxar_image import MaxarImageDownloader
     from gigaspatial.generators.poi import PoiViewGenerator
     from gigaspatial.generators.zonal.base import ZonalViewGenerator
-    from gigaspatial.generators.zonal.geometry import GeometryBasedZonalViewGenerator
     from gigaspatial.generators.zonal.admin import AdminBoundariesViewGenerator
     from gigaspatial.generators.zonal.mercator import MercatorViewGenerator
     from gigaspatial.generators.zonal.h3 import H3ViewGenerator
