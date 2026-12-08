@@ -24,6 +24,21 @@ All notable changes to this project will be documented in this file.
     -   `SpatialNetwork.adjacency()` now returns a fresh `csr_matrix` wrapper backed by read-only `data`, `indices`, and `indptr` arrays; callers that need to modify the matrix in place should call `.copy()` first.
     -   `SpatialNetwork.adjacency()`, `nodes_gdf`, `edges_gdf`, and `node_index` now return a new wrapper or shallow copy on each access (`is` identity no longer holds across repeated accesses).
 
+### Removed
+
+-   **`PoiViewGeneratorConfig`, `ZonalViewGeneratorConfig`, `BaseViewGeneratorConfig`, `config=`, `_default_config_cls`, and generator `.config` (`gigaspatial/generators/`)**
+    -   Removed all three `*ViewGeneratorConfig` classes, the `config=` constructor parameter on view generators, `_default_config_cls`, and the generator `.config` attribute. Pass `ensure_available=` directly to the generator constructor and pass a target file path directly to `save_view(path)` (which replaces `base_path` and `output_format`).
+-   **Legacy `save_view` bare-name and `output_format=` arguments (`gigaspatial/generators/base.py`)**
+    -   Removed support for bare view names, `name=`, `output_format=`, and the `self.config.base_path` fallback in `save_view`. Pass a target file path with extension to `save_view(path)` (for example, `save_view("views/out.parquet")`).
+-   **`dataset_year` and `dataset_resolution` on `map_built_s` and `map_smod` (`gigaspatial/generators/base.py`)**
+    -   Removed the deprecated `dataset_year` and `dataset_resolution` parameters and `_resolve_deprecated_ghsl_params`; pass `year` and `resolution` instead.
+-   **`GeometryBasedZonalViewGenerator` (`gigaspatial/generators/zonal/geometry.py`)**
+    -   Deleted `gigaspatial/generators/zonal/geometry.py` and removed `GeometryBasedZonalViewGenerator` exports from `gigaspatial`, `gigaspatial.generators`, and `gigaspatial.generators.zonal`; use `ZonalViewGenerator` instead.
+-   **Deprecated `"cell_tower"` and `"cell"` directory keys (`gigaspatial/config.py`)**
+    -   Removed `"cell_tower"` and `"cell"` from `config.data_dirs` and updated the `EntityProcessor.assign_entity_id` docstring example to `"wireless_site"`; use `"wireless_site"` instead.
+-   **`ADLSDataStore._normalize_path` (`gigaspatial/core/io/adls_data_store.py`)**
+    -   Removed the unused deprecated `_normalize_path` helper; use `_to_blob_key` instead.
+
 ### Fixed
 
 -   **NetworkX < 3.3 Steiner test compatibility (`tests/processing/test_spatial_network_reduction.py`, `tests/processing/test_connection_planning.py`)**

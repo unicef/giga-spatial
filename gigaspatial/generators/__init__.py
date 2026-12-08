@@ -1,8 +1,6 @@
-from gigaspatial.generators.poi import PoiViewGenerator, PoiViewGeneratorConfig
+from gigaspatial.generators.poi import PoiViewGenerator
 from gigaspatial.generators.zonal import (
     ZonalViewGenerator,
-    ZonalViewGeneratorConfig,
-    GeometryBasedZonalViewGenerator,
     MercatorViewGenerator,
     AdminBoundariesViewGenerator,
     H3ViewGenerator,
@@ -11,10 +9,7 @@ from gigaspatial.generators.zonal import (
 
 __all__ = [
     "PoiViewGenerator",
-    "PoiViewGeneratorConfig",
     "ZonalViewGenerator",
-    "ZonalViewGeneratorConfig",
-    "GeometryBasedZonalViewGenerator",
     "MercatorViewGenerator",
     "AdminBoundariesViewGenerator",
     "H3ViewGenerator",

@@ -7,7 +7,6 @@ from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.handlers.boundaries import AdminBoundaries
 from gigaspatial.generators.zonal.base import (
     ZonalViewGenerator,
-    ZonalViewGeneratorConfig,
     T,
 )
 
@@ -30,7 +29,6 @@ class AdminBoundariesViewGenerator(ZonalViewGenerator[T]):
         admin_path (Union[str, Path], optional): Optional path to a local GeoJSON/Shapefile
             containing the administrative boundaries. If provided, this local file will be
             used instead of downloading.
-        config (Optional[ZonalViewGeneratorConfig]): Configuration for the zonal view generation process.
         data_store (Optional[DataStore]): A DataStore instance for accessing data.
         logger (Optional[logging.Logger]): A logger instance for logging messages.
     """
@@ -41,7 +39,6 @@ class AdminBoundariesViewGenerator(ZonalViewGenerator[T]):
         admin_level: int,
         data_store: Optional[DataStore] = None,
         admin_path: Optional[Union[str, Path]] = None,
-        config: Optional[ZonalViewGeneratorConfig] = None,
         logger: logging.Logger = None,
         ensure_available: bool = True,
     ):
@@ -53,7 +50,6 @@ class AdminBoundariesViewGenerator(ZonalViewGenerator[T]):
             admin_level (int): The administrative level to load (e.g., 0 for country, 1 for states, 2 for districts).
             admin_path (Union[str, Path], optional): Path to a local administrative boundaries file (GeoJSON, Shapefile).
                                                      If provided, overrides default data loading.
-            config (Optional[ZonalViewGeneratorConfig]): Deprecated configuration object.
             data_store (Optional[DataStore]): Data storage interface. If None, LocalDataStore is used.
             logger (Optional[logging.Logger]): Custom logger instance. If None, a default logger is used.
             ensure_available (bool): If True, ensures datasets are downloaded locally during mapping.
@@ -64,7 +60,6 @@ class AdminBoundariesViewGenerator(ZonalViewGenerator[T]):
                 country, admin_level, data_store, admin_path
             ),
             zone_id_column="boundary_id",
-            config=config,
             data_store=data_store,
             logger=logger,
             ensure_available=ensure_available,

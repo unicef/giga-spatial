@@ -1104,7 +1104,7 @@ class EntityProcessor:
         Args:
             df: Input DataFrame containing entity data.
             entity_type: Entity type name used to derive the ID column name
-                (e.g. ``'cell_tower'`` → ``'cell_tower_id'``).
+                (e.g. ``'wireless_site'`` -> ``'wireless_site_id'``).
             source_columns: Column names whose concatenated values (joined
                 with ``'|'``) seed the UUID3 hash.  Columns absent from
                 ``df`` are skipped with a warning and affected rows fall
@@ -1123,8 +1123,8 @@ class EntityProcessor:
 
             df = processor.assign_entity_id(
                 df,
-                entity_type="cell_tower",
-                source_columns=["cell_tower_id_source", "country_iso"],
+                entity_type="wireless_site",
+                source_columns=["wireless_site_id_source", "country_iso"],
             )
         """
         if not entity_type or not entity_type.strip():

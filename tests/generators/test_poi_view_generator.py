@@ -693,10 +693,7 @@ def test_poi_projected_geodataframe_extracts_wgs84_lat_lon(tmp_path):
 def test_poi_view_chaining_exports_and_save_view(
     tmp_path, make_worldpop_handler, make_ghsl_handler
 ):
-    from gigaspatial.generators.poi import PoiViewGeneratorConfig
-
     store = LocalDataStore(base_path=tmp_path)
-    cfg = PoiViewGeneratorConfig(base_path=tmp_path / "views")
     wp_h = make_worldpop_handler(project="pop", resolution=1000, store=store, subdir="wp")
     built_h = make_ghsl_handler(
         product="GHS_BUILT_S",
@@ -722,7 +719,7 @@ def test_poi_view_chaining_exports_and_save_view(
         },
         crs="EPSG:4326",
     )
-    gen = PoiViewGenerator(pois, config=cfg, data_store=store)
+    gen = PoiViewGenerator(pois, data_store=store)
 
     gen.map_wp_pop(
         country="RWA",
@@ -752,8 +749,8 @@ def test_poi_view_chaining_exports_and_save_view(
     assert gdf.crs == "EPSG:4326"
     assert expected_cols <= set(gdf.columns)
 
-    csv_path = gen.save_view("poi_out", output_format="csv")
-    parquet_path = gen.save_view("poi_out", output_format="parquet")
+    csv_path = gen.save_view(tmp_path / "views" / "poi_out.csv")
+    parquet_path = gen.save_view(tmp_path / "views" / "poi_out.parquet")
     assert csv_path.exists()
     assert parquet_path.exists()
 
@@ -765,16 +762,13 @@ def test_poi_view_chaining_exports_and_save_view(
 
 
 def test_poi_save_view_geojson(tmp_path):
-    from gigaspatial.generators.poi import PoiViewGeneratorConfig
-
     store = LocalDataStore(base_path=tmp_path)
-    cfg = PoiViewGeneratorConfig(base_path=tmp_path / "views")
     pois = gpd.GeoDataFrame(
         {"poi_id": ["p1"], "geometry": [Point(0.015, 0.015)]},
         crs="EPSG:4326",
     )
-    gen = PoiViewGenerator(pois, config=cfg, data_store=store)
-    out_path = gen.save_view("poi_out", output_format="geojson")
+    gen = PoiViewGenerator(pois, data_store=store)
+    out_path = gen.save_view(tmp_path / "views" / "poi_out.geojson")
     loaded = gpd.read_file(out_path)
     assert list(loaded["poi_id"]) == ["p1"]
 
@@ -788,20 +782,17 @@ def test_poi_inherits_internal_base_and_base_is_unexported(tmp_path):
     import gigaspatial
     import gigaspatial.generators as gens
     import gigaspatial.generators.zonal as zonal_gens
-    from gigaspatial.generators.base import BaseViewGenerator, BaseViewGeneratorConfig
+    from gigaspatial.generators.base import BaseViewGenerator
 
     assert issubclass(PoiViewGenerator, BaseViewGenerator)
     assert "BaseViewGenerator" not in gigaspatial.__all__
-    assert "BaseViewGeneratorConfig" not in gigaspatial.__all__
     assert "BaseViewGenerator" not in gens.__all__
-    assert "BaseViewGeneratorConfig" not in gens.__all__
     assert "BaseViewGenerator" not in zonal_gens.__all__
-    assert "BaseViewGeneratorConfig" not in zonal_gens.__all__
     assert not hasattr(gigaspatial, "BaseViewGenerator")
 
     gen = _make_pois(tmp_path)
     assert isinstance(gen, BaseViewGenerator)
-    assert isinstance(gen.config, BaseViewGeneratorConfig)
+    assert not hasattr(gen, "config")
 
 
 def test_poi_view_and_to_dataframe_return_defensive_copies(tmp_path):
@@ -1158,43 +1149,14 @@ def test_poi_ensure_available_constructor_and_per_call_override(tmp_path):
     assert observed == [False, True]
 
 
-def test_poi_deprecation_warnings_and_modern_save_view_formats(
-    tmp_path, make_ghsl_handler
-):
+def test_poi_save_view_formats(tmp_path):
     import warnings
-    from gigaspatial.generators.poi import PoiViewGeneratorConfig
 
     store = LocalDataStore(base_path=tmp_path)
     pois = gpd.GeoDataFrame(
         {"poi_id": ["p1"], "geometry": [Point(0.015, 0.015)]}, crs="EPSG:4326"
     )
-
-    # Deprecated config=
-    cfg = PoiViewGeneratorConfig(base_path=tmp_path / "cfg_views")
-    with pytest.deprecated_call(match="PoiViewGeneratorConfig"):
-        gen_cfg = PoiViewGenerator(pois, config=cfg, data_store=store)
-
-    # Deprecated bare name / output_format= on save_view
-    with pytest.deprecated_call(match="save_view"):
-        legacy_out = gen_cfg.save_view("legacy_name", output_format="csv")
-    assert legacy_out.exists()
-
-    # Deprecated dataset_year / dataset_resolution aliases
     gen = PoiViewGenerator(pois, data_store=store)
-    built_h = make_ghsl_handler(
-        product="GHS_BUILT_S", year=2020, resolution=100, coord_system=4326
-    )
-    with pytest.deprecated_call(match="dataset_year"):
-        gen.map_built_s(
-            dataset_year=2020, output_column="b_alias", handler=built_h
-        )
-    smod_h = make_ghsl_handler(
-        product="GHS_SMOD", year=2020, resolution=1000, coord_system=54009, subdir="s_al"
-    )
-    with pytest.deprecated_call(match="dataset_resolution"):
-        gen.map_smod(
-            dataset_resolution=1000, output_column="s_alias", handler=smod_h
-        )
 
     # Direct save_view(path) without DeprecationWarning across CSV, Parquet, GeoJSON, GPKG
     with warnings.catch_warnings(record=True) as caught:

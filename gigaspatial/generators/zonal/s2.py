@@ -9,7 +9,6 @@ from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.grid.s2 import S2Cells, CountryS2Cells
 from gigaspatial.generators.zonal.base import (
     ZonalViewGenerator,
-    ZonalViewGeneratorConfig,
     T,
 )
 
@@ -31,7 +30,6 @@ class S2ViewGenerator(ZonalViewGenerator[T]):
             - A list of points (List[Union[Point, Tuple[float, float]]]): Uses `S2Cells.from_points` via `from_spatial`.
             - A list of cell identifiers (List[Union[int, str]]): Uses `S2Cells.from_cells` (accepts integer IDs or token strings).
         level (int): The S2 level (0-30). Higher levels produce smaller cells.
-        config (Optional[ZonalViewGeneratorConfig]): Configuration for generation.
         data_store (Optional[DataStore]): Optional data store instance.
         logger (Optional[logging.Logger]): Optional logger.
     """
@@ -46,7 +44,6 @@ class S2ViewGenerator(ZonalViewGenerator[T]):
             List[Union[int, str]],  # cell ids or tokens
         ],
         level: int,
-        config: Optional[ZonalViewGeneratorConfig] = None,
         data_store: Optional[DataStore] = None,
         logger: logging.Logger = None,
         max_cells: int = 1000,
@@ -58,7 +55,6 @@ class S2ViewGenerator(ZonalViewGenerator[T]):
                 source, level, data_store=data_store, max_cells=max_cells
             ),
             zone_id_column="cell_token",
-            config=config,
             data_store=data_store,
             logger=logger,
             ensure_available=ensure_available,

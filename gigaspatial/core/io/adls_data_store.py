@@ -670,29 +670,3 @@ class ADLSDataStore(DataStore):
 
         if delete_source:
             self.remove(source_key)
-
-    def _normalize_path(self, path: str) -> str:
-        """
-        Normalize a path for Azure Blob Storage.
-
-        DEPRECATED: Use _to_blob_key() instead for better type support.
-        This method is kept for backward compatibility.
-
-        Ensures the path:
-        - Ends with '/' if it's a directory
-        - Doesn't start with '/' (Azure doesn't use leading slashes)
-        - Uses forward slashes
-
-        Args:
-            path: Path to normalize
-
-        Returns:
-            Normalized path
-
-        Examples:
-            _normalize_path('data') -> 'data/'
-            _normalize_path('data/') -> 'data/'
-            _normalize_path('/data/') -> 'data/'
-            _normalize_path('data\\\\subdir') -> 'data/subdir/'
-        """
-        return self._to_blob_key(path, ensure_dir=True)

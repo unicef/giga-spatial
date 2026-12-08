@@ -9,7 +9,6 @@ from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.grid.mercator_tiles import MercatorTiles, CountryMercatorTiles
 from gigaspatial.generators.zonal.base import (
     ZonalViewGenerator,
-    ZonalViewGeneratorConfig,
     T,
 )
 
@@ -37,7 +36,6 @@ class MercatorViewGenerator(ZonalViewGenerator[T]):
             - A list of quadkeys (List[str]): Uses `MercatorTiles.from_quadkeys` to use the specified tiles directly.
         zoom_level (int): The zoom level of the Mercator tiles. Higher zoom levels result in smaller, more detailed tiles.
         predicate (str):  The spatial predicate used when filtering tiles based on a spatial source (e.g., "intersects", "contains"). Defaults to "intersects".
-        config (Optional[ZonalViewGeneratorConfig]): Configuration for the zonal view generation process.
         data_store (Optional[DataStore]):  A DataStore instance for accessing data.
         logger (Optional[logging.Logger]):  A logger instance for logging.
 
@@ -70,7 +68,6 @@ class MercatorViewGenerator(ZonalViewGenerator[T]):
         ],
         zoom_level: int,
         predicate="intersects",
-        config: Optional[ZonalViewGeneratorConfig] = None,
         data_store: Optional[DataStore] = None,
         logger: logging.Logger = None,
         ensure_available: bool = True,
@@ -79,7 +76,6 @@ class MercatorViewGenerator(ZonalViewGenerator[T]):
         super().__init__(
             zone_data=self._init_zone_data(source, zoom_level, predicate, data_store),
             zone_id_column="quadkey",
-            config=config,
             data_store=data_store,
             logger=logger,
             ensure_available=ensure_available,

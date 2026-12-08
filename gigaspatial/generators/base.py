@@ -1,12 +1,10 @@
 import logging
-import warnings
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional, Type, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Union
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, Field
 
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
@@ -34,21 +32,6 @@ _TIF_INIT_KEYS = frozenset(
 )
 
 
-class BaseViewGeneratorConfig(BaseModel):
-    """Base configuration for view generators.
-
-    .. deprecated::
-        Pass ``ensure_available=`` directly to the generator constructor and
-        pass a destination file path directly to :meth:`BaseViewGenerator.save_view`.
-    """
-
-    base_path: Path = Field(
-        default=global_config.ROOT_DATA_DIR / global_config.VIEWS_DATA_DIR
-    )
-    output_format: str = "parquet"
-    ensure_available: bool = True
-
-
 class BaseViewGenerator:
     """Internal base class for POI and zonal view generators.
 
@@ -59,7 +42,6 @@ class BaseViewGenerator:
     """
 
     id_column: str = "id"
-    _default_config_cls: Type[BaseViewGeneratorConfig] = BaseViewGeneratorConfig
     _is_point_generator: bool = False
     _coverage_label: str = "items"
     _default_built_s_radius: Optional[float] = None
@@ -70,25 +52,10 @@ class BaseViewGenerator:
         *,
         base_gdf: gpd.GeoDataFrame,
         ensure_available: bool = True,
-        config: Optional[BaseViewGeneratorConfig] = None,
         data_store: Optional[DataStore] = None,
         logger: Optional[logging.Logger] = None,
     ):
-        if config is not None:
-            warnings.warn(
-                f"{type(config).__name__} is deprecated and will be removed in v0.13; "
-                "pass `ensure_available=` directly to the generator "
-                "constructor and a target file path directly to `save_view(path)`.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
-            self.config = config
-            self.ensure_available = (
-                config.ensure_available if ensure_available is True else ensure_available
-            )
-        else:
-            self.ensure_available = ensure_available
-            self.config = self._default_config_cls(ensure_available=ensure_available)
+        self.ensure_available = ensure_available
 
         self.data_store = data_store or LocalDataStore()
         self.logger = logger or global_config.get_logger(self.__class__.__name__)
@@ -127,63 +94,24 @@ class BaseViewGenerator:
 
     def save_view(
         self,
-        path: Optional[Union[str, Path]] = None,
+        path: Union[str, Path],
         include_geometry: Optional[bool] = None,
-        output_format: Optional[str] = None,
         **kwargs,
     ) -> Path:
         """Save the current view to ``path`` using :func:`write_dataset`.
 
         Args:
             path: Target file path (with extension, e.g. ``"views/out.parquet"``
-                or ``"views/out.geojson"``). Legacy bare names resolved via
-                ``config.base_path`` and ``output_format`` are deprecated.
+                or ``"views/out.geojson"``).
             include_geometry: Whether to attach geometry via :meth:`to_geodataframe`.
                 If ``None`` (default), geometry is attached automatically for
                 geospatial extensions (``.geojson``, ``.gpkg``, ``.shp``).
-            output_format: Deprecated format override when passing a bare name.
             **kwargs: Additional keyword arguments forwarded to :func:`write_dataset`.
 
         Returns:
             Path to the written output file.
         """
-        used_legacy_name = False
-        if path is None and "name" in kwargs:
-            path = kwargs.pop("name")
-            used_legacy_name = True
-
-        if path is None:
-            raise ValueError("path must be provided to save_view.")
-
-        # Support legacy positional call: save_view("name", "csv")
-        if isinstance(include_geometry, str):
-            if output_format is not None:
-                raise TypeError(
-                    "Cannot specify output_format both positionally and by keyword."
-                )
-            output_format = include_geometry
-            include_geometry = None
-
-        raw_path = Path(path)
-        if used_legacy_name or output_format is not None or raw_path.suffix == "":
-            warnings.warn(
-                "Passing a bare view name or `output_format` to `save_view` is "
-                "deprecated and will be removed in v0.13; pass a target file path with "
-                "extension (e.g., `save_view('views/out.parquet')`) instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            fmt = (output_format or self.config.output_format).lstrip(".")
-            if raw_path.suffix:
-                output_path = (
-                    raw_path.with_suffix(f".{fmt}")
-                    if raw_path.suffix.lower() != f".{fmt.lower()}"
-                    else raw_path
-                )
-            else:
-                output_path = Path(self.config.base_path) / f"{raw_path}.{fmt}"
-        else:
-            output_path = raw_path
+        output_path = Path(path)
 
         suffix = output_path.suffix.lower()
         attach_geometry = (
@@ -453,31 +381,6 @@ class BaseViewGenerator:
             cleanup = getattr(tp, "cleanup", None)
             if callable(cleanup):
                 cleanup()
-
-    @staticmethod
-    def _resolve_deprecated_ghsl_params(
-        year: int,
-        resolution: int,
-        dataset_year: Optional[int],
-        dataset_resolution: Optional[int],
-    ) -> tuple[int, int]:
-        if dataset_year is not None:
-            warnings.warn(
-                "'dataset_year' is deprecated and will be removed in v0.13; "
-                "use 'year' instead.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
-            year = dataset_year
-        if dataset_resolution is not None:
-            warnings.warn(
-                "'dataset_resolution' is deprecated and will be removed in v0.13; "
-                "use 'resolution' instead.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
-            resolution = dataset_resolution
-        return year, resolution
 
     # ──────────────────────────────────────────────────────────────────────────
     # Low-level spatial primitives (compute helpers + view-updating methods)
@@ -1115,14 +1018,9 @@ class BaseViewGenerator:
         handler: Optional[GHSLDataHandler] = None,
         ensure_available: Optional[bool] = None,
         overwrite: bool = False,
-        dataset_year: Optional[int] = None,
-        dataset_resolution: Optional[int] = None,
         **kwargs,
     ) -> pd.DataFrame:
         """Map GHSL Built-up Surface (GHS_BUILT_S) data and update ``self.view``."""
-        resolved_year, resolved_resolution = self._resolve_deprecated_ghsl_params(
-            year, resolution, dataset_year, dataset_resolution
-        )
         effective_radius = (
             self._default_built_s_radius
             if map_radius_meters is None
@@ -1130,8 +1028,8 @@ class BaseViewGenerator:
         )
         handler = handler or GHSLDataHandler(
             product="GHS_BUILT_S",
-            year=resolved_year,
-            resolution=resolved_resolution,
+            year=year,
+            resolution=resolution,
             data_store=self.data_store,
             **kwargs,
         )
@@ -1155,19 +1053,14 @@ class BaseViewGenerator:
         handler: Optional[GHSLDataHandler] = None,
         ensure_available: Optional[bool] = None,
         overwrite: bool = False,
-        dataset_year: Optional[int] = None,
-        dataset_resolution: Optional[int] = None,
         **kwargs,
     ) -> pd.DataFrame:
         """Map GHSL Settlement Model (GHS_SMOD) data and update ``self.view``."""
-        resolved_year, resolved_resolution = self._resolve_deprecated_ghsl_params(
-            year, resolution, dataset_year, dataset_resolution
-        )
         coord_system = kwargs.pop("coord_system", 54009)
         handler = handler or GHSLDataHandler(
             product="GHS_SMOD",
-            year=resolved_year,
-            resolution=resolved_resolution,
+            year=year,
+            resolution=resolution,
             data_store=self.data_store,
             coord_system=coord_system,
             **kwargs,
