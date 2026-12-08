@@ -89,7 +89,7 @@ class Config(BaseSettings):
     )
 
     # Overpass API configuration
-    # Used for fetching OpenStreetMap road networks; set a mirror when the main server is down
+    # Used for fetching OpenStreetMap POIs and road networks; set a mirror when the main server is down
     OVERPASS_URL: str = Field(
         default="https://overpass-api.de/api/interpreter", alias="OVERPASS_URL"
     )

@@ -41,6 +41,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   **OSM POI Overpass URL routing (`gigaspatial/fetchers/osm/pois.py`, `gigaspatial/config.py`, `docs/getting-started/configuration.md`)**
+    -   `OSMLocationFetcher` (resolving `base_url=None` to `config.OVERPASS_URL` on initialization, plus `get_admin_names` and `get_osm_countries`) now routes requests through `config.OVERPASS_URL` instead of hardcoding `https://overpass-api.de/api/interpreter`.
+
 -   **NetworkX < 3.3 Steiner test compatibility (`tests/processing/test_spatial_network_reduction.py`, `tests/processing/test_connection_planning.py`)**
     -   Skipped `test_steiner_matches_networkx` and `test_rooted_tree_matches_networkx_on_the_virtual_root_graph` when `networkx < 3.3` due to upstream custom-weight bug in `_mehlhorn_steiner_tree` (networkx PR #6681).
 

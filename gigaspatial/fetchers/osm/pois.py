@@ -57,7 +57,8 @@ class OSMLocationFetcher:
         admin_level: OSM administrative level for the search area.
         admin_value: Name of the administrative area.
         location_types: Mapping of category keys (e.g., 'amenity') to values.
-        base_url: Overpass API endpoint URL.
+        base_url: Overpass API endpoint URL. Defaults to ``config.OVERPASS_URL``
+            when ``None``.
         timeout: Overpass server-side query timeout, in seconds. The actual
             HTTP client timeout used for requests will be this value plus a
             small buffer, so we don't give up locally right as the server
@@ -70,7 +71,7 @@ class OSMLocationFetcher:
     admin_level: Optional[int] = None
     admin_value: Optional[str] = None
     location_types: Union[List[str], Dict[str, List[str]]] = Field(...)
-    base_url: str = "https://overpass-api.de/api/interpreter"
+    base_url: Optional[str] = None
     timeout: int = 600
     max_retries: int = 3
     retry_delay: int = 5
@@ -93,6 +94,8 @@ class OSMLocationFetcher:
             )
 
         self.logger = config.get_logger(self.__class__.__name__)
+        if self.base_url is None:
+            self.base_url = config.OVERPASS_URL
 
         # Small buffer on top of the server-side [timeout:N] so the client
         # doesn't abort the connection right before the server finishes.
@@ -154,7 +157,7 @@ class OSMLocationFetcher:
         out tags;
         """
 
-        url = "https://overpass-api.de/api/interpreter"
+        url = config.OVERPASS_URL
         response = requests.post(
             url,
             data={"data": query},
@@ -204,7 +207,7 @@ class OSMLocationFetcher:
         out tags;
         """
 
-        url = "https://overpass-api.de/api/interpreter"
+        url = config.OVERPASS_URL
         response = requests.post(
             url,
             data={"data": query},
