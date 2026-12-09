@@ -4,15 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.13.0] - 2026-12-09
+
 ### Added
 
--   **Raster pixel zonal views (`gigaspatial/generators/zonal/base.py`, `gigaspatial/processing/tif_processor.py`)**
+-   **Raster pixel zonal views (`gigaspatial/generators/zonal/base.py`, `gigaspatial/processing/tif_processor.py`)** ([#78](https://github.com/unicef/giga-spatial/pull/78))
     -   Added `ZonalViewGenerator.from_raster(raster, *, source=None, cells="all", value_column=None, band=1, source_crs=None, data_store=None, logger=None, ensure_available=True)` to build a zonal view directly from an axis-aligned raster's pixel grid (`TifProcessor`, `str`, or `Path`) in the raster's native CRS, with deterministic `"r{row}_c{col}"` zone IDs in original raster coordinates, `cells="all" | "nonzero"` filtering (always excluding nodata and non-finite float values), optional `source` geometry cropping via `TifProcessor.clip_to_geometry`, optional `value_column` retention, and `INFO`-level cell count logging prior to vectorised geometry construction.
     -   Added vectorised `TifProcessor.pixel_boxes(transform, rows, cols)` and updated `TifProcessor.to_geodataframe()` to use it instead of per-pixel Python loops.
     -   Added `filled: bool = True` to `TifProcessor.clip_to_geometry(...)` (for `return_clipped_processor=False`) so callers can obtain an unfilled `MaskedArray` distinguishing outside-geometry pixels from valid zeros on rasters without nodata, and guarded `TifProcessor._load_metadata` when `src.crs` is `None`.
     -   Made `ZonalViewGenerator.zone_dict` a lazy cached property for GeoDataFrame inputs to avoid eager dictionary allocation on multi-million-cell grids.
 
--   **Google OBT building stock (`gigaspatial/handlers/google_obt.py`)**
+-   **Google OBT building stock (`gigaspatial/handlers/google_obt.py`)** ([#75](https://github.com/unicef/giga-spatial/pull/75))
     -   `GoogleOBTHandler` keeps WorldPop's Google Open Buildings Temporal grids for release `v1_2_S` at threshold `T_0_5` and loads one country GeoTIFF. `layer` is required (`count`, `perimeter`, `surface`, `varh`, or `volume`) and `year` defaults to 2023 (2016–2023). A source is a country name or code. `load_data` returns a `TifProcessor`. A country file is not cropped. Licence: CC BY 4.0. DOI: 10.5258/SOTON/WP00887.
 
 -   **Geometry-aware default predicate and point sampling (`gigaspatial/generators/base.py`)**
@@ -20,52 +22,52 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
--   **Zonal population default predicate and shared `"intersects"` raster path (`gigaspatial/generators/base.py`, `gigaspatial/processing/tif_processor.py`)**
+-   **Zonal population default predicate and shared `"intersects"` raster path (`gigaspatial/generators/base.py`, `gigaspatial/processing/tif_processor.py`)** ([#87](https://github.com/unicef/giga-spatial/pull/87))
     -   **Zonal `map_wp_pop` and `map_ghsl_pop` now default to `"centroid_within"`:** Previously, `predicate=None` on zonal generators resolved to `"intersects"`, counting boundary-straddling raster pixels in every touching zone (inflating Kigali H3 resolution 8 WorldPop totals by roughly 25%, whereas `"centroid_within"` gives 1,955,731; see `examples/kigali_intro.ipynb`). Zonal `map_wp_pop` and `map_ghsl_pop` now resolve `predicate=None` to `"centroid_within"` uniformly (including `degree_of_urbanization`); pass `predicate="intersects"` to restore boundary-inclusive totals. `map_rwi`, `map_polygons`, and `PoiViewGenerator` defaults (`"at_point"` when bare, `"intersects"` when buffered) are unchanged. ([ADR 0014](docs/adr/0014-zonal-population-default-predicate.md))
     -   **Sub-pixel zone warning:** Under `"centroid_within"`, zonal `map_wp_pop` and `map_ghsl_pop` reproject zone geometries to the raster CRS once per call and log a `WARNING` if at least 10% of zones are smaller than one raster pixel (recommending `predicate="fractional"` at 1000 m or noting that `fractional` is 1000 m-only at 100 m), keeping `NaN` for zones without a pixel centroid.
     -   **`map_ghsl_pop` predicate alignment:** Added `"centroid_within"` support to `map_ghsl_pop` and changed its `"intersects"` implementation from `all_touched=False` to `sample_by_polygons(..., all_touched=True)` to match `map_wp_pop`. As a result, (1) explicit `map_ghsl_pop(..., predicate="intersects")` now includes all touched boundary pixels instead of centroids only, (2) buffered `PoiViewGenerator.map_ghsl_pop(map_radius_meters=...)` with `predicate=None` (which still resolves to `"intersects"`) now counts all touched pixels, and (3) bare `PoiViewGenerator.map_ghsl_pop` without `map_radius_meters` now raises `ValueError` for `predicate="intersects"` and for `predicate="fractional"` at the default `resolution=100` (which previously fell back to `"intersects"` and point-sampled instead of raising; pass `"at_point"` or omit `predicate`).
     -   **`map_wp_pop(..., predicate="intersects")` speed improvement:** Switched `map_wp_pop` under `"intersects"` (zonal and buffered POI) from raster polygonization (`load_into_geodataframe` + `map_polygons`) to `sample_by_polygons(..., all_touched=True)`. Results match on interior/straddling intersections and can differ only on exact zero-area pixel-edge or corner touches; `"fractional"` and `"within"` continue to use polygonization.
     -   **Zonal 100 m `"fractional"` fallback:** Requesting `predicate="fractional"` at 100 m resolution on a zonal generator now falls back to `"centroid_within"` (with an updated warning) instead of `"intersects"`, while buffered `PoiViewGenerator` calls continue falling back to `"intersects"`.
 
--   **`SpatialNetwork` accessor immutability (`gigaspatial/processing/network/core.py`, `algorithms.py`)**
+-   **`SpatialNetwork` accessor immutability (`gigaspatial/processing/network/core.py`, `algorithms.py`)** ([#81](https://github.com/unicef/giga-spatial/pull/81))
     -   `SpatialNetwork.adjacency()` now returns a fresh `csr_matrix` wrapper backed by read-only `data`, `indices`, and `indptr` arrays; callers that need to modify the matrix in place should call `.copy()` first.
     -   `SpatialNetwork.adjacency()`, `nodes_gdf`, `edges_gdf`, and `node_index` now return a new wrapper or shallow copy on each access (`is` identity no longer holds across repeated accesses).
 
 ### Removed
 
--   **`PoiViewGeneratorConfig`, `ZonalViewGeneratorConfig`, `BaseViewGeneratorConfig`, `config=`, `_default_config_cls`, and generator `.config` (`gigaspatial/generators/`)**
+-   **`PoiViewGeneratorConfig`, `ZonalViewGeneratorConfig`, `BaseViewGeneratorConfig`, `config=`, `_default_config_cls`, and generator `.config` (`gigaspatial/generators/`)** ([#84](https://github.com/unicef/giga-spatial/pull/84))
     -   Removed all three `*ViewGeneratorConfig` classes, the `config=` constructor parameter on view generators, `_default_config_cls`, and the generator `.config` attribute. Pass `ensure_available=` directly to the generator constructor and pass a target file path directly to `save_view(path)` (which replaces `base_path` and `output_format`).
--   **Legacy `save_view` bare-name and `output_format=` arguments (`gigaspatial/generators/base.py`)**
+-   **Legacy `save_view` bare-name and `output_format=` arguments (`gigaspatial/generators/base.py`)** ([#84](https://github.com/unicef/giga-spatial/pull/84))
     -   Removed support for bare view names, `name=`, `output_format=`, and the `self.config.base_path` fallback in `save_view`. Pass a target file path with extension to `save_view(path)` (for example, `save_view("views/out.parquet")`).
--   **`dataset_year` and `dataset_resolution` on `map_built_s` and `map_smod` (`gigaspatial/generators/base.py`)**
+-   **`dataset_year` and `dataset_resolution` on `map_built_s` and `map_smod` (`gigaspatial/generators/base.py`)** ([#84](https://github.com/unicef/giga-spatial/pull/84))
     -   Removed the deprecated `dataset_year` and `dataset_resolution` parameters and `_resolve_deprecated_ghsl_params`; pass `year` and `resolution` instead.
--   **`GeometryBasedZonalViewGenerator` (`gigaspatial/generators/zonal/geometry.py`)**
+-   **`GeometryBasedZonalViewGenerator` (`gigaspatial/generators/zonal/geometry.py`)** ([#84](https://github.com/unicef/giga-spatial/pull/84))
     -   Deleted `gigaspatial/generators/zonal/geometry.py` and removed `GeometryBasedZonalViewGenerator` exports from `gigaspatial`, `gigaspatial.generators`, and `gigaspatial.generators.zonal`; use `ZonalViewGenerator` instead.
--   **Deprecated `"cell_tower"` and `"cell"` directory keys (`gigaspatial/config.py`)**
+-   **Deprecated `"cell_tower"` and `"cell"` directory keys (`gigaspatial/config.py`)** ([#84](https://github.com/unicef/giga-spatial/pull/84))
     -   Removed `"cell_tower"` and `"cell"` from `config.data_dirs` and updated the `EntityProcessor.assign_entity_id` docstring example to `"wireless_site"`; use `"wireless_site"` instead.
--   **`ADLSDataStore._normalize_path` (`gigaspatial/core/io/adls_data_store.py`)**
+-   **`ADLSDataStore._normalize_path` (`gigaspatial/core/io/adls_data_store.py`)** ([#84](https://github.com/unicef/giga-spatial/pull/84))
     -   Removed the unused deprecated `_normalize_path` helper; use `_to_blob_key` instead.
 
 ### Fixed
 
--   **OpenCellID POST token discovery and error handling (`gigaspatial/handlers/opencellid.py`)**
+-   **OpenCellID POST token discovery and error handling (`gigaspatial/handlers/opencellid.py`)** ([#86](https://github.com/unicef/giga-spatial/pull/86))
     -   `OpenCellIDConfig` now defaults `download_url` to `https://opencellid.org/downloads.php`, strips any legacy `token` query parameter at request time, and submits `api_token` as POST form data (`token`) instead of a `?token=` GET URL.
     -   Table discovery now prefers `id="regions"` with a header-matching fallback and matches `Country code` and `Files` columns case-insensitively, normalizes extracted `href`s with `urljoin`, fails fast on empty tokens, and raises clear `ValueError` messages when no download table is returned or a listed country has no files.
     -   Fixed `OpenCellIDReader.load_from_paths` swallowing `INVALID_TOKEN` and `RATE_LIMITED` `RuntimeError`s inside `except: pass`, and checked decoded single-cell error payloads as well.
 
--   **OSM POI Overpass URL routing (`gigaspatial/fetchers/osm/pois.py`, `gigaspatial/config.py`, `docs/getting-started/configuration.md`)**
+-   **OSM POI Overpass URL routing (`gigaspatial/fetchers/osm/pois.py`, `gigaspatial/config.py`, `docs/getting-started/configuration.md`)** ([#85](https://github.com/unicef/giga-spatial/pull/85))
     -   `OSMLocationFetcher` (resolving `base_url=None` to `config.OVERPASS_URL` on initialization, plus `get_admin_names` and `get_osm_countries`) now routes requests through `config.OVERPASS_URL` instead of hardcoding `https://overpass-api.de/api/interpreter`.
 
--   **WorldPop age-cohort docs examples (`docs/user-guide/population-accessibility.md`)**
+-   **WorldPop age-cohort docs examples (`docs/user-guide/population-accessibility.md`)** ([#85](https://github.com/unicef/giga-spatial/pull/85))
     -   Updated the `under_18=True` and `school_age=True` examples to pass the `project`, `release`, `year`, `resolution`, and `constrained` arguments required by `WPPopulationHandler`.
 
--   **Google-Microsoft buildings docstrings and source error (`gigaspatial/handlers/google_ms_combined_buildings.py`)**
+-   **Google-Microsoft buildings docstrings and source error (`gigaspatial/handlers/google_ms_combined_buildings.py`)** ([#85](https://github.com/unicef/giga-spatial/pull/85))
     -   Updated `GoogleMSBuildingsHandler` and `load_centroids` docstrings to document country-only sources instead of geometry input (fixing the broken positional `config` and geometry example) and added the missing `. ` separator in `GoogleMSBuildingsConfig.get_search_key`'s `ValueError` message.
 
--   **NetworkX < 3.3 Steiner test compatibility (`tests/processing/test_spatial_network_reduction.py`, `tests/processing/test_connection_planning.py`)**
+-   **NetworkX < 3.3 Steiner test compatibility (`tests/processing/test_spatial_network_reduction.py`, `tests/processing/test_connection_planning.py`)** ([#82](https://github.com/unicef/giga-spatial/pull/82))
     -   Skipped `test_steiner_matches_networkx` and `test_rooted_tree_matches_networkx_on_the_virtual_root_graph` when `networkx < 3.3` due to upstream custom-weight bug in `_mehlhorn_steiner_tree` (networkx PR #6681).
 
--   **SpatialNetwork immutability leaks (`gigaspatial/processing/network/core.py`, `algorithms.py`, `editing.py`, `kinds.py`)**
+-   **SpatialNetwork immutability leaks (`gigaspatial/processing/network/core.py`, `algorithms.py`, `editing.py`, `kinds.py`)** ([#81](https://github.com/unicef/giga-spatial/pull/81))
     -   `_prepare_nodes` and `_prepare_edges` now copy caller coordinates, endpoints, custom weight columns, categorical kinds, indices, and all attribute columns at construction, and `_assigned` copies array-like inputs passed to `set_node_attribute` and `set_edge_attribute`, so mutating caller data after construction or attribute assignment leaves the network and its cached structures unchanged.
     -   `adjacency()` now marks the cached CSR `data`, `indices`, and `indptr` arrays (and cached transposed matrix) read-only and returns a zero-copy `csr_matrix` wrapper, so in-place writes raise `ValueError` and attribute rebinding (`adj.data = ...`) does not poison cached routing matrices.
     -   `nodes_gdf` and `edges_gdf` now cache the built GeoDataFrames internally and return shallow copies on each access (and in `to_geodataframes()`), preventing column additions and in-place drops from persisting on the cache.
@@ -73,10 +75,10 @@ All notable changes to this project will be documented in this file.
     -   `node_index` now returns `self._nodes.index.copy(deep=False)`, preventing `.name` mutations from renaming the network's index while keeping the warm lookup hash table.
     -   Added regression tests in `tests/processing/test_spatial_network_immutability.py` covering both pandas 3 (Copy-on-Write on) and pandas 2.2.3 (Copy-on-Write off).
 
--   **Buildings engine CRS alignment (`gigaspatial/processing/buildings_engine.py`)**
+-   **Buildings engine CRS alignment (`gigaspatial/processing/buildings_engine.py`)** ([#80](https://github.com/unicef/giga-spatial/pull/80))
     -   `GoogleMSBuildingsEngine` (`create_partitioned_jobs_for_zones`, `count_buildings_in_zones`, `create_partitioned_jobs_for_pois`, and `nearest_buildings_to_pois`) now validates that input GeoDataFrames have a defined CRS (raising `ValueError` when `crs` is `None`, including on single-file shortcuts) and reprojects a working copy to `EPSG:4326` using semantic `pyproj.CRS` comparison when needed, leaving caller inputs, `zone_id`s, and generator CRSs unchanged. Projected zonal views (such as `ZonalViewGenerator.from_raster` on `ESRI:54009` or UTM rasters) previously produced zero or wrong tile matches and counts in `map_buildings`.
     -   `GoogleMSBuildingsEngine.nearest_buildings_to_pois` now maps per-tile distances back to `global_min_dists` using `subset_pois.poi_id` rather than `groupby` order, keeping metric distances aligned by `poi_id` across partitioned tiles.
--   **GHSL download URLs (`gigaspatial/handlers/ghsl.py`)**
+-   **GHSL download URLs (`gigaspatial/handlers/ghsl.py`)** ([#79](https://github.com/unicef/giga-spatial/pull/79))
     -   `GHSLDataConfig.compute_dataset_url` now strips slashes from path segments and drops empty segments before joining, avoiding double slashes after the base URL and before the filename on untiled requests. Dropped the trailing slash from the default `GHSL_DB_BASE_URL`.
 -   **RWI quadkeys (`gigaspatial/handlers/rwi.py`)**
     -   `RWIHandler.load_data` passed `(latitude, longitude)` to `MercatorTiles.get_quadkeys_from_points`, which expects `(lon, lat)`, so RWI files without a `quadkey` column produced tiles at swapped coordinates and empty joins. ([#77](https://github.com/unicef/giga-spatial/pull/77))
