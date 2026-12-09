@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://unicef.github.io/giga-spatial/">
-    <img src="https://raw.githubusercontent.com/unicef/giga-spatial/main/docs/assets/gigaspatial-logo.png" alt="GigaSpatial" width="420">
+    <img src="https://raw.githubusercontent.com/unicef/giga-spatial/main/docs/assets/gigaspatial-logo-multic.png" alt="GigaSpatial" width="420">
   </a>
 </p>
 
