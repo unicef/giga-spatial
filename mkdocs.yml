@@ -32,7 +32,7 @@ theme:
         icon: material/brightness-4
         name: Switch to system preference
 
-  logo: assets/gigaspatial-logo-no-background.png
+  logo: assets/gigaspatial-logo-nobg.png
   favicon: assets/gigaspatial-icon.png
   icon:
     repo: fontawesome/brands/github
