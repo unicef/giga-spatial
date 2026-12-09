@@ -98,7 +98,7 @@ View generators expose two complementary layers of `map_*` methods, both followi
 Use these when you already have data in memory, whether loaded via a [handler](handlers.md), queried with a fetcher (such as `OSMLocationFetcher`), or read from your own local files:
 
 - **`map_points`**: aggregates point data (counts or column statistics like `sum`, `mean`, `min`, `max`) into zones or POI buffers (`map_radius_meters` is required on `PoiViewGenerator`).
-- **`map_polygons`**: aggregates polygon data onto zones or POIs/buffers with `intersects`, `within`, or area-weighted `fractional` predicates.
+- **`map_polygons`**: aggregates polygon data onto zones or POIs/buffers with `intersects`, `within`, or area-weighted `fractional` predicates (zonal and buffered POI calls default to `intersects`; bare POIs default to `at_point`).
 - **`map_rasters`**: samples one or more `TifProcessor` rasters, automatically reprojecting geometries to the raster CRS, merging multiple rasters when needed, and sampling at point coordinates or over polygons/buffers.
 - **`map_nearest_points`** (`PoiViewGenerator`): computes the nearest target point and distance for each POI, adding `{output_prefix}_id` and `{output_prefix}_distance`.
 - **`map_zonal_stats`** (`PoiViewGenerator`): convenience entry point that routes `TifProcessor` inputs to `map_rasters`, point `GeoDataFrame` inputs to `map_points`, and polygon `GeoDataFrame` inputs to `map_polygons`.
@@ -107,7 +107,7 @@ Use these when you already have data in memory, whether loaded via a [handler](h
 
 Use these when you want a published dataset acquired and enriched in a single call. Each method wires up the corresponding handler, picks sensible defaults (CRS, resolution, statistic, and output column name), and delegates to the spatial primitives above:
 
-- **Shared across POI and zonal generators:** `map_wp_pop` (WorldPop population and degree of urbanisation), `map_ghsl` (any GHSL raster product), `map_ghsl_pop` (GHSL population), `map_built_s` (GHSL built-up surface), `map_smod` (GHSL settlement model), `map_rwi` (Meta Relative Wealth Index), and `map_aqueduct_flood_hazard` (WRI Aqueduct flood hazard).
+- **Shared across POI and zonal generators:** `map_wp_pop` (WorldPop population and degree of urbanisation), `map_ghsl` (any GHSL raster product), `map_ghsl_pop` (GHSL population), `map_built_s` (GHSL built-up surface), `map_smod` (GHSL settlement model), `map_rwi` (Meta Relative Wealth Index), and `map_aqueduct_flood_hazard` (WRI Aqueduct flood hazard). On zonal generators, `map_wp_pop` and `map_ghsl_pop` default to `predicate="centroid_within"` so shared boundary pixels are not double-counted across zones (pass `predicate="intersects"` to include all touched pixels or `predicate="fractional"` at 1000 m for area-weighted allocation), whereas `map_rwi` and `map_polygons` keep `predicate="intersects"`. On `PoiViewGenerator`, bare points default to `"at_point"` and buffered points (`map_radius_meters` set) default to `"intersects"`.
 - **Building footprint methods:** `find_nearest_buildings`, `map_google_buildings`, and `map_ms_buildings` on `PoiViewGenerator`; `map_buildings`, `map_google_buildings`, and `map_ms_buildings` on `ZonalViewGenerator`.
 
 Every built-in dataset method accepts an optional `handler=` argument. Passing a pre-configured handler lets you customize dataset parameters, reuse a handler across calls, or inject a handler backed by a local `LocalDataStore` fixture in offline tests while keeping the exact same enrichment contract.

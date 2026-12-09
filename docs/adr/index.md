@@ -17,3 +17,4 @@ These records explain decisions that are hard to reverse or surprising without c
 | [0011](0011-fetcher-and-handler-by-artifact.md) | A handler persists files and loads them for a source. A fetcher returns its result in memory and imposes no data-store layout. |
 | [0012](0012-tif-processor-working-file-and-derivations.md) | A `TifProcessor` reads one working file through one owner, copies non-local stored files locally once, and derives new processors; `to_crs` replaces `reproject_to`. |
 | [0013](0013-raster-zones-on-zonal-view-generator.md) | Raster pixel zones are built via `ZonalViewGenerator.from_raster` in the raster's native CRS with stable `"r{row}_c{col}"` IDs in original raster coordinates. |
+| [0014](0014-zonal-population-default-predicate.md) | Zonal population mappers (`map_wp_pop`, `map_ghsl_pop`) default to `"centroid_within"` and share raster `all_touched=True` masking for `"intersects"`. |

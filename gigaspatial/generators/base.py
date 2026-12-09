@@ -315,14 +315,14 @@ class BaseViewGenerator:
         map_radius_meters: Optional[float],
         *,
         allowed: tuple[str, ...],
+        zonal_default: str = "intersects",
+        require_radius_for: tuple[str, ...] = (),
     ) -> str:
         """Resolve an optional spatial predicate from the generator's target geometry."""
         if predicate is None:
-            return (
-                "at_point"
-                if (self._is_point_generator and map_radius_meters is None)
-                else "intersects"
-            )
+            if self._is_point_generator:
+                return "at_point" if map_radius_meters is None else "intersects"
+            return zonal_default
 
         if predicate not in allowed:
             allowed_str = ", ".join(repr(p) for p in allowed)
@@ -340,7 +340,76 @@ class BaseViewGenerator:
                     "predicate='at_point' cannot be used with map_radius_meters."
                 )
 
+        if (
+            self._is_point_generator
+            and map_radius_meters is None
+            and predicate in require_radius_for
+        ):
+            raise ValueError(
+                f"map_radius_meters must be provided on PoiViewGenerator for "
+                f"predicate='{predicate}'. Pass predicate='at_point' or "
+                f"omit predicate to sample at the POI."
+            )
+
         return predicate
+
+    def _resolve_100m_fractional_fallback(
+        self, resolved_predicate: str, resolution: int
+    ) -> str:
+        """Fall back from unsupported 100m fractional aggregation to a supported predicate."""
+        if resolved_predicate == "fractional" and resolution == 100:
+            fallback = "intersects" if self._is_point_generator else "centroid_within"
+            self.logger.warning(
+                f"Fractional aggregations only supported for datasets with 1000m resolution. Using `{fallback}` as predicate"
+            )
+            return fallback
+        return resolved_predicate
+
+    def _warn_if_subpixel_zones(
+        self,
+        tifs: List[TifProcessor],
+        *,
+        resolution: Optional[int] = None,
+        threshold: float = 0.10,
+    ) -> None:
+        """Warn once per call when a notable share of zones are smaller than one pixel."""
+        if self._is_point_generator or not tifs or self._base_gdf.empty:
+            return
+        ref = tifs[0]
+        pixel_area = abs(ref.transform.a * ref.transform.e)
+        if pixel_area <= 0:
+            return
+
+        if (
+            ref.crs is not None
+            and self._base_gdf.crs is not None
+            and ref.crs != self._base_gdf.crs
+        ):
+            zone_geoms = self._get_transformed_geometries(ref.crs)
+        else:
+            zone_geoms = self._base_gdf.geometry.tolist()
+
+        total = len(zone_geoms)
+        subpixel_count = sum(geom.area < pixel_area for geom in zone_geoms)
+        if subpixel_count / total < threshold:
+            return
+
+        pct = (subpixel_count / total) * 100.0
+        if resolution == 100:
+            self.logger.warning(
+                f"{subpixel_count} of {total} zones ({pct:.0f}%) are smaller than one "
+                f"raster pixel under predicate='centroid_within'; zones without a pixel "
+                f"centroid will be NaN. predicate='fractional' is only supported at "
+                f"1000m resolution, and predicate='intersects' avoids NaN at the cost "
+                f"of double counting boundary pixels."
+            )
+        else:
+            self.logger.warning(
+                f"{subpixel_count} of {total} zones ({pct:.0f}%) are smaller than one "
+                f"raster pixel under predicate='centroid_within'; zones without a pixel "
+                f"centroid will be NaN. Pass predicate='fractional' for area-weighted "
+                f"allocation."
+            )
 
     def _get_transformed_geometries(self, target_crs) -> List:
         key = str(target_crs)
@@ -718,6 +787,7 @@ class BaseViewGenerator:
         stat: str = "mean",
         output_column: str = "raster_value",
         map_radius_meters: Optional[float] = None,
+        all_touched: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
         raster_processor: Optional[TifProcessor] = None
@@ -763,6 +833,7 @@ class BaseViewGenerator:
                     sampled_values = raster_processor.sample_by_polygons(
                         polygon_list=buffers_gdf.to_crs(raster_crs).geometry,
                         stat=stat,
+                        all_touched=all_touched,
                     )
                 else:
                     coord_list = (
@@ -781,7 +852,9 @@ class BaseViewGenerator:
                     zone_geoms = self._base_gdf.geometry.tolist()
 
                 sampled_values = raster_processor.sample_by_polygons(
-                    polygon_list=zone_geoms, stat=stat
+                    polygon_list=zone_geoms,
+                    stat=stat,
+                    all_touched=all_touched,
                 )
 
             return pd.DataFrame(
@@ -800,6 +873,7 @@ class BaseViewGenerator:
         stat: str = "mean",
         output_column: str = "raster_value",
         map_radius_meters: Optional[float] = None,
+        all_touched: bool = False,
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
@@ -810,6 +884,7 @@ class BaseViewGenerator:
             stat=stat,
             output_column=output_column,
             map_radius_meters=map_radius_meters,
+            all_touched=all_touched,
             **kwargs,
         )
         return self._update_view(sampled, overwrite=overwrite)
@@ -836,14 +911,22 @@ class BaseViewGenerator:
 
         When ``predicate`` is ``None``, resolves to ``"at_point"`` (point sampling at
         the raster pixel each POI sits on) on ``PoiViewGenerator`` with
-        ``map_radius_meters=None``, and to ``"intersects"`` for buffered POIs or
-        zonal generators. Passing ``predicate="at_point"`` on a zonal generator or
-        with ``map_radius_meters`` set raises ``ValueError``.
+        ``map_radius_meters=None``, to ``"intersects"`` for buffered POIs, and to
+        ``"centroid_within"`` on zonal generators. Passing ``predicate="at_point"`` on
+        a zonal generator or with ``map_radius_meters`` set raises ``ValueError``, as
+        does passing ``"intersects"``, ``"fractional"``, or ``"within"`` on a bare
+        ``PoiViewGenerator`` without ``map_radius_meters``.
+
+        ``"intersects"`` uses raster touch semantics (``all_touched=True``), and on
+        zonal generators ``"centroid_within"`` warns when at least 10% of zones are
+        smaller than one raster pixel (zones without a pixel centroid remain ``NaN``).
         """
         resolved_predicate = self._resolve_predicate(
             predicate,
             map_radius_meters,
             allowed=("at_point", "centroid_within", "intersects", "fractional", "within"),
+            zonal_default="centroid_within",
+            require_radius_for=("intersects", "fractional", "within"),
         )
         self._validate_output_columns([output_column], overwrite=overwrite)
         country = self._resolve_country(country)
@@ -869,13 +952,14 @@ class BaseViewGenerator:
             f"Mapping WorldPop Population data (year: {handler.config.year}, resolution: {handler.config.resolution}m)"
         )
 
-        if resolved_predicate == "fractional" and handler.config.resolution == 100:
-            self.logger.warning(
-                "Fractional aggregations only supported for datasets with 1000m resolution. Using `intersects` as predicate"
-            )
-            resolved_predicate = "intersects"
+        resolved_predicate = self._resolve_100m_fractional_fallback(
+            resolved_predicate, handler.config.resolution
+        )
 
-        if resolved_predicate in ("at_point", "centroid_within"):
+        if resolved_predicate in ("at_point", "centroid_within", "intersects"):
+            all_touched = resolved_predicate == "intersects"
+            warn_subpixel = resolved_predicate == "centroid_within"
+
             if handler.config.project == "age_structures":
                 iso = countries_list[0]
                 raw = handler.load_data(
@@ -887,6 +971,11 @@ class BaseViewGenerator:
                 if not all_tif_processors:
                     return self._fill_empty_columns(
                         {output_column: np.nan}, overwrite=overwrite
+                    )
+
+                if warn_subpixel:
+                    self._warn_if_subpixel_zones(
+                        all_tif_processors, resolution=handler.config.resolution
                     )
 
                 self.logger.info(
@@ -901,6 +990,7 @@ class BaseViewGenerator:
                             stat=stat,
                             output_column=output_column,
                             map_radius_meters=map_radius_meters,
+                            all_touched=all_touched,
                         )
                         vals = single_raster_df[output_column].to_numpy(dtype=float)
                         total_vals = vals if total_vals is None else (total_vals + vals)
@@ -922,23 +1012,23 @@ class BaseViewGenerator:
                     )
                     tif_processors.extend(self._ensure_tif_list(raw))
 
+                if warn_subpixel:
+                    self._warn_if_subpixel_zones(
+                        tif_processors, resolution=handler.config.resolution
+                    )
+
                 return self.map_rasters(
                     raster_data=tif_processors,
                     stat=stat,
                     output_column=output_column,
                     map_radius_meters=map_radius_meters,
+                    all_touched=all_touched,
                     overwrite=overwrite,
                 )
             finally:
                 self._cleanup_tifs(tif_processors)
 
-        # Polygon-based path ("intersects", "fractional", "within")
-        if self._is_point_generator and map_radius_meters is None:
-            raise ValueError(
-                f"map_radius_meters must be provided on PoiViewGenerator for "
-                f"predicate='{resolved_predicate}'. Pass predicate='at_point' or "
-                f"omit predicate to sample at the POI."
-            )
+        # Polygon-based path ("fractional", "within")
         self._resolve_target_geometries(map_radius_meters, require_polygons=True)
         gdf_pop = pd.concat(
             [
@@ -959,17 +1049,19 @@ class BaseViewGenerator:
             overwrite=overwrite,
         )
 
-    def map_ghsl(
+    def _map_ghsl_rasters(
         self,
-        handler: Optional[GHSLDataHandler] = None,
-        stat: str = "mean",
-        output_column: Optional[str] = None,
-        map_radius_meters: Optional[float] = None,
-        ensure_available: Optional[bool] = None,
-        overwrite: bool = False,
+        *,
+        handler: Optional[GHSLDataHandler],
+        stat: str,
+        output_column: Optional[str],
+        map_radius_meters: Optional[float],
+        ensure_available: Optional[bool],
+        overwrite: bool,
+        all_touched: bool = False,
+        warn_subpixel: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
-        """Map Global Human Settlement Layer (GHSL) raster data and update ``self.view``."""
         coord_system = kwargs.pop("coord_system", None)
         if handler is None:
             if not coord_system:
@@ -998,15 +1090,41 @@ class BaseViewGenerator:
         )
         tifs = self._ensure_tif_list(raw)
         try:
+            if warn_subpixel:
+                self._warn_if_subpixel_zones(
+                    tifs, resolution=handler.config.resolution
+                )
             return self.map_rasters(
                 raster_data=tifs,
                 stat=stat,
                 output_column=column_name,
                 map_radius_meters=map_radius_meters,
+                all_touched=all_touched,
                 overwrite=overwrite,
             )
         finally:
             self._cleanup_tifs(tifs)
+
+    def map_ghsl(
+        self,
+        handler: Optional[GHSLDataHandler] = None,
+        stat: str = "mean",
+        output_column: Optional[str] = None,
+        map_radius_meters: Optional[float] = None,
+        ensure_available: Optional[bool] = None,
+        overwrite: bool = False,
+        **kwargs,
+    ) -> pd.DataFrame:
+        """Map Global Human Settlement Layer (GHSL) raster data and update ``self.view``."""
+        return self._map_ghsl_rasters(
+            handler=handler,
+            stat=stat,
+            output_column=output_column,
+            map_radius_meters=map_radius_meters,
+            ensure_available=ensure_available,
+            overwrite=overwrite,
+            **kwargs,
+        )
 
     def map_built_s(
         self,
@@ -1080,7 +1198,9 @@ class BaseViewGenerator:
         resolution: int = 100,
         stat: str = "sum",
         output_column: str = "ghsl_pop",
-        predicate: Optional[Literal["at_point", "intersects", "fractional"]] = None,
+        predicate: Optional[
+            Literal["at_point", "centroid_within", "intersects", "fractional"]
+        ] = None,
         year: int = 2020,
         map_radius_meters: Optional[float] = None,
         handler: Optional[GHSLDataHandler] = None,
@@ -1092,14 +1212,22 @@ class BaseViewGenerator:
 
         When ``predicate`` is ``None``, resolves to ``"at_point"`` (point sampling
         at the raster pixel each POI sits on) on ``PoiViewGenerator`` with
-        ``map_radius_meters=None``, and to ``"intersects"`` for buffered POIs or
-        zonal generators. Passing ``predicate="at_point"`` on a zonal generator or
-        with ``map_radius_meters`` set raises ``ValueError``.
+        ``map_radius_meters=None``, to ``"intersects"`` for buffered POIs, and to
+        ``"centroid_within"`` on zonal generators. Passing ``predicate="at_point"``
+        on a zonal generator or with ``map_radius_meters`` set raises
+        ``ValueError``, as does passing ``"intersects"`` or ``"fractional"`` on a
+        bare ``PoiViewGenerator`` without ``map_radius_meters``.
+
+        ``"intersects"`` uses raster touch semantics (``all_touched=True``), and on
+        zonal generators ``"centroid_within"`` warns when at least 10% of zones are
+        smaller than one raster pixel (zones without a pixel centroid remain ``NaN``).
         """
         resolved_predicate = self._resolve_predicate(
             predicate,
             map_radius_meters,
-            allowed=("at_point", "intersects", "fractional"),
+            allowed=("at_point", "centroid_within", "intersects", "fractional"),
+            zonal_default="centroid_within",
+            require_radius_for=("intersects", "fractional"),
         )
         self._validate_output_columns([output_column], overwrite=overwrite)
         eff_ensure = self._resolve_ensure_available(ensure_available)
@@ -1111,38 +1239,38 @@ class BaseViewGenerator:
             **kwargs,
         )
 
-        if resolved_predicate == "fractional":
-            if handler.config.resolution == 100:
-                self.logger.warning(
-                    "Fractional aggregations only supported for datasets with 1000m resolution. Using `intersects` as predicate"
-                )
-                resolved_predicate = "intersects"
-            else:
-                target_gdf = self._resolve_target_geometries(
-                    map_radius_meters, require_polygons=True
-                ).copy()
-                gdf_pop = handler.load_into_geodataframe(
-                    target_gdf,
-                    ensure_available=eff_ensure,
-                    **handler.select_options(kwargs),
-                )
-                return self.map_polygons(
-                    polygons=gdf_pop,
-                    value_columns="pixel_value",
-                    aggregation="sum",
-                    predicate="fractional",
-                    output_column=output_column,
-                    map_radius_meters=map_radius_meters,
-                    overwrite=overwrite,
-                )
+        resolved_predicate = self._resolve_100m_fractional_fallback(
+            resolved_predicate, handler.config.resolution
+        )
 
-        return self.map_ghsl(
+        if resolved_predicate == "fractional":
+            target_gdf = self._resolve_target_geometries(
+                map_radius_meters, require_polygons=True
+            ).copy()
+            gdf_pop = handler.load_into_geodataframe(
+                target_gdf,
+                ensure_available=eff_ensure,
+                **handler.select_options(kwargs),
+            )
+            return self.map_polygons(
+                polygons=gdf_pop,
+                value_columns="pixel_value",
+                aggregation="sum",
+                predicate="fractional",
+                output_column=output_column,
+                map_radius_meters=map_radius_meters,
+                overwrite=overwrite,
+            )
+
+        return self._map_ghsl_rasters(
             handler=handler,
             stat=stat,
             output_column=output_column,
             map_radius_meters=map_radius_meters,
             ensure_available=eff_ensure,
             overwrite=overwrite,
+            all_touched=(resolved_predicate == "intersects"),
+            warn_subpixel=(resolved_predicate == "centroid_within"),
             **kwargs,
         )
 

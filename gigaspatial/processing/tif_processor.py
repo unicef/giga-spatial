@@ -1258,6 +1258,7 @@ class TifProcessor:
         self,
         polygon_list,
         stat: Union[str, Callable, List[Union[str, Callable]]] = "mean",
+        all_touched: bool = False,
     ):
         """
         Sample raster values within polygons and compute aggregate statistics.
@@ -1266,6 +1267,9 @@ class TifProcessor:
             polygon_list: List of Shapely Polygon or MultiPolygon objects.
             stat: Statistic(s) to compute. Can be a string (e.g., 'mean'),
                   a callable, or a list of both.
+            all_touched: If True, include every pixel touched by a polygon; if
+                False (default), include only pixels whose center lies inside
+                the polygon.
 
         Returns:
             Numpy array of results (if single stat) or a list of dictionaries (if multi-stat).
@@ -1299,7 +1303,9 @@ class TifProcessor:
         with self.open_dataset() as src:
             for polygon in tqdm(polygon_list):
                 try:
-                    out_image, _ = mask(src, [polygon], crop=True, filled=False)
+                    out_image, _ = mask(
+                        src, [polygon], crop=True, filled=False, all_touched=all_touched
+                    )
 
                     # Use masked arrays for more efficient nodata handling
                     if hasattr(out_image, "mask"):

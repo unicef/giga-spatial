@@ -20,7 +20,7 @@ view = zones.view
 print(view[["zone_id", "population", "building_count", "school_count"]].head())
 ```
 
-`view` is a geometry-free DataFrame keyed by `zone_id`, with the summed WorldPop `population`, the `building_count` from Google and Microsoft building footprints, and the OpenStreetMap `school_count`. Call `zones.to_geodataframe()` when you want a `GeoDataFrame` with cell geometries.
+`view` is a geometry-free DataFrame keyed by `zone_id`, with the summed WorldPop `population` (assigned by raster pixel centroids via `predicate="centroid_within"` so cells do not double-count shared boundary pixels; pass `predicate="fractional"` at 1000 m for area-weighted allocation or `predicate="intersects"` to include every touched pixel), the `building_count` from Google and Microsoft building footprints, and the OpenStreetMap `school_count`. Call `zones.to_geodataframe()` when you want a `GeoDataFrame` with cell geometries.
 
 You can attach additional datasets to the same view before reading `zones.view`:
 
