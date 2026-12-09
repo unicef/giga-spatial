@@ -33,7 +33,7 @@ theme:
         name: Switch to system preference
 
   logo: assets/gigaspatial-logo-nobg.png
-  favicon: assets/gigaspatial-icon.png
+  favicon: assets/gigaspatial-icon-nobg.png
   icon:
     repo: fontawesome/brands/github
   features:
@@ -219,4 +219,4 @@ extra_javascript:
   - javascripts/mathjax.js
   - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
 
-copyright: '&copy; Copyright 2025 - , UNICEF Digital Inclusion and Giga, Applied Science Devs'
+copyright: "&copy; Copyright 2025 - , UNICEF Digital Inclusion and Giga, Applied Science Devs"
