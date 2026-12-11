@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+-   **Opt-in ITU-R P.453 k-factors on `LOSAnalyzer` (`gigaspatial/processing/elevation/los_analyzer.py`)**
+    -   Added `k_factors: Literal["fixed", "itu-r-p453"] = "fixed"` to `LOSAnalyzerConfig` (keeping fixed `4/3` and `0.6` as the default). Setting `k_factors="itu-r-p453"` resolves median and worst-case k-factors at the elevation profile midpoint via `get_clearance_k_factors`, applies them to Earth curvature bulge and elevation angle calculations, rejects conflicting explicit `k_factor_median` or `k_factor_min` overrides, and records the resolved `k_factor_median` and `k_factor_min` on `LOSResult` and `LOSResult.summary()`.
+
+### Changed
+
+-   **Strict `LOSAnalyzerConfig` validation (`gigaspatial/processing/elevation/los_analyzer.py`)**
+    -   **Breaking change:** configured `LOSAnalyzerConfig` with Pydantic `extra="forbid"` so unknown keyword arguments raise a validation error instead of silently falling back to default Earth curvature settings, and explicitly rejected the erroneous legacy docstring key `effective_earth_factor` with a clear error pointing to `k_factor_median`.
+
+### Fixed
+
+-   **`LOSAnalyzer._knife_edge_loss` sign and Fresnel radius deduplication (`gigaspatial/processing/elevation/los_analyzer.py`)**
+    -   Fixed `LOSAnalyzer._knife_edge_loss` returning negative dB values instead of positive attenuation in dB, aligning `LOSResult.knife_edge_loss_worst_case_db` with its docstring and ITU-R P.526 (`None` when worst-case clearance passes).
+    -   Deduplicated `LOSAnalyzer.analyze_profile`'s inline `17.32` Fresnel radius formula onto `_fresnel_radius`, fixed the erroneous `effective_earth_factor` docstring example on `LOSAnalyzer`, and updated `LOSResult.is_highly_available` to annotate its `Optional[bool]` return type.
+
 ## [v0.13.0] - 2026-12-09
 
 ### Added
