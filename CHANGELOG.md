@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **Single-link point-to-point RF link-budget analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/__init__.py`)**
+    -   Added Pydantic `RadioConfig` and `LinkBudgetConfig` (`extra="forbid"`), frozen `LinkBudgetResult` (with clear-air path loss excluding rain, received power, fade margin, `p_multipath`, `p_rain`, `availability_pct`, `"clear"` / `"marginal"` / `"blocked"` status, `los_result`, audit `metadata`, and `.summary()`), and `LinkBudgetAnalyzer` (`__init__`, `from_los_analyzer` with explicit `los_config` conflict validation, `from_manager`, `analyze`, and `analyze_profile`), exported lazily from `gigaspatial.processing.rf`.
+
 -   **ITU-R P.838 and P.530 rain/multipath outage and optional `itur` atmospheric lookups (`gigaspatial/processing/rf/`)**
     -   Added pure-NumPy ITU-R P.838-3 specific rain attenuation (`rain_specific_attenuation_coefficients`, `rain_specific_attenuation`) supporting `"H"`, `"V"`, and `"C"` polarizations and path elevation angle, plus pure-NumPy ITU-R P.530 0.01% rain attenuation (`rain_attenuation_001`) and closed-form rain outage probability (`rain_outage_probability`).
     -   Added pure-NumPy ITU-R P.530 average-year multipath fade outage probability (`multipath_outage_probability`, including Section 2.3.3 worst-month-to-annual conversion) supporting explicit `geoclimatic_factor` overrides, optional `itur` P.453 `DN65` 1% refractivity gradient lookups, and a conservative climate-zone refractivity fallback when `itur` is absent.

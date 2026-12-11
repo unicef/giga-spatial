@@ -29,6 +29,12 @@ __getattr__, __dir__, __all__ = attach(
             "resolve_gaseous_attenuation",
             "resolve_rain_outage",
         ],
+        "gigaspatial.processing.rf.link_budget": [
+            "RadioConfig",
+            "LinkBudgetConfig",
+            "LinkBudgetResult",
+            "LinkBudgetAnalyzer",
+        ],
     },
 )
 
@@ -56,4 +62,10 @@ if TYPE_CHECKING:
         refractivity_gradient_1pct,
         resolve_gaseous_attenuation,
         resolve_rain_outage,
+    )
+    from gigaspatial.processing.rf.link_budget import (
+        RadioConfig,
+        LinkBudgetConfig,
+        LinkBudgetResult,
+        LinkBudgetAnalyzer,
     )

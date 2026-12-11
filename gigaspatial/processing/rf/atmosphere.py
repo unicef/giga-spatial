@@ -35,6 +35,7 @@ HIGH_FREQUENCY_WARNING_MHZ: float = 10_000.0
 
 GasSource = Literal["itu-r-p676", "skipped"]
 RainSource = Literal["explicit", "itu-r-p837", "skipped"]
+GeoclimaticSource = Literal["explicit", "itu-r-p453", "climate_zone_fallback"]
 
 # Conservative climate-zone point refractivity gradient in the lowest 65 m not
 # exceeded for 1% of an average year (N-units/km, ITU-R P.453 / P.530).
@@ -151,6 +152,30 @@ def _classify_climate_zone(lat: float, lon: float) -> str:
     return "tropical"
 
 
+def resolve_refractivity_gradient_1pct(
+    lat: float,
+    lon: float,
+    *,
+    allow_fallback: bool = True,
+) -> Tuple[float, Literal["itu-r-p453", "climate_zone_fallback"]]:
+    """Resolve 1% refractivity gradient ``dN1`` and its data source."""
+    lat_val, lon_val = validate_lat_lon(lat, lon)
+    itu453 = _get_itur_model("itu453")
+    if itu453 is not None:
+        return (
+            _to_float(itu453.DN65(lat_val, lon_val, 1), "ITU-R P.453 DN65(1%)"),
+            "itu-r-p453",
+        )
+
+    if not allow_fallback:
+        raise ImportError(
+            "ITU-R P.453 refractivity gradient lookup requires the optional 'itur' "
+            f"package. Install it with: {RF_INSTALL_HINT}"
+        )
+
+    return _ZONE_DN65_1PCT[_classify_climate_zone(lat_val, lon_val)], "climate_zone_fallback"
+
+
 def refractivity_gradient_1pct(
     lat: float,
     lon: float,
@@ -180,18 +205,10 @@ def refractivity_gradient_1pct(
         Point refractivity gradient ``dN1`` in the lowest 65 m not exceeded
         for 1% of an average year (N-units/km, typically negative).
     """
-    lat_val, lon_val = validate_lat_lon(lat, lon)
-    itu453 = _get_itur_model("itu453")
-    if itu453 is not None:
-        return _to_float(itu453.DN65(lat_val, lon_val, 1), "ITU-R P.453 DN65(1%)")
-
-    if not allow_fallback:
-        raise ImportError(
-            "ITU-R P.453 refractivity gradient lookup requires the optional 'itur' "
-            f"package. Install it with: {RF_INSTALL_HINT}"
-        )
-
-    return _ZONE_DN65_1PCT[_classify_climate_zone(lat_val, lon_val)]
+    dn1, _ = resolve_refractivity_gradient_1pct(
+        lat, lon, allow_fallback=allow_fallback
+    )
+    return dn1
 
 
 def _validate_gas_inputs(
