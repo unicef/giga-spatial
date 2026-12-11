@@ -15,6 +15,7 @@ PUBLIC_PACKAGES = [
     "gigaspatial.grid",
     "gigaspatial.processing",
     "gigaspatial.processing.elevation",
+    "gigaspatial.processing.rf",
     "gigaspatial.core.io",
     "gigaspatial.core.http",
     "gigaspatial.core.schemas",
@@ -26,6 +27,7 @@ LAZY_PACKAGES = [
     "gigaspatial.fetchers",
     "gigaspatial.fetchers.osm",
     "gigaspatial.processing.elevation",
+    "gigaspatial.processing.rf",
 ]
 
 
@@ -81,7 +83,8 @@ def test_bare_import_does_not_load_optional_or_heavy_dependencies():
         "import sys; before = set(sys.modules); import gigaspatial; "
         "heavy = ['ee', 'geemap', 'snowflake', 'snowflake.connector', "
         "'google.cloud.bigquery', 'azure.storage.blob', 'duckdb', "
-        "'geopandas', 'rasterio', 'osmnx', 'osmium', 'pandana']; "
+        "'geopandas', 'rasterio', 'osmnx', 'osmium', 'pandana', "
+        "'itur', 'gigaspatial.processing.elevation', 'gigaspatial.processing.rf']; "
         "print(','.join(m for m in heavy if m in sys.modules and m not in before))"
     )
     result = subprocess.run(
@@ -91,3 +94,52 @@ def test_bare_import_does_not_load_optional_or_heavy_dependencies():
         check=True,
     )
     assert result.stdout.strip() == ""
+
+
+def test_rf_bare_import_is_lazy_and_isolated():
+    code = (
+        "import sys; before = set(sys.modules); "
+        "import gigaspatial.processing.rf; "
+        "forbidden = ['itur', 'gigaspatial.processing.elevation', "
+        "'gigaspatial.processing.rf.free_space', 'gigaspatial.processing.rf.diffraction']; "
+        "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == ""
+
+
+def test_rf_symbols_not_exported_at_top_level():
+    import gigaspatial
+    import gigaspatial.processing.rf as rf
+
+    top_level = set(gigaspatial.__all__)
+    overlap = top_level & set(rf.__all__)
+    assert overlap == set()
+
+
+def test_rf_pure_propagation_modules_do_not_import_elevation():
+    rf_dir = Path(importlib.import_module("gigaspatial.processing.rf").__file__).parent
+    for module_name in ("free_space.py", "diffraction.py"):
+        tree = ast.parse((rf_dir / module_name).read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "elevation" not in alias.name, f"{module_name} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                assert "elevation" not in module, f"{module_name} imports from {module}"
+
+
+def test_rf_optional_extra_registered_in_pyproject():
+    import tomllib
+
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    extras = tomllib.loads(pyproject_path.read_text())["project"]["optional-dependencies"]
+    assert "rf" in extras
+    assert any(dep.startswith("itur>=0.4.0") for dep in extras["rf"])
+    assert "giga-spatial[rf]" in extras["all"]

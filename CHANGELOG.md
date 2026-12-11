@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **Pure-NumPy ITU-R P.525 and P.526-15 propagation primitives in lazy `gigaspatial.processing.rf` (`gigaspatial/processing/rf/`, `pyproject.toml`)**
+    -   Added the lazy-loaded `gigaspatial.processing.rf` subpackage using `gigaspatial._lazy.attach` with matching `TYPE_CHECKING` imports, zero top-level `gigaspatial` exports, zero eager imports of `itur` or `gigaspatial.processing.elevation`, and the optional `rf` extra (`itur>=0.4.0`, included in `all`).
+    -   Added pure-NumPy ITU-R P.525 free-space path loss (`free_space_path_loss`) and ITU-R P.526-15 single knife-edge (`knife_edge_loss`, `single_knife_edge_diffraction`) and full delta-Bullington multi-obstacle diffraction (`delta_bullington_diffraction`, including smooth-Earth Bullington and spherical-Earth diffraction) standardized on `frequency_mhz`.
+
 -   **Opt-in ITU-R P.453 k-factors on `LOSAnalyzer` (`gigaspatial/processing/elevation/los_analyzer.py`)**
     -   Added `k_factors: Literal["fixed", "itu-r-p453"] = "fixed"` to `LOSAnalyzerConfig` (keeping fixed `4/3` and `0.6` as the default). Setting `k_factors="itu-r-p453"` resolves median and worst-case k-factors at the elevation profile midpoint via `get_clearance_k_factors`, applies them to Earth curvature bulge and elevation angle calculations, rejects conflicting explicit `k_factor_median` or `k_factor_min` overrides, and records the resolved `k_factor_median` and `k_factor_min` on `LOSResult` and `LOSResult.summary()`.
 

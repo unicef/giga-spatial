@@ -115,6 +115,9 @@ unicef = [
 elevation = [
     "itur>=0.4.0"
 ]
+rf = [
+    "itur>=0.4.0"
+]
 maxar = [
     "OWSLib>=0.31.0"
 ]
@@ -144,6 +147,7 @@ all = [
     "giga-spatial[duckdb]",
     "giga-spatial[unicef]",
     "giga-spatial[elevation]",
+    "giga-spatial[rf]",
     "giga-spatial[maxar]",
     "giga-spatial[hdx]",
     "giga-spatial[roads]",
