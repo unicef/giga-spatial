@@ -56,6 +56,10 @@ _Avoid_: fibre planner, network optimiser, solver
 The result of a connection planner: the edges chosen, the connecting subnetwork they form, each terminal's status and the part of the existing network it reaches, and how far from the optimum the plan can be at most.
 _Avoid_: solution, design, layout
 
+**Bridge**:
+A straight-line link offered by a connection planner between disconnected parts of a spatial network, such as a microwave hop across a gap with no roads.
+_Avoid_: jump edge, shortcut, air link
+
 **Root**:
 A node of a spatial network that is already part of the existing network a connection planner connects terminals to, such as a fibre node. All roots count as one, already connected to each other. Not a source, which is the place a dataset is requested for.
 _Avoid_: source, anchor, hub
@@ -71,6 +75,18 @@ _Avoid_: right, match, to-node
 **Distance table**:
 A long table of reachable origin-to-target pairs and the network distance between them, used as the cost input to accessibility and facility-location models.
 _Avoid_: distance matrix, matches dataframe, cost matrix
+
+**Elevation profile**:
+A sampled sequence of terrain heights and cumulative distances along the path between two points.
+_Avoid_: terrain slice, height profile, DEM transect
+
+**Line-of-sight analysis**:
+Geometric and Fresnel-zone clearance assessment along an elevation profile between two antennas under median and sub-refractive atmospheric conditions.
+_Avoid_: visibility check, viewshed
+
+**Link budget**:
+End-to-end accounting of transmit power, antenna gains, feeder losses, propagation losses, and fade margin for a point-to-point radio link.
+_Avoid_: RF calculation, signal check
 
 **Image downloader**:
 Saves imagery for places into a data store, from an API. The result is image files, not records, and there is no source to load.
