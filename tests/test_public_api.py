@@ -103,7 +103,8 @@ def test_rf_bare_import_is_lazy_and_isolated():
         "forbidden = ['itur', 'gigaspatial.processing.elevation', "
         "'gigaspatial.processing.rf.free_space', 'gigaspatial.processing.rf.diffraction', "
         "'gigaspatial.processing.rf.rain', 'gigaspatial.processing.rf.multipath', "
-        "'gigaspatial.processing.rf.atmosphere', 'gigaspatial.processing.rf.link_budget']; "
+        "'gigaspatial.processing.rf.atmosphere', 'gigaspatial.processing.rf._batch', "
+        "'gigaspatial.processing.rf.link_budget']; "
         "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
     )
     result = subprocess.run(

@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **Batch point-to-point RF link analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/_batch.py`)**
+    -   Added `LinkBudgetAnalyzer.analyze_pairs(pairs, radio, ...)` using the canonical `origin_id`, `target_id`, `origin_lat`, `origin_lon`, `target_lat`, `target_lon` schema (origin as TX, target as RX) with optional per-row overrides (`origin_height_m`, `target_height_m`, `frequency_mhz`, `tx_power_dbm`, `rx_sensitivity_dbm`) and validation against missing columns and degenerate zero-length pairs.
+    -   Added `LinkBudgetAnalyzer.analyze_point_sets(origins, targets, radio, max_distance_km=50.0, k=None, ...)` accepting point `GeoDataFrame`s (automatically reprojected to `EPSG:4326`) or coordinate `DataFrame`s, discovering candidate pairs via a unit-sphere KD-tree without an AGL smooth-Earth radio-horizon pre-filter, and delegating to `analyze_pairs`.
+    -   Both methods reuse the analyzer's `SRTMManager` tile cache and return WGS84 (`EPSG:4326`) `LineString` `GeoDataFrame`s (including an empty full-schema `GeoDataFrame` on zero matches) with RF loss breakdown, fade margin, outage probabilities, availability, status, key LOS clearance columns, and `float64` `NaN` for skipped `gas_loss_db`, `rain_loss_001_db`, and `p_rain`.
+
 -   **Single-link point-to-point RF link-budget analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/__init__.py`)**
     -   Added Pydantic `RadioConfig` and `LinkBudgetConfig` (`extra="forbid"`), frozen `LinkBudgetResult` (with clear-air path loss excluding rain, received power, fade margin, `p_multipath`, `p_rain`, `availability_pct`, `"clear"` / `"marginal"` / `"blocked"` status, `los_result`, audit `metadata`, and `.summary()`), and `LinkBudgetAnalyzer` (`__init__`, `from_los_analyzer` with explicit `los_config` conflict validation, `from_manager`, `analyze`, and `analyze_profile`), exported lazily from `gigaspatial.processing.rf`.
 

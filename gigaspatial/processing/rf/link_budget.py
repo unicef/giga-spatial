@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
+from shapely.geometry import LineString
 
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
@@ -24,6 +26,21 @@ from gigaspatial.processing.elevation.los_analyzer import (
     LOSResult,
 )
 from gigaspatial.processing.elevation.srtm_manager import SRTMManager
+from gigaspatial.processing.rf._batch import (
+    FLOAT_NULLABLE_COLUMNS,
+    RADIO_OVERRIDE_COLUMNS,
+    REQUIRED_PAIR_COLUMNS,
+    WGS84_CRS,
+    discover_candidate_pairs,
+    empty_batch_geodataframe,
+    extract_point_set,
+    haversine_km,
+    resolve_row_height,
+    to_float_array,
+    validate_int_min,
+    validate_lat_lon_arrays,
+    validate_non_bool_float,
+)
 from gigaspatial.processing.rf._validation import (
     MAX_ITU_FREQUENCY_MHZ,
     Polarization,
@@ -182,14 +199,46 @@ class LinkBudgetResult:
     los_result: LOSResult
     metadata: dict[str, Any]
 
-    def summary(self) -> dict[str, Any]:
-        """Return a concise summary dictionary of the link-budget result."""
-        distance_km = float(
+    def _distance_km(self) -> float:
+        return float(
             self.metadata.get(
                 "distance_km",
                 self.los_result.profile["distance_km"].iloc[-1],
             )
         )
+
+    def _to_batch_row(self, origin_id: Any, target_id: Any) -> dict[str, Any]:
+        """Serialize this result to a canonical batch GeoDataFrame row dict."""
+        los = self.los_result
+        return {
+            "origin_id": origin_id,
+            "target_id": target_id,
+            "distance_km": self._distance_km(),
+            "fspl_db": float(self.fspl_db),
+            "diffraction_loss_db": float(self.diffraction_loss_db),
+            "gas_loss_db": np.nan if self.gas_loss_db is None else float(self.gas_loss_db),
+            "rain_loss_001_db": (
+                np.nan
+                if self.rain_loss_001_db is None
+                else float(self.rain_loss_001_db)
+            ),
+            "path_loss_db": float(self.path_loss_db),
+            "rx_power_dbm": float(self.rx_power_dbm),
+            "fade_margin_db": float(self.fade_margin_db),
+            "p_multipath": float(self.p_multipath),
+            "p_rain": np.nan if self.p_rain is None else float(self.p_rain),
+            "availability_pct": float(self.availability_pct),
+            "status": self.status,
+            "is_visual_los": bool(los.is_visual_los),
+            "passes_median_clearance": bool(los.passes_median_clearance),
+            "passes_worst_case_clearance": bool(los.passes_worst_case_clearance),
+            "margin_median_m": float(los.margin_median_m),
+            "margin_worst_case_m": float(los.margin_worst_case_m),
+        }
+
+    def summary(self) -> dict[str, Any]:
+        """Return a concise summary dictionary of the link-budget result."""
+        distance_km = self._distance_km()
         return {
             "status": self.status,
             "distance_km": round(distance_km, 3),
@@ -387,6 +436,260 @@ class LinkBudgetAnalyzer:
             radio=radio,
             tx_height_m=tx_height_m,
             rx_height_m=rx_height_m,
+        )
+
+    def analyze_pairs(
+        self,
+        pairs: pd.DataFrame,
+        radio: RadioConfig,
+        tx_height_m: float = 10.0,
+        rx_height_m: float = 10.0,
+        num_points: int = 200,
+    ) -> gpd.GeoDataFrame:
+        """Evaluate point-to-point link budgets for a table of origin-to-target pairs.
+
+        Parameters
+        ----------
+        pairs : pd.DataFrame
+            Table with canonical required columns ``origin_id``, ``target_id``,
+            ``origin_lat``, ``origin_lon``, ``target_lat``, and ``target_lon``
+            (origin = TX, target = RX). Optional per-row override columns
+            ``origin_height_m``, ``target_height_m``, ``frequency_mhz``,
+            ``tx_power_dbm``, and ``rx_sensitivity_dbm`` override the default
+            arguments on a per-row basis when present and non-null.
+        radio : RadioConfig
+            Default hardware and carrier specification for all pairs.
+        tx_height_m : float, default=10.0
+            Default transmitter (origin) antenna height AGL in meters.
+        rx_height_m : float, default=10.0
+            Default receiver (target) antenna height AGL in meters.
+        num_points : int, default=200
+            Number of elevation profile sample points along each path.
+
+        Returns
+        -------
+        geopandas.GeoDataFrame
+            WGS84 (``EPSG:4326``) GeoDataFrame with ``LineString`` geometries,
+            one row per evaluated pair, containing RF loss breakdown, fade
+            margin, outage probabilities, availability, status, and key LOS
+            clearance columns. Skipped atmospheric terms (``gas_loss_db``,
+            ``rain_loss_001_db``, ``p_rain``) are represented as ``NaN``.
+        """
+        if not isinstance(pairs, pd.DataFrame):
+            raise TypeError(
+                f"pairs must be a pandas DataFrame, got {type(pairs).__name__}."
+            )
+        if not isinstance(radio, RadioConfig):
+            raise TypeError(f"radio must be a RadioConfig, got {type(radio).__name__}.")
+        default_tx_h = validate_non_negative_scalar(tx_height_m, "tx_height_m")
+        default_rx_h = validate_non_negative_scalar(rx_height_m, "rx_height_m")
+        n_points = validate_int_min(num_points, "num_points", 2)
+
+        missing = [col for col in REQUIRED_PAIR_COLUMNS if col not in pairs.columns]
+        if missing:
+            raise ValueError(
+                f"pairs is missing required columns: {missing}. "
+                f"Expected canonical schema {list(REQUIRED_PAIR_COLUMNS)} "
+                "(origin=TX, target=RX)."
+            )
+
+        if pairs.empty:
+            return empty_batch_geodataframe()
+
+        origin_ids = pairs["origin_id"].to_numpy()
+        target_ids = pairs["target_id"].to_numpy()
+        origin_lats = to_float_array(pairs["origin_lat"], "origin_lat")
+        origin_lons = to_float_array(pairs["origin_lon"], "origin_lon")
+        target_lats = to_float_array(pairs["target_lat"], "target_lat")
+        target_lons = to_float_array(pairs["target_lon"], "target_lon")
+
+        validate_lat_lon_arrays(origin_lats, origin_lons, "origin")
+        validate_lat_lon_arrays(target_lats, target_lons, "target")
+
+        pair_distances_km = haversine_km(
+            origin_lats, origin_lons, target_lats, target_lons
+        )
+        zero_mask = pair_distances_km <= 0.0
+        if zero_mask.any():
+            bad_idx = int(np.flatnonzero(zero_mask)[0])
+            raise ValueError(
+                f"Degenerate zero-length pair at row {bad_idx} "
+                f"(origin_id={origin_ids[bad_idx]!r}, target_id={target_ids[bad_idx]!r}): "
+                "origin and target coordinates must be distinct."
+            )
+
+        origin_heights = (
+            pairs["origin_height_m"].to_numpy()
+            if "origin_height_m" in pairs.columns
+            else None
+        )
+        target_heights = (
+            pairs["target_height_m"].to_numpy()
+            if "target_height_m" in pairs.columns
+            else None
+        )
+        present_radio_overrides = {
+            col: pairs[col].to_numpy()
+            for col in RADIO_OVERRIDE_COLUMNS
+            if col in pairs.columns
+        }
+        base_radio_dict = radio.model_dump() if present_radio_overrides else None
+
+        rows: list[dict[str, Any]] = []
+        geometries: list[LineString] = []
+
+        for idx in range(len(pairs)):
+            olat = float(origin_lats[idx])
+            olon = float(origin_lons[idx])
+            tlat = float(target_lats[idx])
+            tlon = float(target_lons[idx])
+
+            row_tx_h = resolve_row_height(
+                origin_heights, idx, default_tx_h, "origin_height_m"
+            )
+            row_rx_h = resolve_row_height(
+                target_heights, idx, default_rx_h, "target_height_m"
+            )
+
+            row_radio = radio
+            if present_radio_overrides:
+                overrides = {
+                    col: validate_non_bool_float(arr[idx], col)
+                    for col, arr in present_radio_overrides.items()
+                    if not pd.isna(arr[idx])
+                }
+                if overrides:
+                    assert base_radio_dict is not None
+                    row_radio = RadioConfig(**(base_radio_dict | overrides))
+
+            result = self.analyze(
+                start_lat=olat,
+                start_lon=olon,
+                end_lat=tlat,
+                end_lon=tlon,
+                radio=row_radio,
+                tx_height_m=row_tx_h,
+                rx_height_m=row_rx_h,
+                num_points=n_points,
+            )
+            rows.append(result._to_batch_row(origin_ids[idx], target_ids[idx]))
+            geometries.append(LineString([(olon, olat), (tlon, tlat)]))
+
+        gdf = gpd.GeoDataFrame(rows, geometry=geometries, crs=WGS84_CRS)
+        for col in FLOAT_NULLABLE_COLUMNS:
+            gdf[col] = gdf[col].astype(np.float64)
+        return gdf
+
+    def analyze_point_sets(
+        self,
+        origins: Union[gpd.GeoDataFrame, pd.DataFrame],
+        targets: Union[gpd.GeoDataFrame, pd.DataFrame],
+        radio: RadioConfig,
+        max_distance_km: float = 50.0,
+        k: Optional[int] = None,
+        tx_height_m: float = 10.0,
+        rx_height_m: float = 10.0,
+        num_points: int = 200,
+        origin_id_column: Optional[str] = None,
+        target_id_column: Optional[str] = None,
+        origin_height_column: Optional[str] = None,
+        target_height_column: Optional[str] = None,
+    ) -> gpd.GeoDataFrame:
+        """Discover candidate links between two point sets and evaluate their link budgets.
+
+        Uses a unit-sphere KD-tree to find all ``(origin, target)`` candidate
+        pairs within ``max_distance_km`` (optionally restricted to the ``k``
+        nearest targets per origin) without applying an AGL smooth-Earth
+        radio-horizon pre-filter, then delegates evaluation to
+        :meth:`analyze_pairs`.
+
+        Parameters
+        ----------
+        origins : geopandas.GeoDataFrame or pandas.DataFrame
+            Origin (transmitter) point set, either a point ``GeoDataFrame``
+            (reprojected to ``EPSG:4326`` if needed) or a coordinate
+            ``DataFrame``.
+        targets : geopandas.GeoDataFrame or pandas.DataFrame
+            Target (receiver) point set, either a point ``GeoDataFrame``
+            (reprojected to ``EPSG:4326`` if needed) or a coordinate
+            ``DataFrame``.
+        radio : RadioConfig
+            Hardware and carrier specification for all evaluated links.
+        max_distance_km : float, default=50.0
+            Maximum great-circle search radius in kilometers (> 0).
+        k : int or None, default=None
+            Optional maximum number of nearest targets per origin within
+            ``max_distance_km``. When ``None``, all targets within
+            ``max_distance_km`` are evaluated.
+        tx_height_m : float, default=10.0
+            Default origin (transmitter) antenna height AGL in meters.
+        rx_height_m : float, default=10.0
+            Default target (receiver) antenna height AGL in meters.
+        num_points : int, default=200
+            Number of elevation profile sample points along each path.
+        origin_id_column : str or None, default=None
+            Optional column in ``origins`` holding origin identifiers. Uses
+            ``origins.index`` when ``None``.
+        target_id_column : str or None, default=None
+            Optional column in ``targets`` holding target identifiers. Uses
+            ``targets.index`` when ``None``.
+        origin_height_column : str or None, default=None
+            Optional column in ``origins`` providing per-origin antenna heights
+            AGL in meters (mapped to ``origin_height_m``).
+        target_height_column : str or None, default=None
+            Optional column in ``targets`` providing per-target antenna heights
+            AGL in meters (mapped to ``target_height_m``).
+
+        Returns
+        -------
+        geopandas.GeoDataFrame
+            WGS84 (``EPSG:4326``) GeoDataFrame with ``LineString`` geometries
+            and the full :meth:`analyze_pairs` schema (empty with full schema
+            when zero candidate pairs match).
+        """
+        max_dist = validate_positive_scalar(max_distance_km, "max_distance_km")
+        k_val = validate_int_min(k, "k", 1) if k is not None else None
+
+        origin_set = extract_point_set(
+            origins,
+            label="origins",
+            id_column=origin_id_column,
+            height_column=origin_height_column,
+        )
+        target_set = extract_point_set(
+            targets,
+            label="targets",
+            id_column=target_id_column,
+            height_column=target_height_column,
+        )
+
+        o_idx, t_idx = discover_candidate_pairs(
+            origin_set,
+            target_set,
+            max_distance_km=max_dist,
+            k=k_val,
+        )
+
+        pair_data: dict[str, Any] = {
+            "origin_id": origin_set.ids[o_idx],
+            "target_id": target_set.ids[t_idx],
+            "origin_lat": origin_set.lat[o_idx],
+            "origin_lon": origin_set.lon[o_idx],
+            "target_lat": target_set.lat[t_idx],
+            "target_lon": target_set.lon[t_idx],
+        }
+        if origin_set.heights is not None:
+            pair_data["origin_height_m"] = origin_set.heights[o_idx]
+        if target_set.heights is not None:
+            pair_data["target_height_m"] = target_set.heights[t_idx]
+
+        pairs_df = pd.DataFrame(pair_data)
+        return self.analyze_pairs(
+            pairs_df,
+            radio=radio,
+            tx_height_m=tx_height_m,
+            rx_height_m=rx_height_m,
+            num_points=num_points,
         )
 
     def analyze_profile(
