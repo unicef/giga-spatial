@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional, Union
+from typing import Any, Callable, Literal, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -552,6 +552,116 @@ class LOSAnalyzer:
             rx_height_m=rx_height_m,
             frequency_mhz=frequency_mhz,
         )
+
+    def as_bridge_filter(
+        self,
+        tx_height_m: float = 10.0,
+        rx_height_m: float = 10.0,
+        frequency_mhz: Optional[float] = None,
+        require_worst_case: bool = True,
+        num_points: int = 200,
+    ) -> Callable[[pd.DataFrame], np.ndarray]:
+        """Build a batch ``bridge_filter`` callable for ``ConnectionPlanner``.
+
+        Evaluates each candidate bridge in ``candidates_df`` (expecting
+        ``start_lat``, ``start_lon``, ``end_lat``, and ``end_lon`` columns)
+        with :meth:`analyze` and returns a 1D boolean NumPy array indicating
+        which bridges pass line-of-sight clearance.
+
+        Parameters
+        ----------
+        tx_height_m : float, default=10.0
+            Transmitter antenna height above ground in meters (>= 0).
+        rx_height_m : float, default=10.0
+            Receiver antenna height above ground in meters (>= 0).
+        frequency_mhz : float, optional
+            Carrier frequency in MHz (> 0). When provided, checks Fresnel
+            clearance; when omitted, checks geometric visual line of sight.
+        require_worst_case : bool, default=True
+            When ``True``, requires passing both median and worst-case
+            sub-refractive clearance (``is_highly_available`` when
+            ``frequency_mhz`` is set, or visual LOS under both median and
+            worst-case k-factors when ``frequency_mhz`` is ``None``). When
+            ``False``, requires only median clearance.
+        num_points : int, default=200
+            Number of elevation profile sample points along each candidate path.
+
+        Returns
+        -------
+        Callable[[pd.DataFrame], np.ndarray]
+            Callable conforming to the ``ConnectionPlanner`` ``bridge_filter``
+            contract.
+        """
+        if isinstance(tx_height_m, bool) or not np.isfinite(tx_height_m) or tx_height_m < 0:
+            raise ValueError(f"tx_height_m must be a finite number >= 0, got {tx_height_m!r}.")
+        if isinstance(rx_height_m, bool) or not np.isfinite(rx_height_m) or rx_height_m < 0:
+            raise ValueError(f"rx_height_m must be a finite number >= 0, got {rx_height_m!r}.")
+        if frequency_mhz is not None and (
+            isinstance(frequency_mhz, bool)
+            or not np.isfinite(frequency_mhz)
+            or frequency_mhz <= 0
+        ):
+            raise ValueError(
+                f"frequency_mhz must be a finite positive number or None, got {frequency_mhz!r}."
+            )
+        if not isinstance(require_worst_case, bool):
+            raise TypeError(
+                f"require_worst_case must be a bool, got {type(require_worst_case).__name__}."
+            )
+        if isinstance(num_points, bool) or not isinstance(num_points, int) or num_points < 2:
+            raise ValueError(f"num_points must be an integer >= 2, got {num_points!r}.")
+
+        tx_h = float(tx_height_m)
+        rx_h = float(rx_height_m)
+        freq = None if frequency_mhz is None else float(frequency_mhz)
+        n_points = int(num_points)
+        required_cols = ("start_lat", "start_lon", "end_lat", "end_lon")
+
+        def _filter(candidates: pd.DataFrame) -> np.ndarray:
+            if not isinstance(candidates, pd.DataFrame):
+                raise TypeError(
+                    f"candidates must be a pandas DataFrame, got {type(candidates).__name__}."
+                )
+            missing = [col for col in required_cols if col not in candidates.columns]
+            if missing:
+                raise ValueError(
+                    f"candidates is missing required columns: {missing}."
+                )
+            if candidates.empty:
+                return np.empty(0, dtype=bool)
+
+            start_lats = candidates["start_lat"].to_numpy(dtype=np.float64)
+            start_lons = candidates["start_lon"].to_numpy(dtype=np.float64)
+            end_lats = candidates["end_lat"].to_numpy(dtype=np.float64)
+            end_lons = candidates["end_lon"].to_numpy(dtype=np.float64)
+
+            mask = np.empty(len(candidates), dtype=bool)
+            for idx in range(len(candidates)):
+                result = self.analyze(
+                    start_lat=float(start_lats[idx]),
+                    start_lon=float(start_lons[idx]),
+                    end_lat=float(end_lats[idx]),
+                    end_lon=float(end_lons[idx]),
+                    tx_height_m=tx_h,
+                    rx_height_m=rx_h,
+                    frequency_mhz=freq,
+                    num_points=n_points,
+                )
+                if freq is not None:
+                    mask[idx] = bool(
+                        result.is_highly_available
+                        if require_worst_case
+                        else result.passes_median_clearance
+                    )
+                else:
+                    mask[idx] = bool(
+                        result.is_visual_los and result.margin_worst_case_m >= 0.0
+                        if require_worst_case
+                        else result.is_visual_los
+                    )
+            return mask
+
+        return _filter
 
     def analyze_profile(
         self,

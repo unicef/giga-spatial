@@ -283,7 +283,7 @@ def test_a_bridge_connects_a_part_without_roots(two_parts):
     assert len(bridge) == 1 and bridge["length"].iloc[0] == pytest.approx(ab)
     assert {bridge["u"].iloc[0], bridge["v"].iloc[0]} == {"A", "B"}
     assert (plan.network.edges["kind"] == "bridge").sum() == 1
-    assert plan.metadata["bridges"] == {"offered": 1, "used": 1} and plan.metadata["bridge_cost"] == 0.001
+    assert plan.metadata["bridges"] == {"candidates": 1, "offered": 1, "used": 1} and plan.metadata["bridge_cost"] == 0.001
 
 
 def test_a_bridge_is_used_only_when_cheaper(two_parts):
@@ -310,7 +310,7 @@ def test_bridges_on_a_connected_network_change_nothing(chain):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         plan = ConnectionPlanner(chain, ["A", "B"], roots=["R1", "R2"], bridge_cost=0.001).plan()
-    assert plan.cost == 11.0 and plan.metadata["bridges"] == {"offered": 0, "used": 0}
+    assert plan.cost == 11.0 and plan.metadata["bridges"] == {"candidates": 0, "offered": 0, "used": 0}
 
 
 def test_bridges_in_a_cost_weight(two_parts):
@@ -672,3 +672,203 @@ def test_a_bound_stopped_by_the_time_limit_is_valid_and_recomputed(connected, ch
 def test_the_bound_without_terminals(chain):
     island = SpatialNetwork(chain.nodes, chain.edges.iloc[:1], directed=False)
     assert ConnectionPlanner(island, ["R2"], roots=["R1"]).lower_bound() == 0.0
+
+
+# ----- bridge_filter
+
+
+def three_parts():
+    """Three disconnected components:
+    - West (root R -> A)
+    - Center (B -> C), close to A
+    - East (D -> E), close to C and reachable from A via a longer hop
+    """
+    nodes = pd.DataFrame(
+        {
+            "x": [30.00, 30.01, 30.02, 30.03, 30.04, 30.05],
+            "y": [-1.95, -1.95, -1.95, -1.95, -1.95, -1.95],
+        },
+        index=["R", "A", "B", "C", "D", "E"],
+    )
+    edges = pd.DataFrame(
+        {
+            "u": ["R", "B", "D"],
+            "v": ["A", "C", "E"],
+            "length": [1.0, 1.0, 1.0],
+        }
+    )
+    return SpatialNetwork(nodes, edges, directed=False)
+
+
+def test_bridge_filter_receives_canonical_dataframe_and_filters_candidates():
+    network = three_parts()
+    seen = []
+
+    def reject_ab(candidates_df: pd.DataFrame) -> np.ndarray:
+        seen.append(candidates_df.copy())
+        is_ab = (
+            ((candidates_df["u"] == "A") & (candidates_df["v"] == "B"))
+            | ((candidates_df["u"] == "B") & (candidates_df["v"] == "A"))
+        )
+        return (~is_ab).to_numpy(dtype=bool)
+
+    plan = ConnectionPlanner(
+        network,
+        ["A", "C", "E"],
+        roots=["R"],
+        bridge_cost=0.001,
+        bridge_max_distance=5000.0,
+        bridge_filter=reject_ab,
+    ).plan()
+
+    assert len(seen) == 1
+    df = seen[0]
+    assert list(df.columns) == ["u", "v", "start_lat", "start_lon", "end_lat", "end_lon", "length"]
+    assert len(df) == 3  # (A, B), (C, D), and (A, D)
+    for row in df.itertuples(index=False):
+        u_lat, u_lon = network.node_coordinates([row.u])[0]
+        v_lat, v_lon = network.node_coordinates([row.v])[0]
+        assert row.start_lat == pytest.approx(u_lat)
+        assert row.start_lon == pytest.approx(u_lon)
+        assert row.end_lat == pytest.approx(v_lat)
+        assert row.end_lon == pytest.approx(v_lon)
+        assert row.length == pytest.approx(gap(network, row.u, row.v))
+
+    # A-B was rejected, so R connects to E via A-D and then to C via D-C.
+    assert (plan.terminals["status"] == "connected").all()
+    bridges = plan.edges[plan.edges["kind"] == "bridge"]
+    bridge_pairs = {frozenset((r.u, r.v)) for r in bridges.itertuples(index=False)}
+    assert frozenset(("A", "B")) not in bridge_pairs
+    assert bridge_pairs == {frozenset(("A", "D")), frozenset(("C", "D"))}
+    assert plan.metadata["bridges"] == {"candidates": 3, "offered": 2, "used": 2}
+    # Pricing stays linear bridge_cost * length (roads R-A and D-E = 2.0; B-C is unused).
+    expected_bridge_cost = sum(0.001 * gap(network, u, v) for u, v in [("A", "D"), ("C", "D")])
+    assert plan.cost == pytest.approx(2.0 + expected_bridge_cost)
+
+
+def test_bridge_filter_rejecting_all_bridges_leaves_component_unreachable(two_parts):
+    plan = ConnectionPlanner(
+        two_parts,
+        ["A", "B"],
+        roots=["R"],
+        bridge_cost=0.001,
+        bridge_filter=lambda df: np.zeros(len(df), dtype=bool),
+    ).plan()
+
+    assert plan.terminals.loc["A", "status"] == "connected"
+    assert plan.terminals.loc["B", "status"] == "unreachable"
+    assert plan.metadata["bridges"] == {"candidates": 1, "offered": 0, "used": 0}
+    assert len(plan.edges[plan.edges["kind"] == "bridge"]) == 0
+
+
+def test_bridge_filter_not_called_when_bridge_cost_none_or_no_candidates(two_parts, chain):
+    called = []
+
+    def recorder(df: pd.DataFrame) -> np.ndarray:
+        called.append(len(df))
+        return np.ones(len(df), dtype=bool)
+
+    plan_no_cost = ConnectionPlanner(two_parts, ["A", "B"], roots=["R"], bridge_filter=recorder).plan()
+    assert called == []
+    assert plan_no_cost.metadata["bridges"] == {"candidates": 0, "offered": 0, "used": 0}
+
+    plan_connected = ConnectionPlanner(
+        chain, ["A", "B"], roots=["R1", "R2"], bridge_cost=0.001, bridge_filter=recorder
+    ).plan()
+    assert called == []
+    assert plan_connected.metadata["bridges"] == {"candidates": 0, "offered": 0, "used": 0}
+
+    plan_too_far = ConnectionPlanner(
+        two_parts, ["A", "B"], roots=["R"], bridge_cost=0.001, bridge_max_distance=100.0, bridge_filter=recorder
+    ).plan()
+    assert called == []
+    assert plan_too_far.metadata["bridges"] == {"candidates": 0, "offered": 0, "used": 0}
+
+
+@pytest.mark.parametrize(
+    "bad_mask, match",
+    [
+        (lambda df: np.array([True, False], dtype=bool), "expected 1"),
+        (lambda df: np.array([], dtype=bool), "expected 1"),
+        (lambda df: np.array([[True]], dtype=bool), "1D"),
+        (lambda df: True, "1D"),
+        (lambda df: np.array([1], dtype=int), "boolean"),
+        (lambda df: np.array([1.0], dtype=float), "boolean"),
+        (lambda df: np.array(["True"]), "boolean"),
+        (lambda df: np.array([None], dtype=object), "boolean"),
+        (lambda df: pd.Series([pd.NA], dtype="boolean"), "missing"),
+    ],
+)
+def test_bridge_filter_invalid_mask_raises_value_error(two_parts, bad_mask, match):
+    with pytest.raises(ValueError, match=match):
+        ConnectionPlanner(
+            two_parts,
+            ["A", "B"],
+            roots=["R"],
+            bridge_cost=0.001,
+            bridge_filter=bad_mask,
+        )
+
+
+def test_bridge_filter_non_callable_raises_type_error(two_parts):
+    with pytest.raises(TypeError, match="callable"):
+        ConnectionPlanner(
+            two_parts,
+            ["A", "B"],
+            roots=["R"],
+            bridge_cost=0.001,
+            bridge_filter="not_a_callable",  # type: ignore[arg-type]
+        )
+
+
+def test_bridge_filter_works_with_improve_and_lower_bound():
+    network = three_parts()
+    planner = ConnectionPlanner(
+        network,
+        ["A", "C", "E"],
+        roots=["R"],
+        bridge_cost=0.001,
+        bridge_max_distance=5000.0,
+        bridge_filter=lambda df: ~(((df["u"] == "A") & (df["v"] == "B")) | ((df["u"] == "B") & (df["v"] == "A"))),
+    )
+    plan = planner.plan("all_pairs")
+    improved = planner.improve(plan)
+    bound = planner.lower_bound(improved)
+
+    assert improved.metadata["bridges"] == {"candidates": 3, "offered": 2, "used": 2}
+    assert bound == pytest.approx(improved.cost)
+
+
+def test_processing_network_has_no_elevation_or_rf_imports():
+    import ast
+    import importlib
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    network_dir = Path(importlib.import_module("gigaspatial.processing.network").__file__).parent
+    for py_file in sorted(network_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "elevation" not in alias.name, f"{py_file.name} imports {alias.name}"
+                    assert ".rf" not in alias.name and alias.name != "rf", f"{py_file.name} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                assert "elevation" not in module, f"{py_file.name} imports from {module}"
+                assert ".rf" not in module and module != "rf", f"{py_file.name} imports from {module}"
+
+    code = (
+        "import sys; before = set(sys.modules); "
+        "from gigaspatial.processing.network import ConnectionPlanner, SpatialNetwork; "
+        "forbidden = ['gigaspatial.processing.elevation', 'gigaspatial.processing.rf', 'itur']; "
+        "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == ""

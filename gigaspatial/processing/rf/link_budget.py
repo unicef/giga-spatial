@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional, Union
+from typing import Any, Callable, Literal, Optional, Union
 
 import geopandas as gpd
 import numpy as np
@@ -691,6 +691,97 @@ class LinkBudgetAnalyzer:
             rx_height_m=rx_height_m,
             num_points=num_points,
         )
+
+    def as_bridge_filter(
+        self,
+        radio: RadioConfig,
+        tx_height_m: float = 10.0,
+        rx_height_m: float = 10.0,
+        allow_marginal: bool = False,
+        num_points: int = 200,
+    ) -> Callable[[pd.DataFrame], np.ndarray]:
+        """Build a batch ``bridge_filter`` callable for ``ConnectionPlanner``.
+
+        Maps candidate bridges (expecting ``start_lat``, ``start_lon``,
+        ``end_lat``, and ``end_lon``, plus optional ``u`` / ``v`` node IDs)
+        onto :meth:`analyze_pairs` and returns a 1D boolean NumPy array
+        marking feasible microwave bridges.
+
+        Parameters
+        ----------
+        radio : RadioConfig
+            Hardware and carrier specification for all candidate bridges.
+        tx_height_m : float, default=10.0
+            Transmitter antenna height above ground level (AGL) in meters.
+        rx_height_m : float, default=10.0
+            Receiver antenna height above ground level (AGL) in meters.
+        allow_marginal : bool, default=False
+            When ``False``, only ``"clear"`` links pass. When ``True``, both
+            ``"clear"`` and ``"marginal"`` links pass (while ``"blocked"``
+            links are rejected).
+        num_points : int, default=200
+            Number of elevation profile sample points along each candidate path.
+
+        Returns
+        -------
+        Callable[[pd.DataFrame], np.ndarray]
+            Callable conforming to the ``ConnectionPlanner`` ``bridge_filter``
+            contract.
+        """
+        if not isinstance(radio, RadioConfig):
+            raise TypeError(f"radio must be a RadioConfig, got {type(radio).__name__}.")
+        default_tx_h = validate_non_negative_scalar(tx_height_m, "tx_height_m")
+        default_rx_h = validate_non_negative_scalar(rx_height_m, "rx_height_m")
+        if not isinstance(allow_marginal, bool):
+            raise TypeError(
+                f"allow_marginal must be a bool, got {type(allow_marginal).__name__}."
+            )
+        n_points = validate_int_min(num_points, "num_points", 2)
+
+        allowed_statuses = ("clear", "marginal") if allow_marginal else ("clear",)
+        required_cols = ("start_lat", "start_lon", "end_lat", "end_lon")
+
+        def _filter(candidates: pd.DataFrame) -> np.ndarray:
+            if not isinstance(candidates, pd.DataFrame):
+                raise TypeError(
+                    f"candidates must be a pandas DataFrame, got {type(candidates).__name__}."
+                )
+            missing = [col for col in required_cols if col not in candidates.columns]
+            if missing:
+                raise ValueError(
+                    f"candidates is missing required columns: {missing}."
+                )
+            if candidates.empty:
+                return np.empty(0, dtype=bool)
+
+            pairs_df = pd.DataFrame(
+                {
+                    "origin_id": (
+                        candidates["u"].to_numpy()
+                        if "u" in candidates.columns
+                        else np.arange(len(candidates))
+                    ),
+                    "target_id": (
+                        candidates["v"].to_numpy()
+                        if "v" in candidates.columns
+                        else np.arange(len(candidates))
+                    ),
+                    "origin_lat": candidates["start_lat"].to_numpy(),
+                    "origin_lon": candidates["start_lon"].to_numpy(),
+                    "target_lat": candidates["end_lat"].to_numpy(),
+                    "target_lon": candidates["end_lon"].to_numpy(),
+                }
+            )
+            results = self.analyze_pairs(
+                pairs_df,
+                radio=radio,
+                tx_height_m=default_tx_h,
+                rx_height_m=default_rx_h,
+                num_points=n_points,
+            )
+            return results["status"].isin(allowed_statuses).to_numpy(dtype=bool)
+
+        return _filter
 
     def analyze_profile(
         self,

@@ -794,4 +794,106 @@ class TestAnalyzePointSets:
             analyzer.analyze_point_sets(origins, origins, radio, max_distance_km=10.0)
 
 
+class TestLinkBudgetBridgeFilter:
+    def test_as_bridge_filter_filters_clear_marginal_and_blocked_reusing_analyze_pairs(
+        self, tmp_path, monkeypatch
+    ):
+        store = LocalDataStore(base_path=tmp_path)
+        elev = np.full((1201, 1201), 100, dtype=">i2")
+        # Row 0 is lat 37.0, row 1200 is lat 36.0; col 0 is lon 30.0, col 1200 is lon 31.0.
+        # lat 36.30 -> row 840: 15 m hill (115 m) along lon ~30.05 -> marginal (NLOS/grazing, positive margin)
+        elev[800:881, 58:63] = 115
+        # lat 36.50 -> row 600: 350 m ridge (450 m) along lon ~30.05 -> blocked (negative margin)
+        elev[540:661, 55:66] = 450
+        (tmp_path / "N36E030.hgt.zip").write_bytes(
+            _create_synthetic_srtm3_zip("N36E030", elev)
+        )
+        manager = SRTMManager(srtm_directory=tmp_path, cache_size=4, data_store=store)
+        analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        radio = _make_5800mhz_radio()
+
+        candidates = pd.DataFrame(
+            {
+                "u": ["w_clear", "w_marginal", "w_blocked"],
+                "v": ["e_clear", "e_marginal", "e_blocked"],
+                "start_lat": [36.10, 36.30, 36.50],
+                "start_lon": [30.01, 30.01, 30.01],
+                "end_lat": [36.10, 36.30, 36.50],
+                "end_lon": [30.10, 30.10, 30.10],
+                "length": [8100.0, 8100.0, 8100.0],
+            }
+        )
+
+        # Spy on analyze_pairs to confirm reuse without altering behavior.
+        analyze_pairs_calls = []
+        orig_analyze_pairs = analyzer.analyze_pairs
+
+        def _spy_analyze_pairs(*args, **kwargs):
+            analyze_pairs_calls.append((args, kwargs))
+            return orig_analyze_pairs(*args, **kwargs)
+
+        monkeypatch.setattr(analyzer, "analyze_pairs", _spy_analyze_pairs)
+
+        strict_filter = analyzer.as_bridge_filter(
+            radio=radio,
+            tx_height_m=15.0,
+            rx_height_m=15.0,
+            allow_marginal=False,
+            num_points=60,
+        )
+        permissive_filter = analyzer.as_bridge_filter(
+            radio=radio,
+            tx_height_m=15.0,
+            rx_height_m=15.0,
+            allow_marginal=True,
+            num_points=60,
+        )
+
+        strict_mask = strict_filter(candidates)
+        permissive_mask = permissive_filter(candidates)
+
+        assert len(analyze_pairs_calls) == 2
+        assert isinstance(strict_mask, np.ndarray)
+        assert strict_mask.ndim == 1 and strict_mask.dtype == np.bool_
+        assert strict_mask.tolist() == [True, False, False]
+
+        assert isinstance(permissive_mask, np.ndarray)
+        assert permissive_mask.ndim == 1 and permissive_mask.dtype == np.bool_
+        assert permissive_mask.tolist() == [True, True, False]
+
+        # Empty candidates return empty boolean ndarray without failing.
+        empty_mask = strict_filter(candidates.iloc[:0])
+        assert isinstance(empty_mask, np.ndarray)
+        assert empty_mask.dtype == np.bool_
+        assert len(empty_mask) == 0
+
+    def test_as_bridge_filter_validates_arguments_and_dataframe(self, tmp_path):
+        analyzer = LinkBudgetAnalyzer(
+            srtm_directory=tmp_path, include_gas=False, include_rain=False
+        )
+        radio = _make_5800mhz_radio()
+
+        with pytest.raises(TypeError, match="RadioConfig"):
+            analyzer.as_bridge_filter(radio={"frequency_mhz": 5800.0})  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="tx_height_m"):
+            analyzer.as_bridge_filter(radio=radio, tx_height_m=-1.0)
+        with pytest.raises(ValueError, match="rx_height_m"):
+            analyzer.as_bridge_filter(radio=radio, rx_height_m=-1.0)
+        with pytest.raises(TypeError, match="allow_marginal"):
+            analyzer.as_bridge_filter(radio=radio, allow_marginal="yes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="num_points"):
+            analyzer.as_bridge_filter(radio=radio, num_points=1)
+
+        fn = analyzer.as_bridge_filter(radio=radio)
+        with pytest.raises(TypeError, match="DataFrame"):
+            fn([{"start_lat": 36.1}])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="missing required columns"):
+            fn(pd.DataFrame({"start_lat": [36.1], "start_lon": [30.1]}))
+
+
 

@@ -3,7 +3,7 @@
 import heapq
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import geopandas as gpd
 import numpy as np
@@ -59,8 +59,8 @@ class ConnectionPlan:
         cost: The total weight of ``edges``, with each bridge at
             ``bridge_cost`` per metre.
         metadata: The method, the weight, ``bridge_cost``, the numbers of
-            terminals and roots, terminals by status, bridges offered and used,
-            and the seconds each step took.
+            terminals and roots, terminals by status, bridges candidates,
+            offered, and used, and the seconds each step took.
         bound: A lower bound on the cost of any plan connecting the same
             terminals, set by :meth:`ConnectionPlanner.lower_bound`.
         gap: ``cost / bound - 1``: the plan costs at most ``1 + gap`` times
@@ -123,11 +123,19 @@ class ConnectionPlanner:
             five, and a plan uses a link only where it is cheaper than the
             roads.
         bridge_max_distance: Longest link, in metres.
+        bridge_filter: Optional batch callable that receives a ``DataFrame`` of
+            candidate bridges with columns ``["u", "v", "start_lat",
+            "start_lon", "end_lat", "end_lon", "length"]`` and returns a 1D
+            boolean array of the same length indicating which candidates are
+            feasible. Only called when ``bridge_cost`` is set and at least one
+            candidate bridge exists.
 
     Raises:
         KeyError: If a terminal or root is not a node of the network.
-        ValueError: If the weight is missing or negative on some edge, or the
-            bridge options are negative.
+        TypeError: If ``bridge_filter`` is provided and is not callable.
+        ValueError: If the weight is missing or negative on some edge, the
+            bridge options are negative, or ``bridge_filter`` returns a value
+            that is not a 1D boolean array matching the candidate count.
     """
 
     def __init__(
@@ -138,11 +146,14 @@ class ConnectionPlanner:
         weight: Optional[str] = None,
         bridge_cost: Optional[float] = None,
         bridge_max_distance: float = 5000.0,
+        bridge_filter: Optional[Callable[[pd.DataFrame], np.ndarray]] = None,
     ):
         if bridge_cost is not None and not (np.isfinite(bridge_cost) and bridge_cost >= 0):
             raise ValueError(f"bridge_cost must be a number of at least 0, got {bridge_cost!r}")
         if not (np.isfinite(bridge_max_distance) and bridge_max_distance > 0):
             raise ValueError(f"bridge_max_distance must be a positive number of metres, got {bridge_max_distance!r}")
+        if bridge_filter is not None and not callable(bridge_filter):
+            raise TypeError(f"bridge_filter must be callable or None, got {type(bridge_filter).__name__}")
         self.network = network
         self.weight = weight or network.weight
         self.terminals = _unique_ids(terminals)
@@ -156,8 +167,16 @@ class ConnectionPlanner:
         if self.bridge_cost is None:
             empty = np.empty(0, dtype=np.int64)
             self._bridges = _Bridges(empty, empty, np.empty(0))
+            self._bridge_candidate_count = 0
         else:
-            self._bridges = _bridge_candidates(network, self._road_labels, self.bridge_max_distance)
+            candidates = _bridge_candidates(network, self._road_labels, self.bridge_max_distance)
+            self._bridge_candidate_count = len(candidates.a)
+            if bridge_filter is not None and len(candidates.a):
+                candidates_df = _bridge_candidates_dataframe(network, candidates)
+                mask = _validate_bridge_mask(bridge_filter(candidates_df), len(candidates.a))
+                self._bridges = _Bridges(candidates.a[mask], candidates.b[mask], candidates.length[mask])
+            else:
+                self._bridges = candidates
         self._graph = _with_bridges(roads, self._bridges, self.bridge_cost, len(network._edges))
         if len(self._bridges.a):
             self._labels = connected_components(self._graph.matrix, directed=False)[1]
@@ -365,7 +384,11 @@ class ConnectionPlanner:
             "terminals": len(terminals),
             "roots": len(self.roots),
             "status": {s: int(status.get(s, 0)) for s in ("connected", "root", "unreachable")},
-            "bridges": {"offered": len(self._bridges.a), "used": int(bridge.sum())},
+            "bridges": {
+                "candidates": self._bridge_candidate_count,
+                "offered": len(self._bridges.a),
+                "used": int(bridge.sum()),
+            },
             "seconds": {**seconds, "assemble": time.perf_counter() - assembling},
         }
         return ConnectionPlan(
@@ -569,6 +592,41 @@ def _bridge_candidates(network: "SpatialNetwork", labels: np.ndarray, max_distan
     rank = np.arange(len(order)) - np.repeat(starts, np.diff(np.r_[starts, len(order)]))
     chosen = np.unique(candidate[order[rank < BRIDGES_PER_COMPONENT]])
     return _Bridges(a[chosen].astype(np.int64), b[chosen].astype(np.int64), length[chosen])
+
+
+def _bridge_candidates_dataframe(network: "SpatialNetwork", candidates: _Bridges) -> pd.DataFrame:
+    """Build the canonical candidate bridges DataFrame passed to ``bridge_filter``."""
+    ids = network._nodes.index
+    lat = network._nodes["y"].to_numpy()
+    lon = network._nodes["x"].to_numpy()
+    return pd.DataFrame(
+        {
+            "u": ids.take(candidates.a),
+            "v": ids.take(candidates.b),
+            "start_lat": lat[candidates.a],
+            "start_lon": lon[candidates.a],
+            "end_lat": lat[candidates.b],
+            "end_lon": lon[candidates.b],
+            "length": candidates.length,
+        }
+    )
+
+
+def _validate_bridge_mask(mask: Any, expected_len: int) -> np.ndarray:
+    """Validate that a ``bridge_filter`` result is a 1D boolean array matching ``expected_len``."""
+    if isinstance(mask, pd.Series) and isinstance(mask.dtype, pd.BooleanDtype):
+        if mask.isna().any():
+            raise ValueError("bridge_filter must return a 1D boolean array without missing values")
+        arr = mask.to_numpy(dtype=bool)
+    else:
+        arr = np.asarray(mask)
+    if arr.ndim != 1:
+        raise ValueError(f"bridge_filter must return a 1D boolean array, got {arr.ndim}D array")
+    if arr.dtype != np.bool_:
+        raise ValueError(f"bridge_filter must return a boolean array, got dtype {arr.dtype}")
+    if len(arr) != expected_len:
+        raise ValueError(f"bridge_filter returned {len(arr)} values, expected {expected_len}")
+    return arr
 
 
 def _with_bridges(graph: Graph, bridges: _Bridges, bridge_cost: Optional[float], first_row: int) -> Graph:

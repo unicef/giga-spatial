@@ -20,10 +20,16 @@ from gigaspatial.processing.elevation.los_analyzer import (
 from gigaspatial.processing.elevation.srtm_manager import SRTMManager
 
 
-def _create_synthetic_srtm3_zip(tile_stem: str = "N36E030") -> bytes:
+def _create_synthetic_srtm3_zip(
+    tile_stem: str = "N36E030",
+    elevation_matrix: Optional[np.ndarray] = None,
+) -> bytes:
     """Create in-memory bytes for a synthetic 1201x1201 SRTM-3 tile."""
-    elevation_matrix = np.full((1201, 1201), 100, dtype=">i2")
-    hgt_bytes = elevation_matrix.tobytes()
+    if elevation_matrix is None:
+        matrix = np.full((1201, 1201), 100, dtype=">i2")
+    else:
+        matrix = np.asarray(elevation_matrix, dtype=">i2")
+    hgt_bytes = matrix.tobytes()
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -359,3 +365,103 @@ def test_los_analyzer_fresnel_radius_uses_exact_wavelength_formula(
     assert radii.iloc[len(profile) // 2] == pytest.approx(
         expected_mid_radius_m, rel=1e-6
     )
+
+
+def test_los_as_bridge_filter_filters_clear_and_obstructed_candidates(tmp_path):
+    store = LocalDataStore(base_path=tmp_path)
+    elev = np.full((1201, 1201), 100, dtype=">i2")
+    # Place a 300 m ridge blocking lat ~36.50 along lon ~30.05, leaving lat ~36.10 flat.
+    elev[540:661, 55:66] = 300
+    (tmp_path / "N36E030.hgt.zip").write_bytes(_create_synthetic_srtm3_zip("N36E030", elev))
+
+    analyzer = LOSAnalyzer(srtm_directory=tmp_path, data_store=store)
+    bridge_filter = analyzer.as_bridge_filter(
+        tx_height_m=20.0,
+        rx_height_m=20.0,
+        frequency_mhz=5800.0,
+        require_worst_case=True,
+        num_points=60,
+    )
+
+    candidates = pd.DataFrame(
+        {
+            "u": ["west_flat", "west_ridge"],
+            "v": ["east_flat", "east_ridge"],
+            "start_lat": [36.10, 36.50],
+            "start_lon": [30.01, 30.01],
+            "end_lat": [36.10, 36.50],
+            "end_lon": [30.09, 30.09],
+            "length": [7200.0, 7200.0],
+        }
+    )
+
+    mask = bridge_filter(candidates)
+    assert isinstance(mask, np.ndarray)
+    assert mask.ndim == 1
+    assert mask.dtype == np.bool_
+    assert mask.tolist() == [True, False]
+
+    empty_mask = bridge_filter(candidates.iloc[:0])
+    assert isinstance(empty_mask, np.ndarray)
+    assert empty_mask.dtype == np.bool_
+    assert len(empty_mask) == 0
+
+
+def test_los_as_bridge_filter_require_worst_case_flag_with_and_without_frequency(tmp_path):
+    store = LocalDataStore(base_path=tmp_path)
+    (tmp_path / "N36E030.hgt.zip").write_bytes(_create_synthetic_srtm3_zip("N36E030"))
+    analyzer = LOSAnalyzer(srtm_directory=tmp_path, data_store=store)
+
+    # ~30 km flat path at lat 36.5 (lon 30.05 to 30.38):
+    # At 5800 MHz with 36 m masts, median clearance (k=4/3, 100% F1) passes while
+    # worst-case clearance (k=0.6, 60% F1) fails due to Earth bulge.
+    long_candidate = pd.DataFrame(
+        {
+            "u": ["A"],
+            "v": ["B"],
+            "start_lat": [36.50],
+            "start_lon": [30.05],
+            "end_lat": [36.50],
+            "end_lon": [30.38],
+            "length": [29500.0],
+        }
+    )
+    strict_rf = analyzer.as_bridge_filter(
+        tx_height_m=36.0, rx_height_m=36.0, frequency_mhz=5800.0, require_worst_case=True, num_points=60
+    )
+    median_rf = analyzer.as_bridge_filter(
+        tx_height_m=36.0, rx_height_m=36.0, frequency_mhz=5800.0, require_worst_case=False, num_points=60
+    )
+    assert strict_rf(long_candidate).tolist() == [False]
+    assert median_rf(long_candidate).tolist() == [True]
+
+    # Without frequency (visual LOS only), 20 m masts clear median bulge (~13 m)
+    # but fail worst-case bulge (~29 m).
+    strict_vis = analyzer.as_bridge_filter(
+        tx_height_m=20.0, rx_height_m=20.0, frequency_mhz=None, require_worst_case=True, num_points=60
+    )
+    median_vis = analyzer.as_bridge_filter(
+        tx_height_m=20.0, rx_height_m=20.0, frequency_mhz=None, require_worst_case=False, num_points=60
+    )
+    assert strict_vis(long_candidate).tolist() == [False]
+    assert median_vis(long_candidate).tolist() == [True]
+
+
+def test_los_as_bridge_filter_validates_arguments_and_dataframe(tmp_path):
+    analyzer = LOSAnalyzer(srtm_directory=tmp_path)
+    with pytest.raises(ValueError, match="tx_height_m"):
+        analyzer.as_bridge_filter(tx_height_m=-1.0)
+    with pytest.raises(ValueError, match="rx_height_m"):
+        analyzer.as_bridge_filter(rx_height_m=-5.0)
+    with pytest.raises(ValueError, match="frequency_mhz"):
+        analyzer.as_bridge_filter(frequency_mhz=0.0)
+    with pytest.raises(ValueError, match="num_points"):
+        analyzer.as_bridge_filter(num_points=1)
+    with pytest.raises(TypeError, match="require_worst_case"):
+        analyzer.as_bridge_filter(require_worst_case="yes")  # type: ignore[arg-type]
+
+    fn = analyzer.as_bridge_filter()
+    with pytest.raises(TypeError, match="DataFrame"):
+        fn([{"start_lat": 36.1}])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="missing required columns"):
+        fn(pd.DataFrame({"start_lat": [36.1], "start_lon": [30.1]}))

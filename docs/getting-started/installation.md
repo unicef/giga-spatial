@@ -39,6 +39,7 @@ Some datasets and tools need packages that most users don't. Install them with a
 | `duckdb` | duckdb | `OvertureAmenityFetcher` |
 | `unicef` | unicefdata | `UnicefDataFetcher` |
 | `elevation` | itur | Refractivity in `gigaspatial.processing.elevation` |
+| `rf` | itur | ITU-R P.676 gaseous attenuation, P.837 rainfall rate, and P.453 refractivity gradients in `gigaspatial.processing.rf` |
 | `maxar` | OWSLib | `MaxarImageDownloader` |
 | `hdx` | hdx-python-api | `HDXHandler` |
 | `excel` | openpyxl, xlrd | Reading and writing `.xlsx` / `.xls` files via `read_dataset` / `write_dataset` |
