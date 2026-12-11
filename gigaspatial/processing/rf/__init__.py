@@ -11,6 +11,24 @@ __getattr__, __dir__, __all__ = attach(
             "single_knife_edge_diffraction",
             "delta_bullington_diffraction",
         ],
+        "gigaspatial.processing.rf.rain": [
+            "rain_specific_attenuation_coefficients",
+            "rain_specific_attenuation",
+            "rain_attenuation_001",
+            "rain_outage_probability",
+        ],
+        "gigaspatial.processing.rf.multipath": [
+            "multipath_outage_probability",
+        ],
+        "gigaspatial.processing.rf.atmosphere": [
+            "GasAttenuationResult",
+            "RainOutageResult",
+            "gaseous_attenuation",
+            "rainfall_rate_001",
+            "refractivity_gradient_1pct",
+            "resolve_gaseous_attenuation",
+            "resolve_rain_outage",
+        ],
     },
 )
 
@@ -20,4 +38,22 @@ if TYPE_CHECKING:
         knife_edge_loss,
         single_knife_edge_diffraction,
         delta_bullington_diffraction,
+    )
+    from gigaspatial.processing.rf.rain import (
+        rain_specific_attenuation_coefficients,
+        rain_specific_attenuation,
+        rain_attenuation_001,
+        rain_outage_probability,
+    )
+    from gigaspatial.processing.rf.multipath import (
+        multipath_outage_probability,
+    )
+    from gigaspatial.processing.rf.atmosphere import (
+        GasAttenuationResult,
+        RainOutageResult,
+        gaseous_attenuation,
+        rainfall_rate_001,
+        refractivity_gradient_1pct,
+        resolve_gaseous_attenuation,
+        resolve_rain_outage,
     )

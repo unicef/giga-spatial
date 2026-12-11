@@ -101,7 +101,9 @@ def test_rf_bare_import_is_lazy_and_isolated():
         "import sys; before = set(sys.modules); "
         "import gigaspatial.processing.rf; "
         "forbidden = ['itur', 'gigaspatial.processing.elevation', "
-        "'gigaspatial.processing.rf.free_space', 'gigaspatial.processing.rf.diffraction']; "
+        "'gigaspatial.processing.rf.free_space', 'gigaspatial.processing.rf.diffraction', "
+        "'gigaspatial.processing.rf.rain', 'gigaspatial.processing.rf.multipath', "
+        "'gigaspatial.processing.rf.atmosphere']; "
         "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
     )
     result = subprocess.run(
@@ -111,6 +113,23 @@ def test_rf_bare_import_is_lazy_and_isolated():
         check=True,
     )
     assert result.stdout.strip() == ""
+
+
+def test_rf_atmosphere_and_propagation_submodules_do_not_eagerly_import_itur():
+    code = (
+        "import sys; before = set(sys.modules); "
+        "from gigaspatial.processing.rf import "
+        "rain_specific_attenuation, rain_outage_probability, "
+        "multipath_outage_probability, resolve_gaseous_attenuation, resolve_rain_outage; "
+        "print('itur' in sys.modules and 'itur' not in before)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "False"
 
 
 def test_rf_symbols_not_exported_at_top_level():
@@ -124,7 +143,14 @@ def test_rf_symbols_not_exported_at_top_level():
 
 def test_rf_pure_propagation_modules_do_not_import_elevation():
     rf_dir = Path(importlib.import_module("gigaspatial.processing.rf").__file__).parent
-    for module_name in ("free_space.py", "diffraction.py"):
+    for module_name in (
+        "_validation.py",
+        "free_space.py",
+        "diffraction.py",
+        "rain.py",
+        "multipath.py",
+        "atmosphere.py",
+    ):
         tree = ast.parse((rf_dir / module_name).read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

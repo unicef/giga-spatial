@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **ITU-R P.838 and P.530 rain/multipath outage and optional `itur` atmospheric lookups (`gigaspatial/processing/rf/`)**
+    -   Added pure-NumPy ITU-R P.838-3 specific rain attenuation (`rain_specific_attenuation_coefficients`, `rain_specific_attenuation`) supporting `"H"`, `"V"`, and `"C"` polarizations and path elevation angle, plus pure-NumPy ITU-R P.530 0.01% rain attenuation (`rain_attenuation_001`) and closed-form rain outage probability (`rain_outage_probability`).
+    -   Added pure-NumPy ITU-R P.530 average-year multipath fade outage probability (`multipath_outage_probability`, including Section 2.3.3 worst-month-to-annual conversion) supporting explicit `geoclimatic_factor` overrides, optional `itur` P.453 `DN65` 1% refractivity gradient lookups, and a conservative climate-zone refractivity fallback when `itur` is absent.
+    -   Added lazy optional `itur` wrappers for ITU-R P.676 gaseous attenuation (`gaseous_attenuation`), P.837 0.01% rainfall rate (`rainfall_rate_001`), and P.453 1% refractivity gradient (`refractivity_gradient_1pct`), together with tri-state `resolve_gaseous_attenuation` / `resolve_rain_outage` (`GasAttenuationResult`, `RainOutageResult`) returning `None` (never `0.0`) for skipped terms, reporting skip and multipath-only flags, raising `ImportError` with `pip install 'giga-spatial[rf]'` when required without `itur`, and emitting a `UserWarning` at `>= 10` GHz when gas or rain attenuation is skipped.
+
 -   **Pure-NumPy ITU-R P.525 and P.526-15 propagation primitives in lazy `gigaspatial.processing.rf` (`gigaspatial/processing/rf/`, `pyproject.toml`)**
     -   Added the lazy-loaded `gigaspatial.processing.rf` subpackage using `gigaspatial._lazy.attach` with matching `TYPE_CHECKING` imports, zero top-level `gigaspatial` exports, zero eager imports of `itur` or `gigaspatial.processing.elevation`, and the optional `rf` extra (`itur>=0.4.0`, included in `all`).
     -   Added pure-NumPy ITU-R P.525 free-space path loss (`free_space_path_loss`) and ITU-R P.526-15 single knife-edge (`knife_edge_loss`, `single_knife_edge_diffraction`) and full delta-Bullington multi-obstacle diffraction (`delta_bullington_diffraction`, including smooth-Earth Bullington and spherical-Earth diffraction) standardized on `frequency_mhz`.
