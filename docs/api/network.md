@@ -68,10 +68,21 @@ The methods below are in this order: building, saving, and converting; reading t
 
 `ConnectionPlanner` plans how to connect terminals, such as schools, to roots, such as fibre nodes, along a network at the smallest shared cost, and returns a `ConnectionPlan`. Why it is a rooted Steiner tree and a separate object is in [ADR 0008](../adr/0008-connection-planning.md).
 
+When `bridge_cost` is set, pass a `bridge_filter` callable to filter candidate straight-line bridges between disconnected components before planning while keeping `gigaspatial.processing.network` decoupled from elevation and RF packages ([ADR 0015](../adr/0015-rf-link-analysis-architecture.md)). Both [`LOSAnalyzer.as_bridge_filter`](processing.md#elevation-and-line-of-sight-analysis) and [`LinkBudgetAnalyzer.as_bridge_filter`](rf.md#link-budget-analyzer) build compatible filters.
+
 ```python
 from gigaspatial import ConnectionPlanner
+from gigaspatial.processing.elevation import LOSAnalyzer
 
-plan = ConnectionPlanner(network, school_ids, roots=fibre_ids, weight="cost").plan()
+los = LOSAnalyzer(srtm_directory="/data/srtm")
+plan = ConnectionPlanner(
+    network,
+    school_ids,
+    roots=fibre_ids,
+    weight="cost",
+    bridge_cost=10.0,
+    bridge_filter=los.as_bridge_filter(tx_height_m=20.0, rx_height_m=20.0, frequency_mhz=5800.0),
+).plan()
 ```
 
 ::: gigaspatial.processing.network.planning.ConnectionPlanner

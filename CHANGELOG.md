@@ -4,6 +4,45 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+-   **Decoupled `ConnectionPlanner` `bridge_filter` and analyzer helpers (`gigaspatial/processing/network/planning.py`, `gigaspatial/processing/elevation/los_analyzer.py`, `gigaspatial/processing/rf/link_budget.py`)**
+    -   Added `bridge_filter: Optional[Callable[[pd.DataFrame], np.ndarray]] = None` to `ConnectionPlanner.__init__`, passing a candidate bridges `DataFrame` (`u`, `v`, `start_lat`, `start_lon`, `end_lat`, `end_lon`, `length`) when `bridge_cost` is set and candidates exist, strictly validating a length-matched 1D boolean array return value (`ValueError` otherwise), filtering `_bridge_candidates` before planning while keeping linear `bridge_cost * length` pricing, and keeping `gigaspatial.processing.network` free of `elevation` and `rf` imports.
+    -   Recorded `candidates`, `offered`, and `used` bridge counts in `ConnectionPlan.metadata["bridges"]` (preserving existing `offered` and `used` keys and behavior when `bridge_filter` is `None`).
+    -   Added `LOSAnalyzer.as_bridge_filter(tx_height_m=..., rx_height_m=..., frequency_mhz=..., require_worst_case=True, num_points=200)` and `LinkBudgetAnalyzer.as_bridge_filter(radio=..., tx_height_m=..., rx_height_m=..., allow_marginal=False, num_points=200)` (reusing `analyze_pairs`) to wire terrain and link-budget feasibility checks into `ConnectionPlanner` in one line.
+    -   Updated API reference docs (`docs/api/processing.md`, `docs/api/rf.md`, `docs/api/network.md`, `docs/api/index.md`) and installation docs (`docs/getting-started/installation.md`) for Phase 1 RF link analysis, the `[rf]` extra, and `bridge_filter`.
+
+-   **Batch point-to-point RF link analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/_batch.py`)**
+    -   Added `LinkBudgetAnalyzer.analyze_pairs(pairs, radio, ...)` using the canonical `origin_id`, `target_id`, `origin_lat`, `origin_lon`, `target_lat`, `target_lon` schema (origin as TX, target as RX) with optional per-row overrides (`origin_height_m`, `target_height_m`, `frequency_mhz`, `tx_power_dbm`, `rx_sensitivity_dbm`) and validation against missing columns and degenerate zero-length pairs.
+    -   Added `LinkBudgetAnalyzer.analyze_point_sets(origins, targets, radio, max_distance_km=50.0, k=None, ...)` accepting point `GeoDataFrame`s (automatically reprojected to `EPSG:4326`) or coordinate `DataFrame`s, discovering candidate pairs via a unit-sphere KD-tree without an AGL smooth-Earth radio-horizon pre-filter, and delegating to `analyze_pairs`.
+    -   Both methods reuse the analyzer's `SRTMManager` tile cache and return WGS84 (`EPSG:4326`) `LineString` `GeoDataFrame`s (including an empty full-schema `GeoDataFrame` on zero matches) with RF loss breakdown, fade margin, outage probabilities, availability, status, key LOS clearance columns, and `float64` `NaN` for skipped `gas_loss_db`, `rain_loss_001_db`, and `p_rain`.
+
+-   **Single-link point-to-point RF link-budget analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/__init__.py`)**
+    -   Added Pydantic `RadioConfig` and `LinkBudgetConfig` (`extra="forbid"`), frozen `LinkBudgetResult` (with clear-air path loss excluding rain, received power, fade margin, `p_multipath`, `p_rain`, `availability_pct`, `"clear"` / `"marginal"` / `"blocked"` status, `los_result`, audit `metadata`, and `.summary()`), and `LinkBudgetAnalyzer` (`__init__`, `from_los_analyzer` with explicit `los_config` conflict validation, `from_manager`, `analyze`, and `analyze_profile`), exported lazily from `gigaspatial.processing.rf`.
+
+-   **ITU-R P.838 and P.530 rain/multipath outage and optional `itur` atmospheric lookups (`gigaspatial/processing/rf/`)**
+    -   Added pure-NumPy ITU-R P.838-3 specific rain attenuation (`rain_specific_attenuation_coefficients`, `rain_specific_attenuation`) supporting `"H"`, `"V"`, and `"C"` polarizations and path elevation angle, plus pure-NumPy ITU-R P.530 0.01% rain attenuation (`rain_attenuation_001`) and closed-form rain outage probability (`rain_outage_probability`).
+    -   Added pure-NumPy ITU-R P.530 average-year multipath fade outage probability (`multipath_outage_probability`, including Section 2.3.3 worst-month-to-annual conversion) supporting explicit `geoclimatic_factor` overrides, optional `itur` P.453 `DN65` 1% refractivity gradient lookups, and a conservative climate-zone refractivity fallback when `itur` is absent.
+    -   Added lazy optional `itur` wrappers for ITU-R P.676 gaseous attenuation (`gaseous_attenuation`), P.837 0.01% rainfall rate (`rainfall_rate_001`), and P.453 1% refractivity gradient (`refractivity_gradient_1pct`), together with tri-state `resolve_gaseous_attenuation` / `resolve_rain_outage` (`GasAttenuationResult`, `RainOutageResult`) returning `None` (never `0.0`) for skipped terms, reporting skip and multipath-only flags, raising `ImportError` with `pip install 'giga-spatial[rf]'` when required without `itur`, and emitting a `UserWarning` at `>= 10` GHz when gas or rain attenuation is skipped.
+
+-   **Pure-NumPy ITU-R P.525 and P.526-15 propagation primitives in lazy `gigaspatial.processing.rf` (`gigaspatial/processing/rf/`, `pyproject.toml`)**
+    -   Added the lazy-loaded `gigaspatial.processing.rf` subpackage using `gigaspatial._lazy.attach` with matching `TYPE_CHECKING` imports, zero top-level `gigaspatial` exports, zero eager imports of `itur` or `gigaspatial.processing.elevation`, and the optional `rf` extra (`itur>=0.4.0`, included in `all`).
+    -   Added pure-NumPy ITU-R P.525 free-space path loss (`free_space_path_loss`) and ITU-R P.526-15 single knife-edge (`knife_edge_loss`, `single_knife_edge_diffraction`) and full delta-Bullington multi-obstacle diffraction (`delta_bullington_diffraction`, including smooth-Earth Bullington and spherical-Earth diffraction) standardized on `frequency_mhz`.
+
+-   **Opt-in ITU-R P.453 k-factors on `LOSAnalyzer` (`gigaspatial/processing/elevation/los_analyzer.py`)**
+    -   Added `k_factors: Literal["fixed", "itu-r-p453"] = "fixed"` to `LOSAnalyzerConfig` (keeping fixed `4/3` and `0.6` as the default). Setting `k_factors="itu-r-p453"` resolves median and worst-case k-factors at the elevation profile midpoint via `get_clearance_k_factors`, applies them to Earth curvature bulge and elevation angle calculations, rejects conflicting explicit `k_factor_median` or `k_factor_min` overrides, and records the resolved `k_factor_median` and `k_factor_min` on `LOSResult` and `LOSResult.summary()`.
+
+### Changed
+
+-   **Strict `LOSAnalyzerConfig` validation (`gigaspatial/processing/elevation/los_analyzer.py`)**
+    -   **Breaking change:** configured `LOSAnalyzerConfig` with Pydantic `extra="forbid"` so unknown keyword arguments raise a validation error instead of silently falling back to default Earth curvature settings, and explicitly rejected the erroneous legacy docstring key `effective_earth_factor` with a clear error pointing to `k_factor_median`.
+
+### Fixed
+
+-   **`LOSAnalyzer._knife_edge_loss` sign and Fresnel radius deduplication (`gigaspatial/processing/elevation/los_analyzer.py`)**
+    -   Fixed `LOSAnalyzer._knife_edge_loss` returning negative dB values instead of positive attenuation in dB, aligning `LOSResult.knife_edge_loss_worst_case_db` with its docstring and ITU-R P.526 (`None` when worst-case clearance passes).
+    -   Deduplicated `LOSAnalyzer.analyze_profile`'s inline `17.32` Fresnel radius formula onto `_fresnel_radius`, fixed the erroneous `effective_earth_factor` docstring example on `LOSAnalyzer`, and updated `LOSResult.is_highly_available` to annotate its `Optional[bool]` return type.
+
 ## [v0.13.0] - 2026-12-09
 
 ### Added

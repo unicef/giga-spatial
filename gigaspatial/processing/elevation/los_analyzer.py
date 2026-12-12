@@ -1,10 +1,11 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Callable, Literal, Optional, Union
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 import plotly.graph_objects as go
 
 from gigaspatial.config import config as global_config
@@ -27,6 +28,12 @@ class LOSAnalyzerConfig(BaseModel):
 
     Parameters
     ----------
+    k_factors : {"fixed", "itu-r-p453"}, default="fixed"
+        Source of the effective Earth radius k-factors. ``"fixed"`` uses
+        ``k_factor_median`` and ``k_factor_min`` directly; ``"itu-r-p453"``
+        derives them at the path midpoint using ITU-R P.453 / P.530
+        refractivity helpers (cannot be combined with explicit
+        ``k_factor_median`` or ``k_factor_min`` overrides).
     k_factor_median : float
         Effective Earth radius multiplier for median/standard atmospheric
         refraction (ITU-R standard atmosphere = 4/3 or ~1.333).
@@ -45,12 +52,38 @@ class LOSAnalyzerConfig(BaseModel):
         Fresnel zone number to compute the radius for. Default is 1 (first Fresnel zone).
     """
 
+    model_config = ConfigDict(extra="forbid")
+
+    k_factors: Literal["fixed", "itu-r-p453"] = "fixed"
     k_factor_median: float = Field(default=4.0 / 3.0, gt=0)
     fresnel_clearance_median: float = Field(default=1.0, ge=0.0, le=1.0)
     k_factor_min: float = Field(default=0.6, gt=0)
     fresnel_clearance_min: float = Field(default=0.6, ge=0.0, le=1.0)
     apply_earth_curvature: bool = True
     fresnel_zone_number: int = Field(default=1, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_legacy_effective_earth_factor(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "effective_earth_factor" in data:
+            raise ValueError(
+                "'effective_earth_factor' is not a valid LOSAnalyzerConfig field; "
+                "use 'k_factor_median' instead."
+            )
+        return data
+
+    @model_validator(mode="after")
+    def _validate_k_factor_mode(self) -> "LOSAnalyzerConfig":
+        if self.k_factors == "itu-r-p453":
+            explicit_k = self.model_fields_set & {"k_factor_median", "k_factor_min"}
+            if explicit_k:
+                fields = ", ".join(sorted(explicit_k))
+                raise ValueError(
+                    f"Cannot combine k_factors='itu-r-p453' with explicit {fields}. "
+                    "Omit explicit k-factor overrides when using ITU-R P.453 lookup, "
+                    "or use k_factors='fixed'."
+                )
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -60,7 +93,7 @@ class LOSAnalyzerConfig(BaseModel):
 
 @dataclass
 class LOSResult:
-    """
+    r"""
     Result of a dual-state Line-of-Sight analysis between two points.
 
     Attributes
@@ -112,6 +145,10 @@ class LOSResult:
         Carrier frequency used in the analysis, if provided.
     config : LOSAnalyzerConfig
         The configuration used to produce this result.
+    k_factor_median : float
+        Effective median Earth radius factor applied in this analysis.
+    k_factor_min : float
+        Effective worst-case sub-refractive Earth radius factor applied in this analysis.
     """
 
     profile: pd.DataFrame
@@ -130,9 +167,11 @@ class LOSResult:
     rx_height_m: float
     frequency_mhz: Optional[float]
     config: LOSAnalyzerConfig
+    k_factor_median: float
+    k_factor_min: float
 
     @property
-    def is_highly_available(self) -> bool:
+    def is_highly_available(self) -> Optional[bool]:
         """
         Final verdict for infrastructure-grade deployments.
         Requires passing both standard median and worst-case sub-refractive checks.
@@ -172,6 +211,8 @@ class LOSResult:
                 if self.knife_edge_loss_worst_case_db is not None
                 else None
             ),
+            "k_factor_median": self.k_factor_median,
+            "k_factor_min": self.k_factor_min,
             "tx_height_m": self.tx_height_m,
             "rx_height_m": self.rx_height_m,
             "frequency_mhz": self.frequency_mhz,
@@ -334,7 +375,7 @@ class LOSAnalyzer:
         Analysis configuration. If omitted, a default config is created.
     **config_kwargs
         Keyword arguments forwarded to ``LOSAnalyzerConfig`` when no
-        ``config`` object is supplied (e.g. ``effective_earth_factor=1.0``).
+        ``config`` object is supplied (e.g. ``k_factor_median=1.0``).
 
     Examples
     --------
@@ -512,6 +553,116 @@ class LOSAnalyzer:
             frequency_mhz=frequency_mhz,
         )
 
+    def as_bridge_filter(
+        self,
+        tx_height_m: float = 10.0,
+        rx_height_m: float = 10.0,
+        frequency_mhz: Optional[float] = None,
+        require_worst_case: bool = True,
+        num_points: int = 200,
+    ) -> Callable[[pd.DataFrame], np.ndarray]:
+        """Build a batch ``bridge_filter`` callable for ``ConnectionPlanner``.
+
+        Evaluates each candidate bridge in ``candidates_df`` (expecting
+        ``start_lat``, ``start_lon``, ``end_lat``, and ``end_lon`` columns)
+        with :meth:`analyze` and returns a 1D boolean NumPy array indicating
+        which bridges pass line-of-sight clearance.
+
+        Parameters
+        ----------
+        tx_height_m : float, default=10.0
+            Transmitter antenna height above ground in meters (>= 0).
+        rx_height_m : float, default=10.0
+            Receiver antenna height above ground in meters (>= 0).
+        frequency_mhz : float, optional
+            Carrier frequency in MHz (> 0). When provided, checks Fresnel
+            clearance; when omitted, checks geometric visual line of sight.
+        require_worst_case : bool, default=True
+            When ``True``, requires passing both median and worst-case
+            sub-refractive clearance (``is_highly_available`` when
+            ``frequency_mhz`` is set, or visual LOS under both median and
+            worst-case k-factors when ``frequency_mhz`` is ``None``). When
+            ``False``, requires only median clearance.
+        num_points : int, default=200
+            Number of elevation profile sample points along each candidate path.
+
+        Returns
+        -------
+        Callable[[pd.DataFrame], np.ndarray]
+            Callable conforming to the ``ConnectionPlanner`` ``bridge_filter``
+            contract.
+        """
+        if isinstance(tx_height_m, bool) or not np.isfinite(tx_height_m) or tx_height_m < 0:
+            raise ValueError(f"tx_height_m must be a finite number >= 0, got {tx_height_m!r}.")
+        if isinstance(rx_height_m, bool) or not np.isfinite(rx_height_m) or rx_height_m < 0:
+            raise ValueError(f"rx_height_m must be a finite number >= 0, got {rx_height_m!r}.")
+        if frequency_mhz is not None and (
+            isinstance(frequency_mhz, bool)
+            or not np.isfinite(frequency_mhz)
+            or frequency_mhz <= 0
+        ):
+            raise ValueError(
+                f"frequency_mhz must be a finite positive number or None, got {frequency_mhz!r}."
+            )
+        if not isinstance(require_worst_case, bool):
+            raise TypeError(
+                f"require_worst_case must be a bool, got {type(require_worst_case).__name__}."
+            )
+        if isinstance(num_points, bool) or not isinstance(num_points, int) or num_points < 2:
+            raise ValueError(f"num_points must be an integer >= 2, got {num_points!r}.")
+
+        tx_h = float(tx_height_m)
+        rx_h = float(rx_height_m)
+        freq = None if frequency_mhz is None else float(frequency_mhz)
+        n_points = int(num_points)
+        required_cols = ("start_lat", "start_lon", "end_lat", "end_lon")
+
+        def _filter(candidates: pd.DataFrame) -> np.ndarray:
+            if not isinstance(candidates, pd.DataFrame):
+                raise TypeError(
+                    f"candidates must be a pandas DataFrame, got {type(candidates).__name__}."
+                )
+            missing = [col for col in required_cols if col not in candidates.columns]
+            if missing:
+                raise ValueError(
+                    f"candidates is missing required columns: {missing}."
+                )
+            if candidates.empty:
+                return np.empty(0, dtype=bool)
+
+            start_lats = candidates["start_lat"].to_numpy(dtype=np.float64)
+            start_lons = candidates["start_lon"].to_numpy(dtype=np.float64)
+            end_lats = candidates["end_lat"].to_numpy(dtype=np.float64)
+            end_lons = candidates["end_lon"].to_numpy(dtype=np.float64)
+
+            mask = np.empty(len(candidates), dtype=bool)
+            for idx in range(len(candidates)):
+                result = self.analyze(
+                    start_lat=float(start_lats[idx]),
+                    start_lon=float(start_lons[idx]),
+                    end_lat=float(end_lats[idx]),
+                    end_lon=float(end_lons[idx]),
+                    tx_height_m=tx_h,
+                    rx_height_m=rx_h,
+                    frequency_mhz=freq,
+                    num_points=n_points,
+                )
+                if freq is not None:
+                    mask[idx] = bool(
+                        result.is_highly_available
+                        if require_worst_case
+                        else result.passes_median_clearance
+                    )
+                else:
+                    mask[idx] = bool(
+                        result.is_visual_los and result.margin_worst_case_m >= 0.0
+                        if require_worst_case
+                        else result.is_visual_los
+                    )
+            return mask
+
+        return _filter
+
     def analyze_profile(
         self,
         profile: pd.DataFrame,
@@ -579,10 +730,6 @@ class LOSAnalyzer:
             lat1=lats[0], lon1=lons[0], lat2=lats[-1], lon2=lons[-1]
         )
 
-        # Distances from TX (d1) and RX (d2)
-        d1 = distances_km
-        d2 = total_distance_km - distances_km
-
         self.logger.info(
             "Analyzing LOS for %.3f km path (%d points), "
             "tx_height=%.1f m, rx_height=%.1f m, freq=%s MHz",
@@ -593,27 +740,43 @@ class LOSAnalyzer:
             frequency_mhz,
         )
 
-        # 1. Absolute antenna heights
+        # 1. Resolve effective k-factors
+        if self.config.k_factors == "itu-r-p453":
+            from gigaspatial.processing.elevation.refractivity import (
+                get_clearance_k_factors,
+            )
+
+            mid_distance_km = total_distance_km / 2.0
+            mid_lat = float(np.interp(mid_distance_km, distances_km, lats))
+            mid_lon = float(np.interp(mid_distance_km, distances_km, lons))
+            resolved_k = get_clearance_k_factors(mid_lat, mid_lon, total_distance_km)
+            k_factor_median = float(resolved_k["k_factor_median"])
+            k_factor_min = float(resolved_k["k_factor_min"])
+        else:
+            k_factor_median = self.config.k_factor_median
+            k_factor_min = self.config.k_factor_min
+
+        # 2. Absolute antenna heights
         tx_abs = elevations[0] + tx_height_m
         rx_abs = elevations[-1] + rx_height_m
 
         # Calculate Elevation Angle
         elevation_angle = self._calculate_elevation_angle(
-            total_distance_km, tx_abs, rx_abs, self.config.k_factor_median
+            total_distance_km, tx_abs, rx_abs, k_factor_median
         )
 
-        # 2. LOS visual line height at each point (Linear interpolation)
+        # 3. LOS visual line height at each point (Linear interpolation)
         t = distances_km / total_distance_km
         los_height = tx_abs + t * (rx_abs - tx_abs)
         profile["los_height_m"] = los_height
 
-        # 3. Dual Earth curvature corrections
+        # 4. Dual Earth curvature corrections
         if self.config.apply_earth_curvature:
             bulge_median = self._earth_curvature_correction(
-                distances_km, total_distance_km, self.config.k_factor_median
+                distances_km, total_distance_km, k_factor_median
             )
             bulge_worst = self._earth_curvature_correction(
-                distances_km, total_distance_km, self.config.k_factor_min
+                distances_km, total_distance_km, k_factor_min
             )
         else:
             bulge_median = bulge_worst = np.zeros_like(distances_km)
@@ -621,13 +784,13 @@ class LOSAnalyzer:
         profile["earth_correction_median_m"] = bulge_median
         profile["earth_correction_worst_case_m"] = bulge_worst
 
-        # 4. Effective terrain
+        # 5. Effective terrain
         eff_terrain_median = elevations + bulge_median
         eff_terrain_worst = elevations + bulge_worst
         profile["effective_terrain_median_m"] = eff_terrain_median
         profile["effective_terrain_worst_case_m"] = eff_terrain_worst
 
-        # 5. Base Clearances (Distance from LOS straight line to effective terrain)
+        # 6. Base Clearances (Distance from LOS straight line to effective terrain)
         clearance_median = los_height - eff_terrain_median
         clearance_worst = los_height - eff_terrain_worst
         profile["clearance_median_m"] = clearance_median
@@ -637,16 +800,15 @@ class LOSAnalyzer:
         # We slice [1:-1] to ignore the exact TX and RX mast locations
         is_visual_los = bool((clearance_median[1:-1] >= 0.0).all())
 
-        # 6. Optional RF Fresnel Analysis
-        if frequency_mhz is not None:
-            # Fresnel Radius Calculation
-            freq_ghz = frequency_mhz / 1000.0
-            # Note: np.sqrt safely handles d1*d2 == 0 at endpoints
-            fresnel_radii = 17.32 * np.sqrt((d1 * d2) / (freq_ghz * total_distance_km))
-
-            # Apply zone multiplier if looking at a zone other than 1
-            if self.config.fresnel_zone_number != 1:
-                fresnel_radii *= np.sqrt(self.config.fresnel_zone_number)
+        # 7. Optional RF Fresnel Analysis
+        wavelength_m = 300.0 / frequency_mhz if frequency_mhz is not None else None
+        if wavelength_m is not None:
+            fresnel_radii = self._fresnel_radius(
+                distances_km=distances_km,
+                total_distance_km=total_distance_km,
+                wavelength_m=wavelength_m,
+                zone_number=self.config.fresnel_zone_number,
+            )
 
             profile["fresnel_radius_m"] = fresnel_radii
 
@@ -689,12 +851,11 @@ class LOSAnalyzer:
         bottleneck_dist_median_km = float(distances_km[bottleneck_idx_median])
         bottleneck_dist_worst_km = float(distances_km[bottleneck_idx_worst])
 
-        # 7. Knife-edge diffraction loss (calculated at worst-case physical bottleneck)
+        # 8. Knife-edge diffraction loss (calculated at worst-case physical bottleneck)
         knife_edge_loss_db = None
-        if passes_worst is False and frequency_mhz is not None:
+        if passes_worst is False and wavelength_m is not None:
             # ITU-R P.526 expects the height of the obstacle *above the LOS straight line*
             h_obstruction_m = -clearance_worst[bottleneck_idx_worst]
-            wavelength_m = 300.0 / frequency_mhz
             knife_edge_loss_db = self._knife_edge_loss(
                 h_obstruction_m=h_obstruction_m,
                 d1_km=bottleneck_dist_worst_km,
@@ -728,6 +889,8 @@ class LOSAnalyzer:
             rx_height_m=rx_height_m,
             frequency_mhz=frequency_mhz,
             config=self.config,
+            k_factor_median=k_factor_median,
+            k_factor_min=k_factor_min,
         )
 
     # ------------------------------------------------------------------
@@ -865,7 +1028,9 @@ class LOSAnalyzer:
         denominator = d1 + d2
         safe_denom = np.where(denominator > 0, denominator, np.inf)
 
-        return np.sqrt(zone_number * wavelength_m * d1 * d2 / safe_denom)
+        return np.sqrt(
+            zone_number * wavelength_m * np.maximum(d1 * d2, 0.0) / safe_denom
+        )
 
     @staticmethod
     def _knife_edge_loss(
@@ -882,15 +1047,15 @@ class LOSAnalyzer:
 
         Loss J(nu) approximated per ITU-R P.526 piecewise formula:
 
-        ============  ======================================================
+        ============  =======================================================
         ν range       J(ν) formula
-        ============  ======================================================
+        ============  =======================================================
         ν ≤ −0.7      0 dB
-        −0.7 < ν ≤ 0  20·log10(0.5 − 0.62·ν)
-        0 < ν ≤ 1     20·log10(0.5·exp(−0.95·ν))
-        1 < ν ≤ 2.4   20·log10(0.4 − √(0.1184 − (0.38 − 0.1·ν)²))
-        ν > 2.4       20·log10(0.225 / ν)
-        ============  ======================================================
+        −0.7 < ν ≤ 0  −20·log10(0.5 − 0.62·ν)
+        0 < ν ≤ 1     −20·log10(0.5·exp(−0.95·ν))
+        1 < ν ≤ 2.4   −20·log10(0.4 − √(0.1184 − (0.38 − 0.1·ν)²))
+        ν > 2.4       −20·log10(0.225 / ν)
+        ============  =======================================================
 
         Parameters
         ----------
@@ -921,14 +1086,14 @@ class LOSAnalyzer:
         if nu <= -0.7:
             return 0.0
         elif nu <= 0.0:
-            return float(20.0 * np.log10(0.5 - 0.62 * nu))
+            return float(-20.0 * np.log10(0.5 - 0.62 * nu))
         elif nu <= 1.0:
-            return float(20.0 * np.log10(0.5 * np.exp(-0.95 * nu)))
+            return float(-20.0 * np.log10(0.5 * np.exp(-0.95 * nu)))
         elif nu <= 2.4:
             inner = 0.1184 - (0.38 - 0.1 * nu) ** 2
-            return float(20.0 * np.log10(0.4 - np.sqrt(max(inner, 0.0))))
+            return float(-20.0 * np.log10(0.4 - np.sqrt(max(inner, 0.0))))
         else:
-            return float(20.0 * np.log10(0.225 / nu))
+            return float(-20.0 * np.log10(0.225 / nu))
 
     @staticmethod
     def _calculate_azimuth(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -1041,11 +1206,17 @@ class LOSAnalyzer:
             raise ValueError("Profile must contain at least 2 sample points.")
 
     def __repr__(self) -> str:
+        if self.config.k_factors == "itu-r-p453":
+            k_desc = "k_factors='itu-r-p453'"
+        else:
+            k_desc = (
+                f"k_median={self.config.k_factor_median:.3f}, "
+                f"k_min={self.config.k_factor_min:.3f}"
+            )
         return (
             f"LOSAnalyzer("
             f"earth_curve={self.config.apply_earth_curvature}, "
-            f"k_median={self.config.k_factor_median:.3f}, "
-            f"k_min={self.config.k_factor_min:.3f}, "
+            f"{k_desc}, "
             f"fresnel_zone={self.config.fresnel_zone_number}, "
             f"manager={self.manager!r})"
         )

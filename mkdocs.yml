@@ -104,6 +104,7 @@ nav:
       - Boundaries: api/boundaries.md
       - Earth Engine: api/earth-engine.md
       - Processing: api/processing.md
+      - RF link analysis: api/rf.md
       - Spatial networks: api/network.md
       - Image downloaders: api/image-downloaders.md
       - Handler base: api/handler-base.md
