@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import FrozenInstanceError
+import contextlib
+import csv
+from dataclasses import FrozenInstanceError, dataclass
 import importlib
-from pathlib import Path
+import io
+import os
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import tarfile
 import tomllib
 from types import SimpleNamespace
+from typing import Iterable, Literal
 import warnings
+import zipfile
 
 import numpy as np
 import pytest
@@ -747,3 +754,395 @@ class TestP1812IsolationAndAttribution:
             for line in (repo_root / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
         ]
         assert "include NOTICE" in manifest_lines
+
+
+# ---------------------------------------------------------------------------
+# ITU-R SG3 19-Profile Validation Suite (63 Cases, <= 1e-4 dB)
+# ---------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SG3_PROFILES_DIR = _REPO_ROOT / "tests" / "data" / "p1812_validation_profiles"
+_SG3_EXPECTED_FILE_COUNT = 19
+_SG3_EXPECTED_CASE_COUNT = 63
+_SG3_TOLERANCE_DB = 1e-4
+_SG3_POLARIZATION_MAP: dict[int, Literal["H", "V"]] = {1: "H", 2: "V"}
+
+
+@dataclass(frozen=True)
+class _SG3ValidationCase:
+    case_index: int
+    frequency_mhz: float
+    tx_height_m: float
+    rx_height_m: float
+    polarization: Literal["H", "V"]
+    tx_power_kw: float
+    time_pct: float
+    ref_field_strength_dbuv_m: float
+    ref_basic_transmission_loss_db: float | None
+
+
+@dataclass(frozen=True)
+class _SG3ValidationProfile:
+    filename: str
+    tx_lat: float
+    tx_lon: float
+    rx_lat: float
+    rx_lon: float
+    dn: float
+    n0: float
+    distances_km: np.ndarray
+    elevations_m: np.ndarray
+    clutter_heights_m: np.ndarray
+    zone: np.ndarray
+    cases: tuple[_SG3ValidationCase, ...]
+
+
+def _load_sg3_validation_profile(csv_path: Path) -> _SG3ValidationProfile:
+    """Parse an ITU-R SG3 Fryderyk-CSV validation profile fixture."""
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+
+    tx_lat = tx_lon = rx_lat = rx_lon = dn = n0 = None
+    first_point_tx = True
+    distances = elevations = clutter = zones = None
+    cases: list[_SG3ValidationCase] = []
+
+    idx = 0
+    while idx < len(rows):
+        row = rows[idx]
+        key = row[0].strip().lower() if row else ""
+
+        if key == "tx lat:":
+            tx_lat = float(row[1])
+        elif key == "tx lon:":
+            tx_lon = float(row[1])
+        elif key == "rx lat:":
+            rx_lat = float(row[1])
+        elif key == "rx lon:":
+            rx_lon = float(row[1])
+        elif key == "first point tx or rx:":
+            first_point_tx = row[1].strip().upper() == "T"
+        elif key == "average annual values dn (n-units/km):":
+            dn = float(row[1])
+        elif key == "average annual sea-level surface refractivity no (n-units):":
+            n0 = float(row[1])
+        elif key == "number of points:":
+            n_points = int(row[1])
+            profile_rows = rows[idx + 1 : idx + 1 + n_points]
+            if len(profile_rows) != n_points:
+                raise ValueError(f"{csv_path.name}: truncated profile table")
+            end_marker = rows[idx + 1 + n_points][0].strip().lower()
+            if end_marker != "{end of profile}":
+                raise ValueError(f"{csv_path.name}: expected {{End of Profile}}, got {end_marker!r}")
+
+            distances = np.fromiter((float(r[0]) for r in profile_rows), dtype=np.float64, count=n_points)
+            elevations = np.fromiter((float(r[1]) for r in profile_rows), dtype=np.float64, count=n_points)
+            clutter = np.fromiter((float(r[3]) for r in profile_rows), dtype=np.float64, count=n_points)
+            zones = np.fromiter((int(float(r[4])) for r in profile_rows), dtype=np.int64, count=n_points)
+            idx += n_points + 1
+        elif key == "{begin of measurements}":
+            idx += 1
+            case_idx = 0
+            while idx < len(rows):
+                meas_row = rows[idx]
+                meas_key = meas_row[0].strip().lower() if meas_row else ""
+                if meas_key == "{end of measurements}":
+                    break
+                pol_code = int(float(meas_row[4]))
+                if pol_code not in _SG3_POLARIZATION_MAP:
+                    raise ValueError(f"{csv_path.name}: unsupported polarization code {pol_code}")
+                erp_dbw = float(meas_row[12])
+                ref_lb_cell = meas_row[17].strip() if len(meas_row) > 17 else ""
+                cases.append(
+                    _SG3ValidationCase(
+                        case_index=case_idx,
+                        frequency_mhz=float(meas_row[0]),
+                        tx_height_m=float(meas_row[1]),
+                        rx_height_m=float(meas_row[3]),
+                        polarization=_SG3_POLARIZATION_MAP[pol_code],
+                        tx_power_kw=10.0 ** (erp_dbw / 10.0) * 1e-3,
+                        time_pct=float(meas_row[14]),
+                        ref_field_strength_dbuv_m=float(meas_row[16]),
+                        ref_basic_transmission_loss_db=float(ref_lb_cell) if ref_lb_cell else None,
+                    )
+                )
+                case_idx += 1
+                idx += 1
+
+        idx += 1
+
+    if not first_point_tx:
+        raise ValueError(f"{csv_path.name}: expected TX as first profile point")
+    if any(
+        v is None
+        for v in (tx_lat, tx_lon, rx_lat, rx_lon, dn, n0, distances, elevations, clutter, zones)
+    ):
+        raise ValueError(f"{csv_path.name}: incomplete SG3 validation profile")
+    if not cases:
+        raise ValueError(f"{csv_path.name}: no measurement validation cases found")
+
+    return _SG3ValidationProfile(
+        filename=csv_path.name,
+        tx_lat=tx_lat,  # type: ignore[arg-type]
+        tx_lon=tx_lon,  # type: ignore[arg-type]
+        rx_lat=rx_lat,  # type: ignore[arg-type]
+        rx_lon=rx_lon,  # type: ignore[arg-type]
+        dn=dn,  # type: ignore[arg-type]
+        n0=n0,  # type: ignore[arg-type]
+        distances_km=distances,  # type: ignore[arg-type]
+        elevations_m=elevations,  # type: ignore[arg-type]
+        clutter_heights_m=clutter,  # type: ignore[arg-type]
+        zone=zones,  # type: ignore[arg-type]
+        cases=tuple(cases),
+    )
+
+
+def _collect_sg3_validation_cases() -> list[tuple[_SG3ValidationProfile, _SG3ValidationCase]]:
+    csv_files = sorted(_SG3_PROFILES_DIR.glob("*.csv"))
+    collected: list[tuple[_SG3ValidationProfile, _SG3ValidationCase]] = []
+    for csv_path in csv_files:
+        profile = _load_sg3_validation_profile(csv_path)
+        for case in profile.cases:
+            collected.append((profile, case))
+    return collected
+
+
+_SG3_VALIDATION_CASES = _collect_sg3_validation_cases()
+
+
+def _sg3_case_id(item: tuple[_SG3ValidationProfile, _SG3ValidationCase]) -> str:
+    profile, case = item
+    return (
+        f"{profile.filename}::case{case.case_index}"
+        f"[{case.frequency_mhz:g}MHz-{case.time_pct:g}%-{case.polarization}]"
+    )
+
+
+class TestP1812ITUSG3Validation:
+    def test_sg3_fixture_inventory_and_notice_acknowledgment(self):
+        csv_files = sorted(_SG3_PROFILES_DIR.glob("*.csv"))
+        assert len(csv_files) == _SG3_EXPECTED_FILE_COUNT
+        assert len(_SG3_VALIDATION_CASES) == _SG3_EXPECTED_CASE_COUNT
+
+        notice_text = (_REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
+        assert "tests/data/p1812_validation_profiles/" in notice_text
+
+    @pytest.mark.parametrize(
+        "profile_and_case",
+        _SG3_VALIDATION_CASES,
+        ids=_sg3_case_id,
+    )
+    def test_sg3_validation_case_within_tolerance(self, profile_and_case):
+        profile, case = profile_and_case
+        res = p1812_path_loss(
+            distances_km=profile.distances_km,
+            elevations_m=profile.elevations_m,
+            tx_height_m=case.tx_height_m,
+            rx_height_m=case.rx_height_m,
+            frequency_mhz=case.frequency_mhz,
+            tx_lat=profile.tx_lat,
+            tx_lon=profile.tx_lon,
+            rx_lat=profile.rx_lat,
+            rx_lon=profile.rx_lon,
+            time_pct=case.time_pct,
+            location_pct=50.0,
+            sigma_location_db=0.0,
+            polarization=case.polarization,
+            clutter_heights_m=profile.clutter_heights_m,
+            zone=profile.zone,
+            dct_km=500.0,
+            dcr_km=500.0,
+            dn=profile.dn,
+            n0=profile.n0,
+            tx_power_kw=case.tx_power_kw,
+            tx_gain_dbi=0.0,
+            rx_gain_dbi=0.0,
+            flag4=False,
+        )
+
+        assert res.dn_source == "explicit"
+        assert res.n0_source == "explicit"
+        assert res.dn == pytest.approx(profile.dn)
+        assert res.n0 == pytest.approx(profile.n0)
+
+        ep_err = abs(res.field_strength_dbuv_m - case.ref_field_strength_dbuv_m)
+        assert ep_err <= _SG3_TOLERANCE_DB, (
+            f"{profile.filename} case {case.case_index}: "
+            f"Ep predicted={res.field_strength_dbuv_m:.8f} vs "
+            f"ref={case.ref_field_strength_dbuv_m:.8f} (err={ep_err:.3e} dB)"
+        )
+
+        if case.ref_basic_transmission_loss_db is not None:
+            lb_err = abs(res.basic_transmission_loss_db - case.ref_basic_transmission_loss_db)
+            assert lb_err <= _SG3_TOLERANCE_DB, (
+                f"{profile.filename} case {case.case_index}: "
+                f"Lb predicted={res.basic_transmission_loss_db:.8f} vs "
+                f"ref={case.ref_basic_transmission_loss_db:.8f} (err={lb_err:.3e} dB)"
+            )
+
+
+# ---------------------------------------------------------------------------
+# No-Bundled-ITU-Maps Repository and Packaging Compliance Guard
+# ---------------------------------------------------------------------------
+
+_BUILD_AND_CACHE_SKIP_DIRS = frozenset(
+    {".git", ".pytest_cache", ".ruff_cache", "__pycache__", "build", "dist", ".venv", "venv"}
+)
+_RF_PACKAGE_PARTS = ("gigaspatial", "processing", "rf")
+
+
+def _is_restricted_itu_map_path(rel_path: str) -> bool:
+    """Return True if a repo or archive path matches a restricted ITU digital map artifact."""
+    parts = tuple(p.lower() for p in PurePosixPath(rel_path).parts)
+    if not parts:
+        return False
+
+    if any(p.startswith(("dn50", "n050")) for p in parts) or parts[-1] == "p1812.npz":
+        return True
+
+    for idx in range(len(parts) - len(_RF_PACKAGE_PARTS) + 1):
+        if parts[idx : idx + len(_RF_PACKAGE_PARTS)] == _RF_PACKAGE_PARTS:
+            rf_subparts = parts[idx + len(_RF_PACKAGE_PARTS) :]
+            if rf_subparts and (rf_subparts[-1].endswith(".npz") or "maps" in rf_subparts):
+                return True
+
+    return False
+
+
+def _find_restricted_itu_map_paths(paths: Iterable[str]) -> list[str]:
+    return sorted(p for p in paths if _is_restricted_itu_map_path(p))
+
+
+class TestP1812NoBundledITUMaps:
+    def test_restricted_itu_map_matcher_catches_forbidden_artifacts(self):
+        forbidden_samples = [
+            "DN50.TXT",
+            "gigaspatial/processing/rf/DN50.csv",
+            "pkg/DN50/grid.txt",
+            "N050.TXT",
+            "pkg/N050/grid.txt",
+            "data/n050_map.npz",
+            "P1812.npz",
+            "gigaspatial/processing/rf/P1812.npz",
+            "gigaspatial/processing/rf/custom_table.npz",
+            "gigaspatial/processing/rf/maps",
+            "gigaspatial/processing/rf/maps/grid.txt",
+            "giga_spatial-0.13.0/gigaspatial/processing/rf/maps/DN50.txt",
+            "giga_spatial-0.13.0/gigaspatial/processing/rf/extra.npz",
+        ]
+        assert _find_restricted_itu_map_paths(forbidden_samples) == sorted(forbidden_samples)
+
+        allowed_samples = [
+            "gigaspatial/processing/rf/p1812.py",
+            "tests/data/p1812_validation_profiles/b2iseac.csv",
+            "NOTICE",
+        ]
+        assert _find_restricted_itu_map_paths(allowed_samples) == []
+
+    def test_repo_tree_contains_zero_restricted_itu_map_artifacts(self):
+        repo_paths: list[str] = []
+        for root, dirs, files in os.walk(_REPO_ROOT):
+            dirs[:] = [
+                d
+                for d in dirs
+                if d not in _BUILD_AND_CACHE_SKIP_DIRS and not d.endswith(".egg-info")
+            ]
+            rel_root = Path(root).relative_to(_REPO_ROOT)
+            for entry in (*dirs, *files):
+                rel = entry if rel_root == Path(".") else (rel_root / entry).as_posix()
+                repo_paths.append(rel)
+
+        assert _find_restricted_itu_map_paths(repo_paths) == []
+
+    def test_setuptools_package_discovery_and_package_data_exclude_maps_and_tests(
+        self, monkeypatch
+    ):
+        from setuptools.config.pyprojecttoml import (
+            apply_configuration as apply_pyproject_configuration,
+        )
+        from setuptools.dist import Distribution as SetuptoolsDistribution
+
+        monkeypatch.chdir(_REPO_ROOT)
+        dist = SetuptoolsDistribution()
+        apply_pyproject_configuration(dist, str(_REPO_ROOT / "pyproject.toml"))
+
+        packages = list(dist.packages or [])
+        assert "gigaspatial.processing.rf" in packages
+        assert all(
+            pkg == "gigaspatial" or pkg.startswith("gigaspatial.") for pkg in packages
+        ), f"unexpected non-gigaspatial packages: {packages}"
+
+        package_data = dist.package_data or {}
+        for pkg, patterns in package_data.items():
+            pkg_path = pkg.replace(".", "/")
+            for pattern in patterns:
+                candidate = f"{pkg_path}/{pattern}"
+                assert not _is_restricted_itu_map_path(candidate), (
+                    f"unexpected ITU map package_data entry {pkg!r}: {pattern!r}"
+                )
+                assert "p1812_validation_profiles" not in candidate.lower(), (
+                    f"unexpected SG3 fixture package_data entry {pkg!r}: {pattern!r}"
+                )
+
+        assert not dist.data_files
+
+    def test_built_wheel_and_sdist_exclude_itu_maps_and_wheel_excludes_sg3_fixtures(
+        self, tmp_path, monkeypatch
+    ):
+        from setuptools import build_meta as setuptools_build_meta
+
+        stage_dir = tmp_path / "src"
+        dist_dir = tmp_path / "dist"
+        stage_dir.mkdir()
+        dist_dir.mkdir()
+
+        for entry in _REPO_ROOT.iterdir():
+            if entry.name in _BUILD_AND_CACHE_SKIP_DIRS or entry.name.endswith(".egg-info"):
+                continue
+            (stage_dir / entry.name).symlink_to(entry)
+
+        monkeypatch.chdir(stage_dir)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            wheel_name = setuptools_build_meta.build_wheel(str(dist_dir))
+            sdist_name = setuptools_build_meta.build_sdist(str(dist_dir))
+
+        wheel_path = dist_dir / wheel_name
+        sdist_path = dist_dir / sdist_name
+
+        with zipfile.ZipFile(wheel_path) as zf:
+            wheel_entries = zf.namelist()
+
+        assert "gigaspatial/processing/rf/p1812.py" in wheel_entries
+        assert any(
+            name == "NOTICE" or name.endswith("/NOTICE") for name in wheel_entries
+        ), "NOTICE must ship in the built wheel"
+        assert _find_restricted_itu_map_paths(wheel_entries) == []
+
+        wheel_test_entries = [
+            name
+            for name in wheel_entries
+            if name.startswith("tests/") or "p1812_validation_profiles" in name
+        ]
+        assert wheel_test_entries == [], (
+            f"SG3 validation fixtures or tests leaked into wheel: {wheel_test_entries}"
+        )
+
+        wheel_rf_non_py = [
+            name
+            for name in wheel_entries
+            if name.startswith("gigaspatial/processing/rf/") and not name.endswith(".py")
+        ]
+        assert wheel_rf_non_py == [], (
+            f"unexpected non-Python files under gigaspatial/processing/rf/ in wheel: {wheel_rf_non_py}"
+        )
+
+        with tarfile.open(sdist_path, "r:gz") as tf:
+            sdist_entries = tf.getnames()
+
+        assert any(
+            name.endswith("/NOTICE") for name in sdist_entries
+        ), "NOTICE must ship in the built sdist"
+        assert _find_restricted_itu_map_paths(sdist_entries) == []

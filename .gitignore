@@ -56,6 +56,7 @@ profile.share
 !tests/data/**/*.json
 !tests/data/**/*.pbf
 !tests/data/**/*.html
+!tests/data/**/*.csv
 
 # benchmark data, when GS_BENCH_DIR points inside the repo
 benchmarks/**/data/
