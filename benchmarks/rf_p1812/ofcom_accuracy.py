@@ -54,7 +54,7 @@ DEFAULT_CACHE_DIR: Path = Path(__file__).resolve().parent / ".cache"
 DEFAULT_OFCOM_SUBDIR: str = "ofcom"
 DEFAULT_SRTM_SUBDIR: str = "srtm"
 DEFAULT_SRTM_CACHE_SIZE: int = 16
-OFCOM_OPEN_DATA_PAGE_URL: str = "https://www.ofcom.org.uk/research-and-data/data/opendata"
+OFCOM_OPEN_DATA_PAGE_URL: str = "https://www.ofcom.org.uk/about-ofcom/our-research/opendata"
 OFCOM_DATASET_TITLE: str = (
     "UK radiowave propagation measurement data for frequencies below 6 GHz"
 )
