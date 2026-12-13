@@ -1,0 +1,51 @@
+GigaSpatial Third-Party Notices and Attribution
+===============================================
+
+This product includes software and validation fixtures derived from
+eeveetza/Py1812 (https://github.com/eeveetza/Py1812), an implementation of
+Recommendation ITU-R P.1812-8 by Ivica Stevanovic, Federal Office of
+Communications (OFCOM), Switzerland.
+
+Covered components in this repository:
+- gigaspatial/processing/rf/p1812.py (ported from src/Py1812/P1812.py)
+- tests/data/p1812_validation_profiles/ (ITU-R SG3 validation profile fixtures)
+
+Modification Notice (2026-12-13)
+--------------------------------
+GigaSpatial modified the upstream Py1812 propagation code on 2026-12-13 as
+follows:
+- Removed all bundled ITU digital map products (P1812.npz, DN50, N050) and
+  bilinear map interpolation; replaced map-based DN/N0 lookups with explicit
+  parameters, optional itur ITU-R P.453 DN1(lat, lon, 50) lookup, climate-zone
+  DN fallback, and temperate sea-level default N0 = 325.0.
+- Removed debug file-logging I/O (debug, fid_log), SG3 CSV parsing helpers
+  (read_sg3_measurements2, SG3DB), and clutter-code tables (clutter).
+- Adapted the interface and units to GigaSpatial conventions (p1812_path_loss,
+  frozen P1812Result, frequency_mhz, polarization in {"H", "V"}, bare-earth
+  inland defaults).
+- Enforced strict ValueError domain validation across all inputs without
+  printing warnings to stdout.
+- Applied idiomatic single-profile NumPy cleanups (np.max/np.min,
+  single-polarization spherical-Earth diffraction, vectorized zone-interval
+  helpers, and overflow-safe log-sum-exp combination).
+
+No restricted ITU digital map products are bundled with GigaSpatial.
+
+Upstream License Notice (eeveetza/Py1812)
+-----------------------------------------
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+You may improve, modify, and create derivative works of the software or
+any portion of the software, and you may copy and distribute such
+modifications or works. Modified works should carry a notice stating
+that you changed the software and should note the date and nature of
+any such change.
+
+Please provide appropriate acknowledgments in any copies or
+derivative works of this software.
