@@ -1,13 +1,26 @@
 # ITU-R P.1812-8 validation benchmarks
 
-Offline benchmarks for the internal pure-NumPy ITU-R P.1812-8 propagation module (`gigaspatial/processing/rf/p1812.py`), supporting the Step 2a Go/Stop validation spike.
+Offline benchmarks and verification commands for the internal pure-NumPy ITU-R P.1812-8 propagation module (`gigaspatial/processing/rf/p1812.py`), supporting the Step 2a Go/Stop validation spike. Measured scorecard numbers and the Go/Stop verdict are published in `results.md`.
 
 Run scripts from the repository root with `PYTHONPATH=.` so they import the working tree rather than an installed package:
 
 ```bash
-PYTHONPATH=. ~/miniforge3/envs/py314/bin/python benchmarks/rf_p1812/speed.py
-PYTHONPATH=. ~/miniforge3/envs/py314/bin/python benchmarks/rf_p1812/ofcom_accuracy.py --resolution 30m
+# Gate 1: ITU-R SG3 63-case validation suite, no-bundled-ITU-maps guard, and full pytest suite
+python -m pytest tests/processing/test_rf_p1812.py -v
+python -m pytest
+
+# Gate 2: Pure-NumPy 1-core speed benchmark (default scaled 30 m, or direct unscaled --full-30m)
+PYTHONPATH=. python benchmarks/rf_p1812/speed.py
+PYTHONPATH=. python benchmarks/rf_p1812/speed.py --full-30m
+
+# Gate 3: UK Ofcom rural accuracy benchmark over SRTM 30 m (default) and 90 m
+PYTHONPATH=. python benchmarks/rf_p1812/ofcom_accuracy.py --ofcom-dir benchmarks/rf_p1812/.cache/ofcom --resolution 30m
+PYTHONPATH=. python benchmarks/rf_p1812/ofcom_accuracy.py --ofcom-dir benchmarks/rf_p1812/.cache/ofcom --resolution 90m
 ```
+
+## Environment
+
+Requires Python >= 3.11 with core dependencies from `pyproject.toml` (NumPy, SciPy, Pandas, GeoPandas), plus optional `itur>=0.4.0` (`giga-spatial[rf]`) to include the `itu-r-p453` `DN` comparison. When `itur` is not installed, `ofcom_accuracy.py` automatically skips the `itur` mode and evaluates `climate_zone_fallback`. Exact hardware and package versions for the published run are recorded in `results.md`.
 
 ## Scripts
 
@@ -54,7 +67,7 @@ Verified directly against all 6 downloaded CSV files and Ofcom's companion techn
 
 ## SRTM cache and resolution options
 
-Elevation profiles are extracted through a single reused `SRTMManager` instance at native profile spacing:
+Elevation profiles are extracted through a single reused `SRTMManager` instance at native profile spacing. Fetching missing NASA LP DAAC SRTM tiles (`N51W004`, `N52E000`, `N52W001`, `N53E000`, `N53W001`, `N57W003`, `N57W004` for the 3 UK Ofcom sites) uses NASA Earthdata credentials configured via `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD` in `.env` or the process environment. Once cached locally, runs can execute strictly offline with `--no-srtm-download`:
 
 - `--resolution 30m` (default): SRTM 1 arc-second (`SRTMGL1`), tiles cached under `benchmarks/rf_p1812/.cache/srtm/30m/`.
 - `--resolution 90m`: SRTM 3 arc-second (`SRTMGL3`), tiles cached under `benchmarks/rf_p1812/.cache/srtm/90m/`.
