@@ -12,8 +12,11 @@ Run with:
 from pathlib import Path
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pytest
+import rasterio
+from rasterio.transform import from_bounds
 from shapely.geometry import Point, box
 
 from _fakes import (
@@ -26,8 +29,14 @@ from _fakes import (
     FakeResolveOptions,
     tile_rows,
 )
-from gigaspatial.handlers.base import BaseHandler, BaseHandlerConfig, DownloadOptions
+from gigaspatial.handlers.base import (
+    BaseHandler,
+    BaseHandlerConfig,
+    BaseHandlerReader,
+    DownloadOptions,
+)
 from gigaspatial.handlers.base.source import SourceKind, classify_source
+from gigaspatial.processing.tif_processor import TifProcessor
 
 # Intersects only tile t00 and contains only its lower-left point.
 SMALL_AOI = box(0.0, 0.0, 0.5, 0.5)
@@ -546,6 +555,63 @@ def test_crop_skips_path_source(handler):
     data = handler.load_data(path, crop_to_source=True)
 
     assert len(data) == 2
+
+
+class RasterTileConfig(FakeConfig):
+    def get_data_unit_path(self, unit: str, options=None) -> Path:
+        return self.base_path / f"{unit}.tif"
+
+
+class RasterTileDownloader(FakeDownloader):
+    """Writes a 100x100 pixel raster over the unit's tile."""
+
+    def download_data_unit(self, unit: str, options) -> str:
+        path = self.config.get_data_unit_path(unit)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=100,
+            width=100,
+            count=1,
+            dtype="uint8",
+            crs="EPSG:4326",
+            transform=from_bounds(*TILES[unit].bounds, 100, 100),
+        ) as dataset:
+            dataset.write(np.ones((1, 100, 100), dtype="uint8"))
+        return str(path)
+
+
+class RasterTileReader(BaseHandlerReader):
+    """Loads one ``TifProcessor`` per stored tile."""
+
+    def load_from_paths(self, source_data_path, options):
+        return self._load_raster_data(source_data_path, merge_rasters=False)
+
+
+class RasterTileHandler(FakeHandler):
+    def create_config(self, data_store, logger, **kwargs):
+        return RasterTileConfig(
+            base_path=self._base_path, data_store=data_store, logger=logger
+        )
+
+    def create_downloader(self, config, data_store, logger, **kwargs):
+        return RasterTileDownloader(config=config, data_store=data_store, logger=logger)
+
+    def create_reader(self, config, data_store, logger, **kwargs):
+        return RasterTileReader(config=config, data_store=data_store, logger=logger)
+
+
+def test_crop_crops_each_processor_when_a_load_returns_several(tmp_path):
+    handler = RasterTileHandler(base_path=tmp_path / "fake")
+
+    data = handler.load_data(WIDE_AOI, crop_to_source=True)
+
+    assert [type(item) for item in data] == [TifProcessor, TifProcessor]
+    for item in data:
+        assert item.width < 100
+        assert item.height < 100
 
 
 def test_crop_raises_for_source_without_geometry(tmp_path):

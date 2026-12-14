@@ -209,14 +209,20 @@ class BaseHandlerReader(ABC):
         Crop loaded data (raster or tabular) to a specific geometry.
 
         Args:
-            data: The data object to crop (DataFrame, GDF, or TifProcessor).
+            data: The data object to crop (DataFrame, GDF, or TifProcessor),
+                or a list of them, each cropped in turn.
             geometry: The spatial filter geometry.
             predicate: Spatial predicate for tabular filtering ('intersects', 'within', etc.).
             **kwargs: Additional parameters for cropping (e.g., crs, crop).
 
         Returns:
-            The cropped data object.
+            The cropped data object, or a list of them for a list.
         """
+        if isinstance(data, list):
+            return [
+                self.crop_to_geometry(item, geometry, predicate=predicate, **kwargs)
+                for item in data
+            ]
 
         # Project geometry to the projection of the data if data has projection
         geom_crs = kwargs.pop("crs", "EPSG:4326")

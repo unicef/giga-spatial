@@ -89,7 +89,7 @@ Re-verify each of these. Note the override, the return, and whether it still tak
 - `load(source, crop_to_source=False, **kwargs)`. Public entry. Resolve paths, `load_from_paths`, optional crop (see Cropping).
 - `resolve_source_paths(source, **kwargs)`. Public entry. Stored paths of the source's units, or the given paths for a path source. Callers outside the reader (Google-MS combined, the POI and zonal generators, `buildings_engine.py`) use it and rely on `Path.stem` for stored paths.
 - `resolve_by_paths(paths)`. Concrete. Wraps one path in a list.
-- `_load_raster_data`, `_load_tabular_data`, `crop_to_geometry`. Concrete helpers. `crop_to_geometry` still takes free kwargs (`crs`, clip options); it is a helper, not a seam.
+- `_load_raster_data`, `_load_tabular_data`, `crop_to_geometry`. Concrete helpers. `crop_to_geometry` still takes free kwargs (`crs`, clip options); it is a helper, not a seam. Given a list, such as separate `TifProcessor`s from `merge_rasters=False`, it crops each item through `self.crop_to_geometry`, so a reader never needs its own list override.
 
 ### `BaseHandler`
 

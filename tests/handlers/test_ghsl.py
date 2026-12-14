@@ -1,14 +1,18 @@
-"""Tests for GHSLDataConfig.compute_dataset_url."""
+"""Offline tests for GHSL dataset URLs and cropped tile loads."""
 
 from pathlib import Path
 
 import geopandas as gpd
+import numpy as np
 import pytest
+import rasterio
 import requests
+from rasterio.transform import from_bounds
 from shapely.geometry import box
 
 from gigaspatial.core.io.local_data_store import LocalDataStore
-from gigaspatial.handlers.ghsl import CoordSystem, GHSLDataConfig
+from gigaspatial.handlers.ghsl import CoordSystem, GHSLDataConfig, GHSLDataHandler
+from gigaspatial.processing.tif_processor import TifProcessor
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +61,46 @@ def make_ghsl_config(tmp_path: Path):
         return GHSLDataConfig(**defaults)
 
     return _factory
+
+
+def test_crop_to_source_crops_each_tile_of_a_geometry_across_two_tiles(tmp_path):
+    tiles = {"R1_C1": box(0, 0, 1, 1), "R1_C2": box(1, 0, 2, 1)}
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    gpd.GeoDataFrame(
+        {"tile_id": list(tiles)}, geometry=list(tiles.values()), crs="EPSG:4326"
+    ).to_file(cache_dir / "tiles_4326.geojson", driver="GeoJSON")
+    handler = GHSLDataHandler(
+        product="GHS_BUILT_S",
+        base_path=tmp_path,
+        coord_system=CoordSystem.WGS84,
+        data_store=LocalDataStore(),
+        n_workers=1,
+    )
+    for tile_id, tile in tiles.items():
+        path = handler.config.get_data_unit_path(tile_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=100,
+            width=100,
+            count=1,
+            dtype="uint8",
+            crs="EPSG:4326",
+            transform=from_bounds(*tile.bounds, 100, 100),
+        ) as dataset:
+            dataset.write(np.ones((1, 100, 100), dtype="uint8"))
+
+    data = handler.load_data(
+        box(0.5, 0.25, 1.5, 0.75), crop_to_source=True, merge_rasters=False
+    )
+
+    assert [type(item) for item in data] == [TifProcessor, TifProcessor]
+    for item in data:
+        assert item.width < 100
+        assert item.height < 100
 
 
 def _assert_no_double_slash_in_path(url: str) -> None:

@@ -358,15 +358,6 @@ class ESAWorldCoverReader(BaseHandlerReader):
             source_data_path, merge_rasters=options.merge_rasters
         )
 
-    def crop_to_geometry(self, data, geometry, predicate="intersects", **kwargs):
-        """Crop one tile, or each tile when the source covers several."""
-        if isinstance(data, list):
-            return [
-                super().crop_to_geometry(item, geometry, predicate=predicate, **kwargs)
-                for item in data
-            ]
-        return super().crop_to_geometry(data, geometry, predicate=predicate, **kwargs)
-
 
 class ESAWorldCoverHandler(BaseHandler):
     """
