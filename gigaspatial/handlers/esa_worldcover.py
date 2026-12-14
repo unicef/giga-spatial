@@ -28,7 +28,7 @@ import math
 import re
 from enum import IntEnum
 from pathlib import Path
-from typing import ClassVar, Collection, FrozenSet, List, Literal, Optional, Tuple, Union
+from typing import Callable, ClassVar, Collection, FrozenSet, List, Literal, Optional, Tuple, Union
 
 from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass
@@ -184,43 +184,60 @@ def tiles_for_geometry(
 
 
 def load_tile_names(
-    data_store: DataStore, cache_path: Union[str, Path], url: str = GRID_URL
+    data_store: DataStore,
+    cache_path: Union[str, Path],
+    url: str = GRID_URL,
+    read: Optional[Callable[[bytes], FrozenSet[str]]] = None,
 ) -> FrozenSet[str]:
     """
-    Return the tile names listed in a published 3x3 degree grid.
+    Return the tile names listed in a published 3x3 degree tile list.
 
-    The grid is a GeoJSON file whose features carry the tile name in an
-    ``ll_tile`` property. It is downloaded into the data store on first use
-    and read from there afterwards. A cached file that cannot be read is
-    downloaded again.
+    By default the list is a GeoJSON grid whose features carry the tile name
+    in an ``ll_tile`` property, as WorldCover publishes it. It is downloaded
+    into the data store on first use and read from there afterwards. A cached
+    file that cannot be read is downloaded again.
 
     Args:
-        data_store: Data store that keeps the grid file.
-        cache_path: Where the grid file is kept.
-        url: The published grid.
+        data_store: Data store that keeps the tile list.
+        cache_path: Where the tile list is kept.
+        url: The published tile list.
+        read: Turns the file's bytes into tile names, raising ``ValueError``
+            when it cannot. None reads an ``ll_tile`` GeoJSON grid.
 
     Returns:
         The tile names.
 
     Raises:
-        requests.RequestException: If the grid cannot be downloaded.
-        ValueError: If the downloaded grid has no ``ll_tile`` names.
+        requests.RequestException: If the tile list cannot be downloaded.
+        ValueError: If the downloaded file holds no tile names.
     """
+    read = read or _ll_tile_names
     if data_store.file_exists(str(cache_path)):
         try:
-            return _read_tile_names(data_store, cache_path)
+            return _read_tile_names(data_store, cache_path, read)
         except ValueError:
             pass
     stream_to_store(url, cache_path, data_store)
-    return _read_tile_names(data_store, cache_path)
+    return _read_tile_names(data_store, cache_path, read)
 
 
-def _read_tile_names(data_store: DataStore, path: Union[str, Path]) -> FrozenSet[str]:
+def _read_tile_names(
+    data_store: DataStore,
+    path: Union[str, Path],
+    read: Callable[[bytes], FrozenSet[str]],
+) -> FrozenSet[str]:
     try:
-        grid = json.loads(data_store.read_file(str(path)))
+        return read(data_store.read_file(str(path)))
+    except ValueError as error:
+        raise ValueError(f"{path} {error}") from error
+
+
+def _ll_tile_names(content: bytes) -> FrozenSet[str]:
+    try:
+        grid = json.loads(content)
         return frozenset(f["properties"]["ll_tile"] for f in grid["features"])
     except (ValueError, KeyError, TypeError) as error:
-        raise ValueError(f"{path} is not a tile grid with ll_tile names") from error
+        raise ValueError("is not a tile grid with ll_tile names") from error
 
 
 @dataclass(config=ConfigDict(arbitrary_types_allowed=True, extra="forbid"))

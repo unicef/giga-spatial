@@ -96,6 +96,12 @@ __getattr__, __dir__, __all__ = attach(
             "ESAWorldCoverHandler",
             "ESAWorldCoverClass",
         ],
+        "gigaspatial.handlers.eth_canopy_height": [
+            "ETHCanopyHeightConfig",
+            "ETHCanopyHeightDownloader",
+            "ETHCanopyHeightReader",
+            "ETHCanopyHeightHandler",
+        ],
         "gigaspatial.handlers.wri.aqueduct_flood": [
             "AqueductFloodConfig",
             "AqueductFloodDownloader",
@@ -198,6 +204,12 @@ if TYPE_CHECKING:
         ESAWorldCoverReader,
         ESAWorldCoverHandler,
         ESAWorldCoverClass,
+    )
+    from gigaspatial.handlers.eth_canopy_height import (
+        ETHCanopyHeightConfig,
+        ETHCanopyHeightDownloader,
+        ETHCanopyHeightReader,
+        ETHCanopyHeightHandler,
     )
     from gigaspatial.handlers.wri.aqueduct_flood import (
         AqueductFloodConfig,

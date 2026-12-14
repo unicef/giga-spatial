@@ -164,6 +164,7 @@ class Config(BaseSettings):
             "zonal": "zonal",
             "nasa_srtm": "nasa_srtm",
             "esa_worldcover": "esa_worldcover",
+            "eth_canopy_height": "eth_canopy_height",
             "transmission_node": "transmission_node",
             "wireless_site": "wireless_site",
             "wireless_access_service": "wireless_access_service",

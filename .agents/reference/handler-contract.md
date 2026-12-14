@@ -137,6 +137,7 @@ Search for classes that inherit the four bases. Do not treat the list below as c
 - `gigaspatial/handlers/google_obt.py`
 - `gigaspatial/handlers/cems/flood_hazard.py`
 - `gigaspatial/handlers/esa_worldcover.py`
+- `gigaspatial/handlers/eth_canopy_height.py`
 
 ## Leaks to watch for
 
