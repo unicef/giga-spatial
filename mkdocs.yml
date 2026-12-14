@@ -93,6 +93,7 @@ nav:
           - Storage and interoperability: concepts/spatial-networks/storage.md
           - Worked use cases: concepts/spatial-networks/use-cases.md
           - Performance and pitfalls: concepts/spatial-networks/performance.md
+      - RF link analysis: concepts/rf-link-analysis.md
   - API Reference:
       - api/index.md
       - Handlers: api/handlers.md
