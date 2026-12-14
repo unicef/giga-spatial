@@ -44,7 +44,7 @@ Out of scope: fetchers, GEE, image downloaders, BigQuery clients, and `AdminBoun
 `crop_to_source=True` crops to the search geometry, with declared exceptions:
 
 - Path sources are returned as loaded, logged at debug level.
-- Country sources are not cropped on configs with `units_match_country = True` (WorldPop, OpenCellID, Google-MS combined, MS Buildings, HDX, RWI): their units are already country files.
+- Country sources are not cropped on configs with `units_match_country = True` (WorldPop, OpenCellID, Google-MS combined, MS Buildings, Google OBT, HDX, RWI): their units are already country files.
 - A source with no geometry, such as an HDX filter dict, raises `ValueError`.
 
 ## Not required
@@ -131,7 +131,12 @@ Search for classes that inherit the four bases. Do not treat the list below as c
 - `gigaspatial/handlers/rwi.py` (via HDX)
 - `gigaspatial/handlers/nasa/srtm.py`
 - `gigaspatial/handlers/wri/aqueduct_flood.py`
+- `gigaspatial/handlers/wri/global_power_plant.py`
 - `gigaspatial/handlers/osm/roads.py`
+- `gigaspatial/handlers/gshm.py`
+- `gigaspatial/handlers/google_obt.py`
+- `gigaspatial/handlers/cems/flood_hazard.py`
+- `gigaspatial/handlers/esa_worldcover.py`
 
 ## Leaks to watch for
 
