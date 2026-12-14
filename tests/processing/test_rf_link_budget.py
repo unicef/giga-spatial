@@ -25,7 +25,9 @@ from gigaspatial.processing.rf import (
     LinkBudgetAnalyzer,
     LinkBudgetConfig,
     LinkBudgetResult,
+    P1812Result,
     RadioConfig,
+    p1812_path_loss,
 )
 
 
@@ -175,6 +177,369 @@ class TestConfigs:
         with pytest.raises(ValidationError):
             LinkBudgetConfig(target_availability_pct=101.0)
 
+    def test_link_budget_config_p1812_defaults_and_strict_validation(self):
+        default_cfg = LinkBudgetConfig()
+        assert default_cfg.propagation_model == "itu_p526"
+        assert default_cfg.p1812_time_pct == 50.0
+        assert default_cfg.p1812_location_pct == 50.0
+        assert default_cfg.p1812_sigma_location_db == 0.0
+
+        # Round-tripping default values under itu_p526 succeeds
+        roundtrip = LinkBudgetConfig(**default_cfg.model_dump())
+        assert roundtrip == default_cfg
+
+        # Valid p1812 config with custom parameters
+        p1812_cfg = LinkBudgetConfig(
+            propagation_model="p1812",
+            p1812_time_pct=10.0,
+            p1812_location_pct=90.0,
+            p1812_sigma_location_db=5.5,
+        )
+        assert p1812_cfg.propagation_model == "p1812"
+        assert p1812_cfg.p1812_time_pct == 10.0
+        assert p1812_cfg.p1812_location_pct == 90.0
+        assert p1812_cfg.p1812_sigma_location_db == 5.5
+
+        # Non-default p1812_* overrides under itu_p526 raise ValueError
+        with pytest.raises(ValueError, match="p1812_time_pct"):
+            LinkBudgetConfig(propagation_model="itu_p526", p1812_time_pct=10.0)
+        with pytest.raises(ValueError, match="p1812_location_pct"):
+            LinkBudgetConfig(p1812_location_pct=90.0)
+        with pytest.raises(ValueError, match="p1812_sigma_location_db"):
+            LinkBudgetConfig(p1812_sigma_location_db=4.0)
+
+        # Explicit diffraction="knife_edge" under p1812 raises ValueError
+        with pytest.raises(ValueError, match="knife_edge"):
+            LinkBudgetConfig(propagation_model="p1812", diffraction="knife_edge")
+
+        # Domain bounds on p1812_* fields
+        with pytest.raises(ValueError):
+            LinkBudgetConfig(propagation_model="p1812", p1812_time_pct=0.5)
+        with pytest.raises(ValueError):
+            LinkBudgetConfig(propagation_model="p1812", p1812_time_pct=55.0)
+        with pytest.raises(ValueError):
+            LinkBudgetConfig(propagation_model="p1812", p1812_location_pct=0.0)
+        with pytest.raises(ValueError):
+            LinkBudgetConfig(propagation_model="p1812", p1812_location_pct=100.0)
+        with pytest.raises(ValueError):
+            LinkBudgetConfig(propagation_model="p1812", p1812_sigma_location_db=-1.0)
+        with pytest.raises(ValueError):
+            LinkBudgetConfig(propagation_model="invalid")  # type: ignore[arg-type]
+
+
+class TestP1812Validation:
+    def test_p1812_rejects_out_of_domain_radio_and_heights_without_fallback(
+        self, tmp_path
+    ):
+        analyzer = LinkBudgetAnalyzer(
+            srtm_directory=tmp_path,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+        )
+        profile = _make_profile(total_distance_km=5.0, elevation_m=100.0, num_points=21)
+        valid_radio = _make_5800mhz_radio(frequency_mhz=900.0)
+
+        # Frequency outside [30.0, 6000.0] MHz
+        with pytest.raises(ValueError, match="frequency_mhz"):
+            analyzer.analyze_profile(
+                profile,
+                _make_5800mhz_radio(frequency_mhz=29.9),
+                tx_height_m=15.0,
+                rx_height_m=10.0,
+            )
+        with pytest.raises(ValueError, match="frequency_mhz"):
+            analyzer.analyze_profile(
+                profile,
+                _make_5800mhz_radio(frequency_mhz=6000.1),
+                tx_height_m=15.0,
+                rx_height_m=10.0,
+            )
+
+        # Circular polarization is rejected
+        with pytest.raises(ValueError, match="polarization"):
+            analyzer.analyze_profile(
+                profile,
+                _make_5800mhz_radio(frequency_mhz=900.0, polarization="C"),
+                tx_height_m=15.0,
+                rx_height_m=10.0,
+            )
+
+        # Antenna heights outside [1.0, 3000.0] m
+        with pytest.raises(ValueError, match="tx_height_m"):
+            analyzer.analyze_profile(
+                profile, valid_radio, tx_height_m=0.5, rx_height_m=10.0
+            )
+        with pytest.raises(ValueError, match="tx_height_m"):
+            analyzer.analyze_profile(
+                profile, valid_radio, tx_height_m=3001.0, rx_height_m=10.0
+            )
+        with pytest.raises(ValueError, match="rx_height_m"):
+            analyzer.analyze_profile(
+                profile, valid_radio, tx_height_m=10.0, rx_height_m=0.9
+            )
+        with pytest.raises(ValueError, match="rx_height_m"):
+            analyzer.analyze_profile(
+                profile, valid_radio, tx_height_m=10.0, rx_height_m=3500.0
+            )
+
+        # analyze() also fails fast before touching SRTM tiles
+        with pytest.raises(ValueError, match="frequency_mhz"):
+            analyzer.analyze(
+                36.1,
+                30.01,
+                36.1,
+                30.10,
+                radio=_make_5800mhz_radio(frequency_mhz=18000.0),
+                tx_height_m=15.0,
+                rx_height_m=10.0,
+            )
+
+
+class TestP1812AnalyzeProfile:
+    def test_p1812_accounting_gas_rain_metadata_and_docstring(
+        self, tmp_path, monkeypatch
+    ):
+        assert LinkBudgetResult.__doc__ is not None
+        assert "fspl_db + diffraction_loss_db + (gas_loss_db or 0.0) != path_loss_db" in (
+            LinkBudgetResult.__doc__
+        )
+
+        fake_models = {
+            "itu676": SimpleNamespace(
+                gaseous_attenuation_terrestrial_path=lambda d, f, el, rho, p, t, mode: 0.35
+            ),
+            "itu453": SimpleNamespace(
+                DN1=lambda lat, lon, p: -42.0,
+                DN65=lambda lat, lon, p: -200.0,
+            ),
+        }
+        monkeypatch.setattr(
+            rf_atmosphere, "_get_itur_model", lambda name: fake_models.get(name)
+        )
+
+        profile = _make_profile(total_distance_km=10.0, elevation_m=100.0, num_points=51)
+        profile["clutter_height_m"] = 0.0
+        radio = _make_5800mhz_radio()
+
+        analyzer = LinkBudgetAnalyzer(
+            srtm_directory=tmp_path,
+            propagation_model="p1812",
+            include_gas=True,
+            include_rain=True,
+            rain_rate_mm_hr=45.0,
+            geoclimatic_factor=1e-4,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = analyzer.analyze_profile(
+                profile, radio, tx_height_m=30.0, rx_height_m=30.0
+            )
+
+        assert not [w for w in caught if issubclass(w.category, UserWarning)]
+        assert isinstance(result.p1812_result, P1812Result)
+        assert result.gas_loss_db == pytest.approx(0.35)
+        assert result.path_loss_db - (result.gas_loss_db or 0.0) == pytest.approx(
+            result.p1812_result.basic_transmission_loss_db, rel=1e-12
+        )
+        assert result.fspl_db == pytest.approx(
+            result.p1812_result.free_space_loss_db, rel=1e-12
+        )
+        assert result.diffraction_loss_db == pytest.approx(
+            result.p1812_result.diffraction_loss_db, rel=1e-12
+        )
+        assert result.rain_loss_001_db is not None and result.rain_loss_001_db > 0.0
+        assert result.p_rain is not None and result.p_rain >= 0.0
+        assert 0.0 <= result.p_multipath <= 1.0
+        assert 0.0 <= result.availability_pct <= 100.0
+        assert result.status == "clear"
+
+        # Independent parity with standalone p1812_path_loss
+        direct = p1812_path_loss(
+            distances_km=profile["distance_km"].to_numpy(),
+            elevations_m=profile["elevation"].to_numpy(),
+            tx_height_m=30.0,
+            rx_height_m=30.0,
+            frequency_mhz=radio.frequency_mhz,
+            tx_lat=float(profile["latitude"].iloc[0]),
+            tx_lon=float(profile["longitude"].iloc[0]),
+            rx_lat=float(profile["latitude"].iloc[-1]),
+            rx_lon=float(profile["longitude"].iloc[-1]),
+            polarization="V",
+            clutter_heights_m=profile["clutter_height_m"].to_numpy(),
+        )
+        assert result.p1812_result == direct
+
+        # Metadata provenance next to dn_source
+        meta = result.metadata
+        assert meta["propagation_model"] == "p1812"
+        assert meta["p1812_time_pct"] == 50.0
+        assert meta["p1812_location_pct"] == 50.0
+        assert meta["p1812_sigma_location_db"] == 0.0
+        assert meta["p1812_enhanced_signal_mode"] is False
+        assert meta["dn"] == pytest.approx(direct.dn)
+        assert meta["dn_source"] == direct.dn_source
+        assert meta["n0"] == pytest.approx(direct.n0)
+        assert meta["n0_source"] == direct.n0_source
+        assert meta["zone_source"] == "default_inland"
+        assert meta["dct_km"] == pytest.approx(500.0)
+        assert meta["dcr_km"] == pytest.approx(500.0)
+        assert meta["clutter_source"] == "profile"
+        assert meta["clutter_skipped"] is False
+        assert result.summary()["propagation_model"] == "p1812"
+
+        # Verify skipped gas leaves path_loss_db == basic_transmission_loss_db
+        dry_analyzer = LinkBudgetAnalyzer(
+            srtm_directory=tmp_path,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        dry_res = dry_analyzer.analyze_profile(
+            profile, radio, tx_height_m=30.0, rx_height_m=30.0
+        )
+        assert dry_res.gas_loss_db is None
+        assert dry_res.p1812_result is not None
+        assert dry_res.path_loss_db - (dry_res.gas_loss_db or 0.0) == pytest.approx(
+            dry_res.p1812_result.basic_transmission_loss_db, rel=1e-12
+        )
+
+    def test_p1812_clear_verdict_uses_ld50_regardless_of_time_pct(self, tmp_path):
+        # Clean 10 km flat path: passes first-Fresnel clearance and has ld50_db <= 0.5 dB
+        clean_profile = _make_profile(
+            total_distance_km=10.0, elevation_m=100.0, num_points=51
+        )
+        clean_profile["clutter_height_m"] = 0.0
+        radio = _make_5800mhz_radio(tx_power_dbm=28.0, rx_sensitivity_dbm=-90.0)
+
+        for time_pct in (50.0, 10.0, 1.0):
+            analyzer = LinkBudgetAnalyzer(
+                srtm_directory=tmp_path,
+                propagation_model="p1812",
+                p1812_time_pct=time_pct,
+                include_gas=False,
+                include_rain=False,
+                geoclimatic_factor=1e-4,
+            )
+            res = analyzer.analyze_profile(
+                clean_profile, radio, tx_height_m=30.0, rx_height_m=30.0
+            )
+            assert res.los_result.passes_worst_case_clearance is True
+            assert res.p1812_result is not None
+            assert res.p1812_result.ld50_db <= 0.5
+            assert res.status == "clear"
+            assert res.metadata["p1812_enhanced_signal_mode"] is (time_pct < 50.0)
+
+        # Bare terrain h still clears first Fresnel zone, but interior clutter causes
+        # median diffraction ld50_db > 0.5 dB -> must be "marginal", NEVER "clear",
+        # even at low p1812_time_pct < 50.0 where super-refraction drives Ldp to 0.0 dB.
+        cluttered_profile = _make_profile(
+            total_distance_km=10.0, elevation_m=100.0, num_points=51
+        )
+        clutter = np.zeros(51, dtype=float)
+        clutter[25] = 23.0  # ld50_db ~ 1.29 dB, while Ldp at time_pct=1.0 is 0.0 dB
+        cluttered_profile["clutter_height_m"] = clutter
+
+        for time_pct in (50.0, 5.0, 1.0):
+            analyzer = LinkBudgetAnalyzer(
+                srtm_directory=tmp_path,
+                propagation_model="p1812",
+                p1812_time_pct=time_pct,
+                include_gas=False,
+                include_rain=False,
+                geoclimatic_factor=1e-4,
+            )
+            res = analyzer.analyze_profile(
+                cluttered_profile, radio, tx_height_m=30.0, rx_height_m=30.0
+            )
+            assert res.los_result.passes_worst_case_clearance is True
+            assert res.p1812_result is not None
+            assert res.p1812_result.ld50_db > 0.5
+            if time_pct == 1.0:
+                assert res.p1812_result.diffraction_loss_db == pytest.approx(0.0)
+            assert res.fade_margin_db >= analyzer.config.min_fade_margin_db
+            assert res.availability_pct >= analyzer.config.target_availability_pct
+            assert res.status == "marginal"
+
+    def test_p1812_missing_clutter_warning_deduplicated_and_metadata(self, tmp_path):
+        profile = _make_profile(total_distance_km=10.0, elevation_m=100.0, num_points=51)
+        analyzer = LinkBudgetAnalyzer(
+            srtm_directory=tmp_path,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+
+        # >= 3000 MHz without clutter_height_m emits exactly ONE UserWarning
+        for freq_mhz in (3000.0, 5800.0):
+            radio = _make_5800mhz_radio(frequency_mhz=freq_mhz)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = analyzer.analyze_profile(
+                    profile, radio, tx_height_m=30.0, rx_height_m=30.0
+                )
+            user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+            assert len(user_warnings) == 1
+            assert "clutter" in str(user_warnings[0].message).lower()
+            assert res.metadata["clutter_source"] == "none"
+            assert res.metadata["clutter_skipped"] is True
+
+        # Below 3000 MHz without clutter stays silent while still recording metadata
+        radio_900 = _make_5800mhz_radio(frequency_mhz=900.0)
+        with warnings.catch_warnings(record=True) as caught_low:
+            warnings.simplefilter("always")
+            res_low = analyzer.analyze_profile(
+                profile, radio_900, tx_height_m=30.0, rx_height_m=30.0
+            )
+        assert not [w for w in caught_low if issubclass(w.category, UserWarning)]
+        assert res_low.metadata["clutter_source"] == "none"
+        assert res_low.metadata["clutter_skipped"] is True
+
+        # Explicit clutter_height_m (including zeros) silences the >= 3000 MHz warning
+        zero_clutter_profile = profile.copy()
+        zero_clutter_profile["clutter_height_m"] = 0.0
+        with warnings.catch_warnings(record=True) as caught_zero:
+            warnings.simplefilter("always")
+            res_zero = analyzer.analyze_profile(
+                zero_clutter_profile,
+                _make_5800mhz_radio(frequency_mhz=5800.0),
+                tx_height_m=30.0,
+                rx_height_m=30.0,
+            )
+        assert not [w for w in caught_zero if issubclass(w.category, UserWarning)]
+        assert res_zero.metadata["clutter_source"] == "profile"
+        assert res_zero.metadata["clutter_skipped"] is False
+
+        # Invalid clutter column raises ValueError
+        bad_clutter_profile = profile.copy()
+        bad_clutter_profile["clutter_height_m"] = -1.0
+        with pytest.raises(ValueError, match="clutter"):
+            analyzer.analyze_profile(
+                bad_clutter_profile, radio_900, tx_height_m=30.0, rx_height_m=30.0
+            )
+
+        bool_clutter_profile = profile.copy()
+        bool_clutter_profile["clutter_height_m"] = False
+        with pytest.raises(ValueError, match="clutter_height_m"):
+            analyzer.analyze_profile(
+                bool_clutter_profile, radio_900, tx_height_m=30.0, rx_height_m=30.0
+            )
+
+        # Rejected P.1812 profile (< 5 points) at >= 3000 MHz raises without spurious warning
+        short_profile = _make_profile(total_distance_km=5.0, num_points=4)
+        with warnings.catch_warnings(record=True) as caught_short:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="5 sample points"):
+                analyzer.analyze_profile(
+                    short_profile,
+                    _make_5800mhz_radio(frequency_mhz=5800.0),
+                    tx_height_m=30.0,
+                    rx_height_m=30.0,
+                )
+        assert not [w for w in caught_short if issubclass(w.category, UserWarning)]
+
 
 class TestAnalyzeProfileClearAir:
     def test_clear_flat_terrain_accounting_frozen_result_and_summary(self, tmp_path):
@@ -193,6 +558,8 @@ class TestAnalyzeProfileClearAir:
 
         assert isinstance(result, LinkBudgetResult)
         assert isinstance(result.los_result, LOSResult)
+        assert result.p1812_result is None
+        assert result.metadata["propagation_model"] == "itu_p526"
 
         # Independent ITU-R P.525 FSPL(10 km, 5800 MHz) = 127.716346 dB
         assert result.fspl_db == pytest.approx(127.716346, abs=1e-3)
@@ -839,6 +1206,57 @@ class TestConstructorsAndTileBackedAnalyze:
                 config=LinkBudgetConfig(),
                 min_fade_margin_db=5.0,
             )
+
+    def test_tile_backed_analyze_under_p1812_tower_to_clinic(self, tmp_path):
+        store = LocalDataStore(base_path=tmp_path)
+        elev = np.full((1201, 1201), 100, dtype=">i2")
+        elev[480:721, 55:66] = 450
+        (tmp_path / "N36E030.hgt.zip").write_bytes(
+            _create_synthetic_srtm3_zip("N36E030", elev)
+        )
+        manager = SRTMManager(srtm_directory=tmp_path, cache_size=4, data_store=store)
+        analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        # 900 MHz avoids >= 3000 MHz uncluttered warning; 5800 MHz emits exactly one.
+        radio_900 = _make_5800mhz_radio(frequency_mhz=900.0)
+        clear_res = analyzer.analyze(
+            start_lat=36.10,
+            start_lon=30.01,
+            end_lat=36.10,
+            end_lon=30.10,
+            radio=radio_900,
+            tx_height_m=30.0,
+            rx_height_m=15.0,
+            num_points=60,
+        )
+        assert clear_res.status == "clear"
+        assert isinstance(clear_res.p1812_result, P1812Result)
+        assert clear_res.metadata["propagation_model"] == "p1812"
+        assert clear_res.metadata["clutter_source"] == "none"
+        assert clear_res.metadata["clutter_skipped"] is True
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            blocked_res = analyzer.analyze(
+                start_lat=36.50,
+                start_lon=30.01,
+                end_lat=36.50,
+                end_lon=30.10,
+                radio=_make_5800mhz_radio(frequency_mhz=5800.0),
+                tx_height_m=30.0,
+                rx_height_m=15.0,
+                num_points=60,
+            )
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert len(user_warnings) == 1
+        assert blocked_res.status == "blocked"
+        assert isinstance(blocked_res.p1812_result, P1812Result)
+        assert blocked_res.fade_margin_db < 0.0
 
 
 

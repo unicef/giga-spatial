@@ -54,10 +54,8 @@ BATCH_COLUMN_DTYPES: dict[str, str] = {
     "margin_worst_case_m": "float64",
 }
 
-FLOAT_NULLABLE_COLUMNS: Tuple[str, ...] = (
-    "gas_loss_db",
-    "rain_loss_001_db",
-    "p_rain",
+BATCH_FLOAT_COLUMNS: Tuple[str, ...] = tuple(
+    col for col, dtype in BATCH_COLUMN_DTYPES.items() if dtype == "float64"
 )
 
 
@@ -71,16 +69,35 @@ class ExtractedPointSet:
     heights: Optional[np.ndarray]
 
 
-def empty_batch_geodataframe() -> gpd.GeoDataFrame:
+def empty_batch_geodataframe(*, include_error: bool = False) -> gpd.GeoDataFrame:
     """Return an empty WGS84 GeoDataFrame with the full canonical batch schema."""
     data: dict[str, pd.Series] = {
         col: pd.Series(dtype=dtype) for col, dtype in BATCH_COLUMN_DTYPES.items()
     }
+    if include_error:
+        data["error"] = pd.Series(dtype="object")
     return gpd.GeoDataFrame(
         data,
         geometry=gpd.GeoSeries([], dtype="geometry", crs=WGS84_CRS),
         crs=WGS84_CRS,
     )
+
+
+def error_batch_row(
+    origin_id: Any,
+    target_id: Any,
+    error: str,
+) -> dict[str, Any]:
+    """Build a canonical error row for ``on_error='row'`` batch evaluation."""
+    row: dict[str, Any] = {
+        col: (np.nan if dtype == "float64" else None)
+        for col, dtype in BATCH_COLUMN_DTYPES.items()
+    }
+    row["origin_id"] = origin_id
+    row["target_id"] = target_id
+    row["status"] = "error"
+    row["error"] = error
+    return row
 
 
 def validate_int_min(value: Any, name: str, minimum: int) -> int:

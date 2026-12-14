@@ -896,4 +896,348 @@ class TestLinkBudgetBridgeFilter:
             fn(pd.DataFrame({"start_lat": [36.1], "start_lon": [30.1]}))
 
 
+class TestP1812BatchAndOnError:
+    def test_p1812_end_to_end_pairs_point_sets_and_bridge_filter(self, tmp_path):
+        store = LocalDataStore(base_path=tmp_path)
+        elev = np.full((1201, 1201), 100, dtype=">i2")
+        # lat 36.30 -> row 840: 15 m hill (115 m) along lon ~30.05
+        elev[800:881, 58:63] = 115
+        # lat 36.50 -> row 600: 350 m ridge (450 m) along lon ~30.05
+        elev[540:661, 55:66] = 450
+        (tmp_path / "N36E030.hgt.zip").write_bytes(
+            _create_synthetic_srtm3_zip("N36E030", elev)
+        )
+        manager = SRTMManager(srtm_directory=tmp_path, cache_size=4, data_store=store)
+        analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        radio = _make_5800mhz_radio(frequency_mhz=900.0, tx_power_dbm=20.0)
+
+        # 1. analyze_pairs under default on_error="raise" preserves schema & 3 statuses
+        pairs = pd.DataFrame(
+            {
+                "origin_id": ["tower_clear", "tower_marginal", "tower_blocked"],
+                "target_id": ["clinic_clear", "clinic_marginal", "clinic_blocked"],
+                "origin_lat": [36.10, 36.30, 36.50],
+                "origin_lon": [30.01, 30.01, 30.01],
+                "target_lat": [36.10, 36.30, 36.50],
+                "target_lon": [30.10, 30.10, 30.10],
+            }
+        )
+        gdf_pairs = analyzer.analyze_pairs(
+            pairs,
+            radio=radio,
+            tx_height_m=30.0,
+            rx_height_m=25.0,
+            num_points=60,
+        )
+        assert list(gdf_pairs.columns) == EXPECTED_BATCH_COLUMNS
+        assert "error" not in gdf_pairs.columns
+        assert set(gdf_pairs["status"]).issubset({"clear", "marginal", "blocked"})
+        assert gdf_pairs.iloc[0]["status"] == "clear"
+        assert gdf_pairs.iloc[2]["status"] in ("marginal", "blocked")
+
+        # 2. analyze_point_sets with synthetic towers and clinics
+        towers = gpd.GeoDataFrame(
+            {"tower_id": ["T1"]},
+            geometry=[Point(30.01, 36.10)],
+            crs="EPSG:4326",
+        )
+        clinics = gpd.GeoDataFrame(
+            {"clinic_id": ["C1", "C2"]},
+            geometry=[Point(30.06, 36.10), Point(30.10, 36.10)],
+            crs="EPSG:4326",
+        )
+        gdf_pts = analyzer.analyze_point_sets(
+            towers,
+            clinics,
+            radio=radio,
+            max_distance_km=15.0,
+            tx_height_m=30.0,
+            rx_height_m=25.0,
+            num_points=60,
+            origin_id_column="tower_id",
+            target_id_column="clinic_id",
+        )
+        assert list(gdf_pts.columns) == EXPECTED_BATCH_COLUMNS
+        assert len(gdf_pts) == 2
+        assert (gdf_pts["status"] == "clear").all()
+
+        # 3. as_bridge_filter under propagation_model="p1812"
+        radio_5800 = _make_5800mhz_radio(frequency_mhz=5800.0)
+        candidates = pd.DataFrame(
+            {
+                "u": ["tower_clear", "tower_blocked"],
+                "v": ["clinic_clear", "clinic_blocked"],
+                "start_lat": [36.10, 36.50],
+                "start_lon": [30.01, 30.01],
+                "end_lat": [36.10, 36.50],
+                "end_lon": [30.10, 30.10],
+                "length": [8100.0, 8100.0],
+            }
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            bridge_fn = analyzer.as_bridge_filter(
+                radio=radio_5800,
+                tx_height_m=20.0,
+                rx_height_m=15.0,
+                allow_marginal=False,
+                num_points=60,
+            )
+            mask = bridge_fn(candidates)
+        assert mask.dtype == np.bool_
+        assert mask.tolist() == [True, False]
+        # Exactly one missing-clutter warning per evaluated link
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert len(user_warnings) == 2
+
+    def test_analyze_pairs_on_error_row_records_per_profile_errors_and_keeps_upfront_validation(
+        self, tmp_path
+    ):
+        manager = _make_ridge_srtm_manager(tmp_path)
+        analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        radio = _make_5800mhz_radio(frequency_mhz=900.0)
+
+        # Row 0 valid, Row 1 invalid per-row height (< 1 m for P.1812),
+        # Row 2 invalid per-row frequency (> 6000 MHz for P.1812)
+        pairs = pd.DataFrame(
+            {
+                "origin_id": ["tower_ok", "tower_low_h", "tower_hi_freq"],
+                "target_id": ["clinic_ok", "clinic_low_h", "clinic_hi_freq"],
+                "origin_lat": [36.10, 36.10, 36.10],
+                "origin_lon": [30.01, 30.01, 30.01],
+                "target_lat": [36.10, 36.10, 36.10],
+                "target_lon": [30.10, 30.10, 30.10],
+                "origin_height_m": [30.0, 0.5, 30.0],
+                "frequency_mhz": [900.0, 900.0, 18000.0],
+            }
+        )
+
+        # Default on_error="raise" aborts with ValueError
+        with pytest.raises(ValueError, match="tx_height_m"):
+            analyzer.analyze_pairs(
+                pairs, radio=radio, tx_height_m=30.0, rx_height_m=25.0, num_points=60
+            )
+
+        # Opt-in on_error="row" converts per-profile ValueErrors into error rows
+        gdf = analyzer.analyze_pairs(
+            pairs,
+            radio=radio,
+            tx_height_m=30.0,
+            rx_height_m=25.0,
+            num_points=60,
+            on_error="row",
+        )
+        assert len(gdf) == 3
+        assert "error" in gdf.columns
+        assert list(gdf.columns) == EXPECTED_BATCH_COLUMNS[:-1] + ["error", "geometry"]
+
+        # Row 0 succeeded
+        assert gdf.iloc[0]["status"] == "clear"
+        assert pd.isna(gdf.iloc[0]["error"])
+        assert np.isfinite(gdf.iloc[0]["path_loss_db"])
+        assert bool(gdf.iloc[0]["is_visual_los"]) is True
+
+        # Rows 1 & 2 are error rows with numeric metrics NaN and error messages recorded
+        numeric_cols = [
+            "distance_km",
+            "fspl_db",
+            "diffraction_loss_db",
+            "gas_loss_db",
+            "rain_loss_001_db",
+            "path_loss_db",
+            "rx_power_dbm",
+            "fade_margin_db",
+            "p_multipath",
+            "p_rain",
+            "availability_pct",
+            "margin_median_m",
+            "margin_worst_case_m",
+        ]
+        for bad_idx, expected_substr in ((1, "tx_height_m"), (2, "frequency_mhz")):
+            row = gdf.iloc[bad_idx]
+            assert row["status"] == "error"
+            assert isinstance(row["error"], str) and expected_substr in row["error"]
+            for col in numeric_cols:
+                assert np.isnan(row[col]), f"Expected NaN for {col} on error row"
+            assert pd.isna(row["is_visual_los"])
+            assert pd.isna(row["passes_median_clearance"])
+            assert pd.isna(row["passes_worst_case_clearance"])
+            assert isinstance(row.geometry, LineString)
+
+        # Upfront table/schema validation still raises ValueError under on_error="row"
+        bad_cols = pd.DataFrame({"origin_id": ["a"], "target_id": ["b"]})
+        with pytest.raises(ValueError, match="missing required columns"):
+            analyzer.analyze_pairs(bad_cols, radio=radio, on_error="row")
+
+        bad_coord = pd.DataFrame(
+            {
+                "origin_id": ["a"],
+                "target_id": ["b"],
+                "origin_lat": [95.0],
+                "origin_lon": [30.01],
+                "target_lat": [36.10],
+                "target_lon": [30.10],
+            }
+        )
+        with pytest.raises(ValueError, match="lat"):
+            analyzer.analyze_pairs(bad_coord, radio=radio, on_error="row")
+
+        # Invalid on_error value raises ValueError
+        with pytest.raises(ValueError, match="on_error"):
+            analyzer.analyze_pairs(
+                pairs.iloc[:0], radio=radio, on_error="ignore"  # type: ignore[arg-type]
+            )
+
+        # Empty table under on_error="row" preserves error column in schema
+        empty_row = analyzer.analyze_pairs(
+            pairs.iloc[:0], radio=radio, on_error="row"
+        )
+        assert empty_row.empty
+        assert list(empty_row.columns) == EXPECTED_BATCH_COLUMNS[:-1] + [
+            "error",
+            "geometry",
+        ]
+
+    def test_analyze_point_sets_on_error_row_handles_per_profile_errors(
+        self, tmp_path, monkeypatch
+    ):
+        manager = _make_ridge_srtm_manager(tmp_path)
+        analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        radio = _make_5800mhz_radio(frequency_mhz=900.0)
+
+        # Inject a per-profile extraction ValueError for one specific target coordinate
+        orig_get_profile = manager.get_elevation_profile
+
+        def _failing_profile(*args, **kwargs):
+            if abs(kwargs.get("end_lon", 0.0) - 30.10) < 1e-6:
+                raise ValueError("SRTM void gap exceeds max_void_gap")
+            return orig_get_profile(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "get_elevation_profile", _failing_profile)
+
+        towers = gpd.GeoDataFrame(
+            {"tower_id": ["T1"]},
+            geometry=[Point(30.01, 36.10)],
+            crs="EPSG:4326",
+        )
+        clinics = gpd.GeoDataFrame(
+            {"clinic_id": ["C_ok", "C_void"]},
+            geometry=[Point(30.06, 36.10), Point(30.10, 36.10)],
+            crs="EPSG:4326",
+        )
+
+        # Default on_error="raise" aborts
+        with pytest.raises(ValueError, match="SRTM void gap"):
+            analyzer.analyze_point_sets(
+                towers,
+                clinics,
+                radio=radio,
+                max_distance_km=15.0,
+                tx_height_m=20.0,
+                rx_height_m=15.0,
+                num_points=60,
+                origin_id_column="tower_id",
+                target_id_column="clinic_id",
+            )
+
+        # on_error="row" yields 1 clear row and 1 error row
+        gdf = analyzer.analyze_point_sets(
+            towers,
+            clinics,
+            radio=radio,
+            max_distance_km=15.0,
+            tx_height_m=20.0,
+            rx_height_m=15.0,
+            num_points=60,
+            origin_id_column="tower_id",
+            target_id_column="clinic_id",
+            on_error="row",
+        )
+        assert len(gdf) == 2
+        assert list(gdf["target_id"]) == ["C_ok", "C_void"]
+        assert gdf.iloc[0]["status"] == "clear"
+        assert pd.isna(gdf.iloc[0]["error"])
+        assert gdf.iloc[1]["status"] == "error"
+        assert "SRTM void gap" in gdf.iloc[1]["error"]
+        assert np.isnan(gdf.iloc[1]["path_loss_db"])
+
+    def test_as_bridge_filter_raises_if_any_error_rows_exist(
+        self, tmp_path, monkeypatch
+    ):
+        manager = _make_ridge_srtm_manager(tmp_path)
+        analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        radio = _make_5800mhz_radio(frequency_mhz=900.0)
+
+        # Upfront P.1812 domain validation when constructing bridge filter
+        with pytest.raises(ValueError, match="frequency_mhz"):
+            analyzer.as_bridge_filter(
+                radio=_make_5800mhz_radio(frequency_mhz=18000.0),
+                tx_height_m=20.0,
+                rx_height_m=15.0,
+            )
+        with pytest.raises(ValueError, match="polarization"):
+            analyzer.as_bridge_filter(
+                radio=_make_5800mhz_radio(frequency_mhz=900.0, polarization="C"),
+                tx_height_m=20.0,
+                rx_height_m=15.0,
+            )
+        with pytest.raises(ValueError, match="tx_height_m"):
+            analyzer.as_bridge_filter(
+                radio=radio, tx_height_m=0.5, rx_height_m=15.0
+            )
+
+        candidates = pd.DataFrame(
+            {
+                "u": ["T1", "T2"],
+                "v": ["C1", "C2"],
+                "start_lat": [36.10, 36.10],
+                "start_lon": [30.01, 30.01],
+                "end_lat": [36.10, 36.10],
+                "end_lon": [30.06, 30.10],
+                "length": [4500.0, 8100.0],
+            }
+        )
+
+        # Even if analyze_pairs returns error rows (e.g., via on_error="row"),
+        # as_bridge_filter must raise ValueError rather than silently returning False.
+        orig_analyze_pairs = analyzer.analyze_pairs
+
+        def _pairs_with_error_row(pairs_df, **kwargs):
+            # Force one link to error under on_error="row"
+            patched = pairs_df.copy()
+            patched["origin_height_m"] = [20.0, 0.5]
+            return orig_analyze_pairs(patched, **{**kwargs, "on_error": "row"})
+
+        monkeypatch.setattr(analyzer, "analyze_pairs", _pairs_with_error_row)
+        bridge_fn = analyzer.as_bridge_filter(
+            radio=radio, tx_height_m=20.0, rx_height_m=15.0, num_points=60
+        )
+        with pytest.raises(ValueError, match="tx_height_m"):
+            bridge_fn(candidates)
+
+
 

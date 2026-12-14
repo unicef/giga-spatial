@@ -21,6 +21,13 @@ from gigaspatial.processing.rf import (
 
 `LinkBudgetAnalyzer` composes `LOSAnalyzer` to evaluate single point-to-point links (`analyze`, `analyze_profile`), tables of origin-to-target pairs (`analyze_pairs`), point sets (`analyze_point_sets`), and candidate microwave bridges in [`ConnectionPlanner`](network.md#connection-planning) (`as_bridge_filter`).
 
+`LinkBudgetConfig` defaults to `propagation_model="itu_p526"` and accepts `propagation_model="p1812"` with `p1812_time_pct` (`[1.0, 50.0]`, default `50.0`), `p1812_location_pct` (`(0.0, 100.0)`, default `50.0`), and `p1812_sigma_location_db` (`>= 0.0`, default `0.0`). Under `"p1812"`:
+
+- Clear-air `path_loss_db` equals `p1812_result.basic_transmission_loss_db + (gas_loss_db or 0.0)`. Because P.1812 combines diffraction, ducting, troposcatter, focusing, and location variability nonlinearly, `fspl_db + diffraction_loss_db + (gas_loss_db or 0.0) != path_loss_db`.
+- `LinkBudgetResult.p1812_result` holds the frozen `P1812Result` (`None` under `"itu_p526"`), P.530 multipath and rain outage accounting stay unchanged, and a `"clear"` verdict requires median diffraction `p1812_result.ld50_db <= 0.5` dB regardless of `p1812_time_pct`.
+- `analyze_profile` reads an optional `clutter_height_m` column when present; omitting clutter at `>= 3000.0` MHz emits one `UserWarning` per link evaluation (a GigaSpatial heuristic, not an ITU-R P.1812-8 rule) and sets `clutter_source="none"` and `clutter_skipped=True` in `metadata` alongside `zone_source`, `dct_km`, `dcr_km`, and `dn_source`.
+- `analyze_pairs` and `analyze_point_sets` accept `on_error="raise"` (default, keeping the existing schema and `"clear"`, `"marginal"`, `"blocked"` statuses) or `on_error="row"` (recording per-profile `ValueError`s as `status="error"` rows with an `error` column and `NaN` numeric metrics). `as_bridge_filter` raises `ValueError` if any candidate link fails or produces an error row.
+
 ::: gigaspatial.processing.rf.link_budget.LinkBudgetAnalyzer
     options:
       show_source: false
