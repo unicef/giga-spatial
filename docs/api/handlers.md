@@ -171,6 +171,40 @@ buildings = GoogleOBTHandler(layer="count", year=2023).load_data("RWA")
         - ensure_data_available
         - get_available_data_info
 
+## ESA WorldCover
+
+`ESAWorldCoverHandler` loads ESA WorldCover land cover maps at 10 m from the public `esa-worldcover` S3 bucket (no sign-in). The map comes in 3x3 degree GeoTIFF tiles in EPSG:4326, with one `uint8` band of class codes and 0 as nodata. `year` is 2021 (algorithm v200) by default, or 2020 (v100). The two years were made with different algorithm versions, so most differences between them come from the algorithm, not from change on the ground. A geometry or a country resolves to the land tiles it intersects, and `load_data` returns a `TifProcessor` per tile, or one merged processor with `merge_rasters=True`. `ESAWorldCoverClass` maps the 11 class codes to their names.
+
+```python
+from shapely.geometry import Point
+from gigaspatial import ESAWorldCoverHandler
+from gigaspatial.handlers import ESAWorldCoverClass
+
+# Land cover within about 1 km of a tower site near Merthyr Tydfil, Wales.
+handler = ESAWorldCoverHandler()
+tile = handler.load_data(Point(-3.38, 51.75).buffer(0.01), crop_to_source=True)
+with tile.open_dataset() as dataset:
+    built_up_share = (dataset.read(1) == ESAWorldCoverClass.BUILT_UP).mean()
+```
+
+Licence: CC BY 4.0. Maps that use the data must carry `handler.config.attribution`, which for 2021 reads "© ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium". Publications cite `handler.config.doi`: [10.5281/zenodo.7254221](https://doi.org/10.5281/zenodo.7254221) for 2021, [10.5281/zenodo.5571936](https://doi.org/10.5281/zenodo.5571936) for 2020.
+
+The tile helpers `tile_name`, `tile_bounds`, `tiles_for_geometry` and `load_tile_names` in `gigaspatial.handlers.esa_worldcover` work for any dataset on the same 3x3 degree grid.
+
+::: gigaspatial.handlers.esa_worldcover.ESAWorldCoverHandler
+    options:
+      show_source: false
+      inherited_members: true
+      members:
+        - load_data
+        - download_and_load
+        - ensure_data_available
+        - get_available_data_info
+
+::: gigaspatial.handlers.esa_worldcover.ESAWorldCoverClass
+    options:
+      show_source: false
+
 ## OpenStreetMap roads
 
 `OSMRoadsHandler` returns a [`SpatialNetwork`](network.md) built from Geofabrik's extracts, the same network [`OSMRoadsFetcher`](fetchers.md) returns for the same area. It needs `pip install "giga-spatial[roads]"`; the [road networks guide](../user-guide/road-networks.md#whole-countries) explains which extracts a source uses and how they are stored.

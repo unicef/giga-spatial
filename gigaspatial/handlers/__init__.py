@@ -89,6 +89,13 @@ __getattr__, __dir__, __all__ = attach(
             "NasaSRTMReader",
             "NasaSRTMHandler",
         ],
+        "gigaspatial.handlers.esa_worldcover": [
+            "ESAWorldCoverConfig",
+            "ESAWorldCoverDownloader",
+            "ESAWorldCoverReader",
+            "ESAWorldCoverHandler",
+            "ESAWorldCoverClass",
+        ],
         "gigaspatial.handlers.wri.aqueduct_flood": [
             "AqueductFloodConfig",
             "AqueductFloodDownloader",
@@ -184,6 +191,13 @@ if TYPE_CHECKING:
         NasaSRTMDownloader,
         NasaSRTMReader,
         NasaSRTMHandler,
+    )
+    from gigaspatial.handlers.esa_worldcover import (
+        ESAWorldCoverConfig,
+        ESAWorldCoverDownloader,
+        ESAWorldCoverReader,
+        ESAWorldCoverHandler,
+        ESAWorldCoverClass,
     )
     from gigaspatial.handlers.wri.aqueduct_flood import (
         AqueductFloodConfig,
