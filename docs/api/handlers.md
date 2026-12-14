@@ -205,6 +205,39 @@ The tile helpers `tile_name`, `tile_bounds`, `tiles_for_geometry` and `load_tile
     options:
       show_source: false
 
+## ETH Global Canopy Height
+
+`ETHCanopyHeightHandler` loads the ETH Global Canopy Height 2020 map at 10 m from ETH Zurich's libdrive share (no sign-in). Canopy top height was estimated from Sentinel-2 images with a model trained on GEDI lidar. The map uses the same 3x3 degree tiles as ESA WorldCover, in EPSG:4326, with one `uint8` band of whole metres. A geometry or a country resolves to the land tiles it intersects, and `load_data` returns a `TifProcessor` per tile, or one merged processor with `merge_rasters=True`. Pass `layer="sd"` for the standard deviation of each estimate, also in metres.
+
+255 is nodata. The publisher set built-up areas, snow and ice, permanent water, and pixels without a WorldCover 2020 class to 255, so a clinic in a town centre reads as nodata. A value of 0 is an estimate of no canopy. A source over open sea has no tiles, and `load_data` logs a warning and returns `None`.
+
+```python
+from shapely.geometry import Point
+from gigaspatial import ETHCanopyHeightHandler
+
+# Canopy height within about 1 km of a tower site near Merthyr Tydfil, Wales.
+handler = ETHCanopyHeightHandler()
+site = Point(-3.38, 51.75).buffer(0.01)
+height = handler.load_data(site, crop_to_source=True)
+sd = handler.load_data(site, crop_to_source=True, layer="sd")
+with height.open_dataset() as dataset:
+    metres = dataset.read(1, masked=True)
+```
+
+Licence: CC BY 4.0. Publications and products cite the article, `handler.config.attribution`: Lang, N., Jetz, W., Schindler, K. & Wegner, J. D. (2023). A high-resolution canopy height model of the Earth. *Nature Ecology & Evolution* 7, 1778–1789. They also cite the dataset, `handler.config.doi`: [10.3929/ethz-b-000609802](https://doi.org/10.3929/ethz-b-000609802).
+
+`base_url` is the folder that holds the tiles. To use a mirror, keep the share's layout, with `ETH_GlobalCanopyHeight_10m_2020_mosaic_Map.vrt` in the folder above the tiles.
+
+::: gigaspatial.handlers.eth_canopy_height.ETHCanopyHeightHandler
+    options:
+      show_source: false
+      inherited_members: true
+      members:
+        - load_data
+        - download_and_load
+        - ensure_data_available
+        - get_available_data_info
+
 ## OpenStreetMap roads
 
 `OSMRoadsHandler` returns a [`SpatialNetwork`](network.md) built from Geofabrik's extracts, the same network [`OSMRoadsFetcher`](fetchers.md) returns for the same area. It needs `pip install "giga-spatial[roads]"`; the [road networks guide](../user-guide/road-networks.md#whole-countries) explains which extracts a source uses and how they are stored.

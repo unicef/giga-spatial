@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **ETH Global Canopy Height handler (`gigaspatial/handlers/eth_canopy_height.py`)**
+    -   Added `ETHCanopyHeightHandler` with its config, downloader and reader, for the ETH Global Canopy Height 2020 map at 10 m (Lang et al. 2023), downloaded anonymously from ETH's libdrive share. A geometry or a country resolves to the 3x3 degree land tiles listed in the publisher's mosaic VRT, and `load_data` returns a `TifProcessor` per tile. `layer="sd"` loads the standard deviation layer instead of canopy height.
+    -   Values are whole metres in `uint8`. 255 stays raster nodata. It covers built-up areas, snow and ice, permanent water, and pixels without a WorldCover 2020 class.
+    -   Added `base_url` for pointing at a mirror of the share, and `config.attribution` and `config.doi` for the article and the dataset.
+    -   `load_tile_names` in `gigaspatial.handlers.esa_worldcover` takes an optional `read` callable for tile lists that are not an `ll_tile` GeoJSON grid. Existing calls are unchanged.
+
 -   **ESA WorldCover handler (`gigaspatial/handlers/esa_worldcover.py`)**
     -   Added `ESAWorldCoverHandler` with its config, downloader and reader, for the 10 m ESA WorldCover maps of 2020 (v100) and 2021 (v200) on the public `esa-worldcover` S3 bucket. `year` defaults to 2021. A geometry or a country resolves to the land tiles listed in the published grid, and `load_data` returns a `TifProcessor` per tile.
     -   Added `ESAWorldCoverClass`, an `IntEnum` of the 11 class codes with their Product User Manual names, and `config.attribution` and `config.doi` for the configured year.
