@@ -80,9 +80,21 @@ _Avoid_: distance matrix, matches dataframe, cost matrix
 A sampled sequence of terrain heights and cumulative distances along the path between two points.
 _Avoid_: terrain slice, height profile, DEM transect
 
+**Clutter**:
+Above-ground land cover such as trees, hedgerows, and buildings that obstructs or scatters radio waves along a path.
+_Avoid_: surface obstacles, ground cover (in RF contexts)
+
+**Representative clutter height**:
+The single effective height in meters assigned to a point on an elevation profile to represent local clutter in a propagation model.
+_Avoid_: obstacle height, surface elevation, canopy height (when referring to the combined RF input)
+
 **Line-of-sight analysis**:
 Geometric and Fresnel-zone clearance assessment along an elevation profile between two antennas under median and sub-refractive atmospheric conditions.
 _Avoid_: visibility check, viewshed
+
+**Viewshed**:
+The area around a single observer antenna with geometric or Fresnel-zone clearance over terrain, contrasting with point-to-point line-of-sight analysis.
+_Avoid_: visibility map, RF coverage
 
 **Link budget**:
 End-to-end accounting of transmit power, antenna gains, feeder losses, propagation losses, and fade margin for a point-to-point radio link.
