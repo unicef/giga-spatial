@@ -35,6 +35,10 @@ __getattr__, __dir__, __all__ = attach(
             "LinkBudgetResult",
             "LinkBudgetAnalyzer",
         ],
+        "gigaspatial.processing.rf.p1812": [
+            "P1812Result",
+            "p1812_path_loss",
+        ],
     },
 )
 
@@ -68,4 +72,8 @@ if TYPE_CHECKING:
         LinkBudgetConfig,
         LinkBudgetResult,
         LinkBudgetAnalyzer,
+    )
+    from gigaspatial.processing.rf.p1812 import (
+        P1812Result,
+        p1812_path_loss,
     )

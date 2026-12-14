@@ -131,13 +131,13 @@ print(result.summary())
 
     `analyze_pairs` and `analyze_point_sets` return a WGS84 (`EPSG:4326`) `GeoDataFrame` with `LineString` geometries keyed by `origin_id` and `target_id`. Pass `bridge_filter` to `ConnectionPlanner(..., bridge_filter=bridge_filter)` to filter out blocked microwave hops before network assembly.
 
-## Validating the next layer: ITU-R P.1812-8 (internal)
+## Validating the next layer: ITU-R P.1812-8
 
-GigaSpatial also includes an internal pure-NumPy implementation of Recommendation ITU-R P.1812-8 (30 MHz to 6000 MHz, 1% to 50% time percentage) in `gigaspatial/processing/rf/p1812.py`. **This module is internal and not exported from `gigaspatial.processing.rf`; it is not a callable public API yet.** It is the propagation core validated ahead of future point-to-multipoint area coverage.
+GigaSpatial includes a pure-NumPy implementation of Recommendation ITU-R P.1812-8 (30 MHz to 6000 MHz, 1% to 50% time percentage), exported lazily as `p1812_path_loss` and `P1812Result` from `gigaspatial.processing.rf`. See the [RF API reference](../api/rf.md#itu-r-p1812-8-path-loss) for signatures, parameter bounds, defaults, and warnings.
 
 ### Numerical parity and single-core speed
 
-Across all 63 test cases in the 19 official ITU-R Study Group 3 reference profiles, `p1812_path_loss` matches reference field strength `Ep` within 4.80e-9 dB max error (2.64e-9 dB median) and basic transmission loss `Lb` within 4.41e-8 dB max error (2.12e-9 dB median), inside the 1e-4 dB gate. Restricted ITU digital map files (`DN50`, `N050`, `P1812.npz`) are never bundled; vertical refractivity lapse rate `DN` cascades from explicit input to optional `itur` P.453 `DN1` to climate-zone fallback, and surface refractivity `N0` defaults to 325.0 N-units.
+Across all 63 test cases in the 19 official ITU-R Study Group 3 reference profiles, `p1812_path_loss` matches reference field strength `Ep` within 4.80e-9 dB max error (2.64e-9 dB median) and basic transmission loss `Lb` within 4.41e-8 dB max error (2.12e-9 dB median), inside the 1e-6 dB gate. Restricted ITU digital map files (`DN50`, `N050`, `P1812.npz`) are never bundled; vertical refractivity lapse rate `DN` cascades from explicit input to optional `itur` P.453 `DN1` to climate-zone fallback, and surface refractivity `N0` defaults to 325.0 N-units.
 
 On one Apple M1 Pro CPU core, evaluating every distance ring along 360 radials out to 15 km in pure NumPy took 4.59 s to 4.80 s at 90 m spacing (58,680 calls, under the 60 s gate) and 14.94 s unscaled at 30 m spacing (176,760 calls); full percentiles and hardware details are in [benchmarks/rf_p1812/results.md](https://github.com/unicef/giga-spatial/blob/main/benchmarks/rf_p1812/results.md).
 
@@ -172,16 +172,16 @@ Published P.1812 evaluations on Ofcom measurements give helpful context, though 
 
 ### Bare-earth terrain and 5.8 GHz optimistic bias
 
-Both Phase 1 diffraction (`LinkBudgetAnalyzer` and `LOSAnalyzer`) and the internal P.1812-8 benchmark read bare-earth SRTM elevations with no clutter (0 m clutter height), leaving out trees, hedgerows, buildings, and embankments.
+Both Phase 1 diffraction (`LinkBudgetAnalyzer` and `LOSAnalyzer`) and the P.1812-8 benchmark read SRTM elevations with no added clutter (0 m clutter height), leaving out trees, hedgerows, buildings, and embankments.
 
-Because those above-ground obstacles are missing, predicted path loss tends to be lower (stronger predicted signal) than real measurements at higher frequencies and low receiver heights. In the UK Ofcom 30 m SRTM benchmark with a 1.5 m vehicle-roof receiver at 5850.00 MHz, pooled mean bias is -5.96 dB (15.17 dB RMSE), Merthyr Tydfil has -5.22 dB bias (17.00 dB RMSE), Scar Hill has -0.36 dB bias (10.62 dB RMSE), and flat Boston has -12.29 dB mean bias (16.97 dB RMSE), where 40.3% (403 of 1,000) of sampled links appear line-of-sight on bare earth. Roadside hedgerows, trees, farm buildings, and embankments absent from SRTM are the likely cause of that extra attenuation. Elevated mast or rooftop antennas clear much of the near-ground clutter seen at 1.5 m, but you should still treat bare-earth predictions at 5 GHz and above as optimistic when paths cross vegetation or buildings.
+Because those above-ground obstacles are missing, predicted path loss tends to be lower (stronger predicted signal) than real measurements at higher frequencies and low receiver heights. In the UK Ofcom 30 m SRTM benchmark with a 1.5 m vehicle-roof receiver at 5850.00 MHz, pooled mean bias is -5.96 dB (15.17 dB RMSE), Merthyr Tydfil has -5.22 dB bias (17.00 dB RMSE), Scar Hill has -0.36 dB bias (10.62 dB RMSE), and flat Boston has -12.29 dB mean bias (16.97 dB RMSE), where 40.3% (403 of 1,000) of sampled links appear line-of-sight on uncluttered SRTM. Roadside hedgerows, trees, farm buildings, and embankments absent from SRTM are the likely cause of that extra attenuation. Elevated mast or rooftop antennas clear much of the near-ground clutter seen at 1.5 m, but you should still treat uncluttered predictions at 3 GHz and above as optimistic when paths cross vegetation or buildings.
 
-### Missing atmospheric data and internal-only P.1812-8
+### Missing atmospheric data
 
-When `itur` is not installed (and no `rain_rate_mm_hr` is supplied), `gas_loss_db`, `rain_loss_001_db`, and `p_rain` are `None` (`NaN` in batch outputs) and `availability_pct` reflects multipath only. Install `giga-spatial[rf]` whenever you model links at 10 GHz or above or in high-rain climates. Finally, `gigaspatial/processing/rf/p1812.py` stays internal for now; point-to-point callers should use `LinkBudgetAnalyzer` and `LOSAnalyzer`.
+When `itur` is not installed (and no `rain_rate_mm_hr` is supplied), `gas_loss_db`, `rain_loss_001_db`, and `p_rain` are `None` (`NaN` in batch outputs) and `availability_pct` reflects multipath only. Install `giga-spatial[rf]` whenever you model links at 10 GHz or above or in high-rain climates.
 
 ## Where to go next
 
 - **API signatures and configs:** [RF link analysis API](../api/rf.md) and [Elevation and line-of-sight analysis](../api/processing.md#elevation-and-line-of-sight-analysis).
 - **Network integration:** [Connection planning](../api/network.md#connection-planning) for wiring `as_bridge_filter` into `ConnectionPlanner`.
-- **Architecture and benchmarks:** [ADR 0015](../adr/0015-rf-link-analysis-architecture.md) and [benchmarks/rf_p1812/results.md](https://github.com/unicef/giga-spatial/blob/main/benchmarks/rf_p1812/results.md).
+- **Architecture and benchmarks:** [ADR 0015](../adr/0015-rf-link-analysis-architecture.md), [ADR 0016](../adr/0016-rf-p1812-clutter-and-viewshed.md), and [benchmarks/rf_p1812/results.md](https://github.com/unicef/giga-spatial/blob/main/benchmarks/rf_p1812/results.md).

@@ -1,4 +1,4 @@
-"""Internal single-profile ITU-R P.1812-8 propagation model in pure NumPy.
+"""Single-profile ITU-R P.1812-8 propagation model in pure NumPy.
 
 Implements point-to-area path-specific basic transmission loss and field
 strength over 30 MHz to 6000 MHz (Recommendation ITU-R P.1812-8), including
@@ -33,7 +33,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Literal, Optional, Tuple
+from typing import Any, Literal, Optional, Tuple
+import warnings
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -58,6 +59,8 @@ _P2001_LIGHT_FACTOR: float = 0.2998  # Wavelength lam = 0.2998 / f_ghz (ITU-R P.
 _DEFAULT_N0: float = 325.0
 _MIN_FREQUENCY_MHZ: float = 30.0
 _MAX_FREQUENCY_MHZ: float = 6000.0
+_CLUTTER_WARNING_FREQUENCY_MHZ: float = 3000.0
+_MIN_RECOMMENDED_DISTANCE_KM: float = 0.25
 _MIN_HEIGHT_M: float = 1.0
 _MAX_HEIGHT_M: float = 3000.0
 _MIN_TIME_PCT: float = 1.0
@@ -102,6 +105,10 @@ class P1812Result:
     diffraction_loss_db : float
         Diffraction loss ``Ldp`` not exceeded for ``time_pct``% of time for
         the selected polarization (dB).
+    ld50_db : float
+        Median (50% time) diffraction loss ``Ld50`` for the selected
+        polarization (dB). Equals ``diffraction_loss_db`` when
+        ``time_pct == 50.0``.
     ducting_loss_db : float
         Anomalous propagation (ducting / layer reflection) basic transmission
         loss ``Lba`` (dB).
@@ -124,6 +131,7 @@ class P1812Result:
     field_strength_dbuv_m: float
     free_space_loss_db: float
     diffraction_loss_db: float
+    ld50_db: float
     ducting_loss_db: float
     troposcatter_loss_db: float
     path_type: P1812PathType
@@ -173,7 +181,9 @@ class _ValidatedInputs:
     zone: Optional[NDArray[np.int8]]
     tx_height_m: float
     rx_height_m: float
+    frequency_mhz: float
     f_ghz: float
+    clutter_provided: bool
     tx_lat: float
     tx_lon: float
     rx_lat: float
@@ -236,20 +246,21 @@ def _validate_inputs(
     tx_lon: float,
     rx_lat: float,
     rx_lon: float,
-    time_pct: float,
-    location_pct: float,
-    sigma_location_db: float,
-    polarization: P1812Polarization,
-    clutter_heights_m: Optional[ArrayLike],
-    zone: Optional[ArrayLike],
-    dct_km: float,
-    dcr_km: float,
-    dn: Optional[float],
-    n0: Optional[float],
-    tx_power_kw: float,
-    tx_gain_dbi: float,
-    rx_gain_dbi: float,
-    flag4: bool,
+    *,
+    time_pct: float = 50.0,
+    location_pct: float = 50.0,
+    sigma_location_db: float = 0.0,
+    polarization: P1812Polarization = "V",
+    clutter_heights_m: Optional[ArrayLike] = None,
+    zone: Optional[ArrayLike] = None,
+    dct_km: float = 500.0,
+    dcr_km: float = 500.0,
+    dn: Optional[float] = None,
+    n0: Optional[float] = None,
+    tx_power_kw: float = 1.0,
+    tx_gain_dbi: float = 0.0,
+    rx_gain_dbi: float = 0.0,
+    flag4: bool = False,
 ) -> _ValidatedInputs:
     """Strictly validate all ITU-R P.1812-8 inputs and apply bare-earth defaults."""
     try:
@@ -387,7 +398,9 @@ def _validate_inputs(
         zone=zone_arr,
         tx_height_m=tx_h,
         rx_height_m=rx_h,
+        frequency_mhz=freq_mhz,
         f_ghz=freq_mhz / 1000.0,
+        clutter_provided=clutter_heights_m is not None,
         tx_lat=tx_lat_val,
         tx_lon=tx_lon_val,
         rx_lat=rx_lat_val,
@@ -1126,125 +1139,12 @@ def _combine_power_losses(loss_a: float, loss_b: float) -> float:
     return m - 5.0 * math.log10(1.0 + 10.0 ** (-0.2 * abs(loss_a - loss_b)))
 
 
-def p1812_path_loss(
-    distances_km: ArrayLike,
-    elevations_m: ArrayLike,
-    tx_height_m: float,
-    rx_height_m: float,
-    frequency_mhz: float,
-    tx_lat: float,
-    tx_lon: float,
-    rx_lat: float,
-    rx_lon: float,
+def _evaluate_p1812(
+    inp: _ValidatedInputs,
     *,
-    time_pct: float = 50.0,
-    location_pct: float = 50.0,
-    sigma_location_db: float = 0.0,
-    polarization: P1812Polarization = "V",
-    clutter_heights_m: Optional[ArrayLike] = None,
-    zone: Optional[ArrayLike] = None,
-    dct_km: float = 500.0,
-    dcr_km: float = 500.0,
-    dn: Optional[float] = None,
-    n0: Optional[float] = None,
-    tx_power_kw: float = 1.0,
-    tx_gain_dbi: float = 0.0,
-    rx_gain_dbi: float = 0.0,
-    flag4: bool = False,
-) -> P1812Result:
-    """Compute ITU-R P.1812-8 basic transmission loss and field strength for one profile.
-
-    Parameters
-    ----------
-    distances_km : array-like
-        1D strictly increasing cumulative distances from TX in km, starting at
-        ``0.0`` with length ``>= 5``.
-    elevations_m : array-like
-        1D bare-earth terrain elevations AMSL in meters, matching
-        ``distances_km``.
-    tx_height_m : float
-        TX antenna center height above ground level (m), within ``[1, 3000]``.
-    rx_height_m : float
-        RX antenna center height above ground level (m), within ``[1, 3000]``.
-    frequency_mhz : float
-        Carrier frequency in MHz, within ``[30, 6000]``.
-    tx_lat, tx_lon : float
-        TX WGS84 coordinates in decimal degrees (``lat`` in ``[-80, 80]``,
-        ``lon`` in ``[-180, 180]``).
-    rx_lat, rx_lon : float
-        RX WGS84 coordinates in decimal degrees (``lat`` in ``[-80, 80]``,
-        ``lon`` in ``[-180, 180]``).
-    time_pct : float, default=50.0
-        Time percentage not exceeded (%), within ``[1, 50]``.
-    location_pct : float, default=50.0
-        Location percentage not exceeded (%), within ``(0, 100)``.
-    sigma_location_db : float, default=0.0
-        Location variability standard deviation in dB (``>= 0``).
-    polarization : {"H", "V"}, default="V"
-        Signal polarization.
-    clutter_heights_m : array-like, optional
-        1D non-negative representative clutter heights (m) matching
-        ``distances_km``. Defaults to bare-earth zeros.
-    zone : array-like, optional
-        1D radio-climatic zone codes matching ``distances_km`` with values in
-        ``{1, 3, 4}`` (1=sea, 3=coastal land, 4=inland). Defaults to all-inland
-        (``4``).
-    dct_km, dcr_km : float, default=500.0
-        Land distances from TX and RX to the coast (km, ``>= 0``). Each is
-        automatically set to ``0.0`` if the corresponding endpoint has
-        ``zone == 1``.
-    dn : float, optional
-        Positive 1 km median vertical refractivity lapse rate ``DN``
-        (N-units/km, within ``(0, 157)``). When omitted, resolves via optional
-        ``itur.models.itu453.DN1(mid_lat, mid_lon, 50)`` (negated) or
-        climate-zone fallback.
-    n0 : float, optional
-        Sea-level surface refractivity ``N0`` (N-units). Defaults to ``325.0``.
-    tx_power_kw : float, default=1.0
-        Transmitter power in kW (``> 0``) used to scale ``field_strength_dbuv_m``.
-    tx_gain_dbi, rx_gain_dbi : float, default=0.0
-        TX and RX antenna gains (dBi) applied to ``field_strength_dbuv_m``.
-    flag4 : bool, default=False
-        If ``True``, use Attachment 4 analytical smooth-Earth Bullington method.
-
-    Returns
-    -------
-    P1812Result
-        Frozen dataclass containing basic transmission loss, scaled field
-        strength, mechanism losses, path type, and resolved ``DN`` / ``N0``
-        provenance.
-
-    Raises
-    ------
-    ValueError
-        If any input is non-finite or outside the valid ITU-R P.1812-8 domain.
-    """
-    inp = _validate_inputs(
-        distances_km=distances_km,
-        elevations_m=elevations_m,
-        tx_height_m=tx_height_m,
-        rx_height_m=rx_height_m,
-        frequency_mhz=frequency_mhz,
-        tx_lat=tx_lat,
-        tx_lon=tx_lon,
-        rx_lat=rx_lat,
-        rx_lon=rx_lon,
-        time_pct=time_pct,
-        location_pct=location_pct,
-        sigma_location_db=sigma_location_db,
-        polarization=polarization,
-        clutter_heights_m=clutter_heights_m,
-        zone=zone,
-        dct_km=dct_km,
-        dcr_km=dcr_km,
-        dn=dn,
-        n0=n0,
-        tx_power_kw=tx_power_kw,
-        tx_gain_dbi=tx_gain_dbi,
-        rx_gain_dbi=rx_gain_dbi,
-        flag4=flag4,
-    )
-
+    collect_intermediates: bool = False,
+) -> Tuple[P1812Result, Optional[dict[str, float]]]:
+    """Run ITU-R P.1812-8 propagation equations on validated inputs."""
     dtot = float(inp.d[-1])
     mid_lat, mid_lon = _great_circle_midpoint(
         inp.tx_lat, inp.tx_lon, inp.rx_lat, inp.rx_lon, 0.5 * dtot
@@ -1304,11 +1204,12 @@ def p1812_path_loss(
         + inp.rx_gain_dbi
     )  # Eq. (70) scaled by Ptx, Gtx, Grx
 
-    return P1812Result(
+    result = P1812Result(
         basic_transmission_loss_db=float(lb),
         field_strength_dbuv_m=float(ep),
         free_space_loss_db=float(l_bfs),
         diffraction_loss_db=float(l_dp),
+        ld50_db=float(l_d50),
         ducting_loss_db=float(l_ba),
         troposcatter_loss_db=float(l_bs),
         path_type=geom.path_type,
@@ -1317,3 +1218,207 @@ def p1812_path_loss(
         dn_source=dn_source,
         n0_source=n0_source,
     )
+
+    intermediates: Optional[dict[str, float]] = None
+    if collect_intermediates:
+        intermediates = {
+            "Lb": float(lb),
+            "Ep": float(ep),
+            "Lbfs": float(l_bfs),
+            "Lb0p": float(l_b0p),
+            "Ld50": float(l_d50),
+            "Lbd": float(l_bd),
+            "Lbam": float(l_bam),
+            "dlt": float(geom.dlt),
+            "dlr": float(geom.dlr),
+            "theta_t": float(geom.theta_t),
+            "theta_r": float(geom.theta_r),
+            "hm": float(geom.hm),
+            "dtm": float(dtm),
+            "dlm": float(dlm),
+            "omega": float(omega),
+            "b0": float(b0),
+        }
+
+    return result, intermediates
+
+
+def _p1812_with_intermediates(
+    *args: Any,
+    **kwargs: Any,
+) -> Tuple[P1812Result, dict[str, float]]:
+    """Evaluate ITU-R P.1812-8 and return both ``P1812Result`` and intermediates.
+
+    Private helper for white-box parity tests against upstream ``Py1812``.
+    Accepts the same arguments as :func:`p1812_path_loss`.
+    """
+    inp = _validate_inputs(*args, **kwargs)
+    result, intermediates = _evaluate_p1812(inp, collect_intermediates=True)
+    assert intermediates is not None
+    return result, intermediates
+
+
+def p1812_path_loss(
+    distances_km: ArrayLike,
+    elevations_m: ArrayLike,
+    tx_height_m: float,
+    rx_height_m: float,
+    frequency_mhz: float,
+    tx_lat: float,
+    tx_lon: float,
+    rx_lat: float,
+    rx_lon: float,
+    *,
+    time_pct: float = 50.0,
+    location_pct: float = 50.0,
+    sigma_location_db: float = 0.0,
+    polarization: P1812Polarization = "V",
+    clutter_heights_m: Optional[ArrayLike] = None,
+    zone: Optional[ArrayLike] = None,
+    dct_km: float = 500.0,
+    dcr_km: float = 500.0,
+    dn: Optional[float] = None,
+    n0: Optional[float] = None,
+    tx_power_kw: float = 1.0,
+    tx_gain_dbi: float = 0.0,
+    rx_gain_dbi: float = 0.0,
+    flag4: bool = False,
+) -> P1812Result:
+    """Compute ITU-R P.1812-8 basic transmission loss and field strength for one profile.
+
+    Parameters
+    ----------
+    distances_km : array-like
+        1D strictly increasing cumulative distances from TX in km, starting at
+        ``0.0`` with length ``>= 5``. Paths shorter than ``0.25`` km emit a
+        ``UserWarning`` because ITU-R P.1812-8 Table 1 specifies a 0.25 km
+        lower bound.
+    elevations_m : array-like
+        1D bare-earth terrain elevations AMSL in meters, matching
+        ``distances_km``.
+    tx_height_m : float
+        TX antenna center height above ground level (m), within ``[1, 3000]``.
+    rx_height_m : float
+        RX antenna center height above ground level (m), within ``[1, 3000]``.
+    frequency_mhz : float
+        Carrier frequency in MHz, within ``[30, 6000]``.
+    tx_lat, tx_lon : float
+        TX WGS84 coordinates in decimal degrees (``lat`` in ``[-80, 80]``,
+        ``lon`` in ``[-180, 180]``).
+    rx_lat, rx_lon : float
+        RX WGS84 coordinates in decimal degrees (``lat`` in ``[-80, 80]``,
+        ``lon`` in ``[-180, 180]``).
+    time_pct : float, default=50.0
+        Time percentage not exceeded (%), within ``[1, 50]``.
+    location_pct : float, default=50.0
+        Location percentage not exceeded (%), within ``(0, 100)``. Accepts the
+        open interval ``(0, 100)``, wider than ITU-R P.1812-8 Table 1's 1% to
+        99% range, matching upstream ``Py1812``.
+    sigma_location_db : float, default=0.0
+        Location variability standard deviation in dB (``>= 0``).
+    polarization : {"H", "V"}, default="V"
+        Signal polarization.
+    clutter_heights_m : array-like, optional
+        1D non-negative representative clutter heights (m) matching
+        ``distances_km``. Added to interior points only (indices ``1`` through
+        ``n - 2``); endpoints ``0`` and ``-1`` stay at bare terrain per
+        ITU-R P.1812-8 Section 3.2.1. Defaults to ``None`` (no added clutter).
+        When ``frequency_mhz >= 3000.0`` and ``clutter_heights_m is None``, a
+        ``UserWarning`` is emitted; pass an explicit array (including zeros) to
+        silence it.
+    zone : array-like, optional
+        1D radio-climatic zone codes matching ``distances_km`` with values in
+        ``{1, 3, 4}`` (1=sea, 3=coastal land, 4=inland). Defaults to ``None``,
+        which treats the entire path as inland (``4``) with
+        ``dct_km = dcr_km = 500.0`` km. Per ITU-R P.1812-8 Section 3.3, that
+        inland assumption does not model coastal or over-sea ducting; pass
+        explicit ``zone``, ``dct_km``, and ``dcr_km`` for coastal or maritime
+        paths.
+    dct_km, dcr_km : float, default=500.0
+        Land distances from TX and RX to the coast (km, ``>= 0``). Each is
+        automatically set to ``0.0`` if the corresponding endpoint has
+        ``zone == 1``.
+    dn : float, optional
+        Positive 1 km median vertical refractivity lapse rate ``DN``
+        (N-units/km, within ``(0, 157)``). When omitted, resolves via optional
+        ``itur.models.itu453.DN1(mid_lat, mid_lon, 50)`` (negated) or
+        climate-zone fallback.
+    n0 : float, optional
+        Sea-level surface refractivity ``N0`` (N-units). Defaults to ``325.0``.
+    tx_power_kw : float, default=1.0
+        Transmitter power in kW (``> 0``) used to scale ``field_strength_dbuv_m``.
+    tx_gain_dbi, rx_gain_dbi : float, default=0.0
+        TX and RX antenna gains (dBi) applied to ``field_strength_dbuv_m``.
+    flag4 : bool, default=False
+        If ``True``, use Attachment 4 analytical smooth-Earth Bullington method.
+
+    Returns
+    -------
+    P1812Result
+        Frozen dataclass containing basic transmission loss, scaled field
+        strength, mechanism losses (including median diffraction ``ld50_db``),
+        path type, and resolved ``DN`` / ``N0`` provenance.
+
+    Raises
+    ------
+    ValueError
+        If any input is non-finite or outside the valid ITU-R P.1812-8 domain.
+
+    Warns
+    -----
+    UserWarning
+        Emitted when ``frequency_mhz >= 3000.0`` and
+        ``clutter_heights_m is None`` (a GigaSpatial heuristic reflecting
+        uncluttered-terrain under-prediction above 3 GHz, not an ITU-R P.1812-8
+        rule; silenced by passing any explicit ``clutter_heights_m`` array
+        including zeros), and when ``distances_km[-1] < 0.25`` km (below ITU-R
+        P.1812-8 Table 1's lower path-length bound).
+    """
+    inp = _validate_inputs(
+        distances_km=distances_km,
+        elevations_m=elevations_m,
+        tx_height_m=tx_height_m,
+        rx_height_m=rx_height_m,
+        frequency_mhz=frequency_mhz,
+        tx_lat=tx_lat,
+        tx_lon=tx_lon,
+        rx_lat=rx_lat,
+        rx_lon=rx_lon,
+        time_pct=time_pct,
+        location_pct=location_pct,
+        sigma_location_db=sigma_location_db,
+        polarization=polarization,
+        clutter_heights_m=clutter_heights_m,
+        zone=zone,
+        dct_km=dct_km,
+        dcr_km=dcr_km,
+        dn=dn,
+        n0=n0,
+        tx_power_kw=tx_power_kw,
+        tx_gain_dbi=tx_gain_dbi,
+        rx_gain_dbi=rx_gain_dbi,
+        flag4=flag4,
+    )
+
+    if inp.frequency_mhz >= _CLUTTER_WARNING_FREQUENCY_MHZ and not inp.clutter_provided:
+        warnings.warn(
+            f"p1812_path_loss called at {inp.frequency_mhz:g} MHz without "
+            "clutter_heights_m. Omitting clutter at >= 3000 MHz under-predicts "
+            "path loss on uncluttered elevation profiles (a GigaSpatial heuristic, "
+            "not an ITU-R P.1812-8 rule). Pass an explicit clutter_heights_m array "
+            "(including zeros) to silence this warning.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    dtot = float(inp.d[-1])
+    if dtot < _MIN_RECOMMENDED_DISTANCE_KM:
+        warnings.warn(
+            f"Path length {dtot:.4g} km is shorter than 0.25 km, the lower bound "
+            "of Recommendation ITU-R P.1812-8 Table 1.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    result, _ = _evaluate_p1812(inp, collect_intermediates=False)
+    return result
