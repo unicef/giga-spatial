@@ -133,7 +133,9 @@ print(result.summary())
 
 ## Validating the next layer: ITU-R P.1812-8
 
-GigaSpatial includes a pure-NumPy implementation of Recommendation ITU-R P.1812-8 (30 MHz to 6000 MHz, 1% to 50% time percentage), exported lazily as `p1812_path_loss` and `P1812Result` from `gigaspatial.processing.rf`. See the [RF API reference](../api/rf.md#itu-r-p1812-8-path-loss) for signatures, parameter bounds, defaults, and warnings.
+GigaSpatial includes a pure-NumPy implementation of Recommendation ITU-R P.1812-8 (30 MHz to 6000 MHz, 1% to 50% time percentage). You can call `p1812_path_loss` directly from `gigaspatial.processing.rf` or select `propagation_model="p1812"` in `LinkBudgetAnalyzer`.
+
+Under `"p1812"`, `LinkBudgetAnalyzer` adds optional ITU-R P.676 gaseous absorption onto `p1812.basic_transmission_loss_db` (since P.1812 omits gas loss) and attaches the frozen `P1812Result` as `LinkBudgetResult.p1812_result`. P.530 multipath and rain outage accounting stay unchanged, and offline profiles can supply an optional `clutter_height_m` column. A `"clear"` verdict requires median diffraction `p1812.ld50_db <= 0.5` dB regardless of `p1812_time_pct`, and values of `p1812_time_pct < 50.0` model enhanced signal levels (ducting or interference) rather than fade margin. See the [RF API reference](../api/rf.md#itu-r-p1812-8-path-loss) for signatures, parameter bounds, defaults, and warnings.
 
 ### Numerical parity and single-core speed
 

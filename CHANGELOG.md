@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **ITU-R P.1812-8 integration in `LinkBudgetAnalyzer` and batch `on_error` (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/_batch.py`, `docs/api/rf.md`, `docs/concepts/rf-link-analysis.md`)**
+    -   Added `propagation_model` (`"itu_p526"` default, `"p1812"`), `p1812_time_pct` (default `50.0`), `p1812_location_pct` (default `50.0`), and `p1812_sigma_location_db` (default `0.0`) to `LinkBudgetConfig`, rejecting non-default `p1812_*` values under `"itu_p526"` and `diffraction="knife_edge"` under `"p1812"` with `ValueError`.
+    -   Wired `"p1812"` through `analyze_profile`, `analyze`, `analyze_pairs`, `analyze_point_sets`, and `as_bridge_filter` with strict `ValueError` domain checks (`frequency_mhz` in `[30.0, 6000.0]`, linear `"H"` or `"V"` polarization, `tx_height_m` and `rx_height_m` in `[1.0, 3000.0]`) and no fallback to P.526.
+    -   Under `"p1812"`, set `path_loss_db = p1812.basic_transmission_loss_db + (gas_loss_db or 0.0)`, attached `p1812_result` on `LinkBudgetResult` (`None` under `"itu_p526"`), kept P.530 multipath and rain availability accounting intact, and required `p1812.ld50_db <= 0.5` dB for `"clear"` regardless of `p1812_time_pct`.
+    -   Added optional `clutter_height_m` column support in `analyze_profile`, one deduplicated `UserWarning` per link at `>= 3000.0` MHz when clutter is absent, and `zone_source`, `dct_km`, `dcr_km`, `clutter_source`, and `clutter_skipped` metadata next to `dn_source`.
+    -   Added `on_error: Literal["raise", "row"] = "raise"` to `analyze_pairs` and `analyze_point_sets`, preserving the default batch schema and `"clear"`, `"marginal"`, `"blocked"` statuses under `"raise"`, converting per-profile `ValueError`s into `status="error"` rows with `error` text and `NaN` numeric metrics under `"row"`, and raising `ValueError` in `as_bridge_filter` if any error rows exist.
+
 -   **Public ITU-R P.1812-8 API and domain warnings (`gigaspatial/processing/rf/__init__.py`, `gigaspatial/processing/rf/p1812.py`, `docs/api/rf.md`)**
     -   Exported `p1812_path_loss` and `P1812Result` lazily from `gigaspatial.processing.rf` (with no top-level `gigaspatial` re-export and no eager import of `p1812`, `itur`, or `gigaspatial.processing.elevation`), and added median diffraction loss `ld50_db` to `P1812Result`.
     -   Emitted a `UserWarning` from `p1812_path_loss` when `frequency_mhz >= 3000.0` and `clutter_heights_m is None` (a GigaSpatial heuristic, silent on any explicit `clutter_heights_m` array including zeros) and when path length is shorter than `0.25` km (ITU-R P.1812-8 Table 1 lower bound).
