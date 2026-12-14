@@ -33,13 +33,13 @@ Requires Python >= 3.11 with core dependencies from `pyproject.toml` (NumPy, Sci
 
 The accuracy benchmark evaluates 3 rural UK sites (Boston, Merthyr Tydfil, Scar Hill) at 915.95 MHz and 5850.00 MHz from Ofcom's **"UK radiowave propagation measurement data for frequencies below 6 GHz"** (published 2 August 2019 under the UK Open Government Licence):
 
-- Portal URL: `https://www.ofcom.org.uk/research-and-data/data/opendata`
+- Portal URL: `https://www.ofcom.org.uk/about-ofcom/our-research/opendata`
 
 Note: `www.ofcom.org.uk` currently enforces a Cloudflare anti-bot challenge (`HTTP 403`, `cf-mitigated: challenge`) for automated HTTP clients. When `--download` encounters a Cloudflare 403, it exits cleanly with fallback instructions rather than failing silently.
 
 ### Manual download (recommended)
 
-1. Open `https://www.ofcom.org.uk/research-and-data/data/opendata` in a browser and locate **"UK radiowave propagation measurement data for frequencies below 6 GHz"**.
+1. Open `https://www.ofcom.org.uk/about-ofcom/our-research/opendata` in a browser and locate **"UK radiowave propagation measurement data for frequencies below 6 GHz"**.
 2. Download the 6 rural CSVs (and optionally the technical guide `sub-6ghz-propagation-measurement-data.pdf`):
    - `boston915.csv` (Boston, 915.95 MHz, flat terrain)
    - `boston5850.csv` (Boston, 5850.00 MHz, flat terrain)

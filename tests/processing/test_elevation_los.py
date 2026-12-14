@@ -273,6 +273,36 @@ def test_los_analyzer_itu_r_p453_uses_profile_midpoint_not_endpoints(
     assert temp_res.k_factor_min == pytest.approx(0.6)
 
 
+def test_los_analyzer_itu_r_p453_negates_negative_itur_dn1(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gigaspatial.processing.elevation import refractivity
+
+    fake_itur = SimpleNamespace(
+        models=SimpleNamespace(
+            itu453=SimpleNamespace(
+                DN1=lambda lat, lon, p=50: SimpleNamespace(value=-37.6)
+            )
+        )
+    )
+    monkeypatch.setattr(refractivity, "_HAS_ITUR", True)
+    monkeypatch.setattr(refractivity, "itur", fake_itur)
+
+    analyzer = LOSAnalyzer(srtm_directory=tmp_path, k_factors="itu-r-p453")
+    profile = _make_flat_profile(
+        total_distance_km=10.0,
+        start_lat=52.98,
+        end_lat=52.98,
+        start_lon=-0.02,
+        end_lon=0.10,
+    )
+    result = analyzer.analyze_profile(profile, tx_height_m=30.0, rx_height_m=30.0)
+
+    # ΔN₁ = +37.6 N-units/km -> k_median = 1 / (1 - 6371 * 37.6e-6) = 1.31501016...
+    assert result.k_factor_median == pytest.approx(1.31501016, rel=1e-6)
+    assert result.k_factor_min == pytest.approx(0.8)
+
+
 def _make_peaked_profile(
     peak_elevation_m: float,
     total_distance_km: float = 10.0,

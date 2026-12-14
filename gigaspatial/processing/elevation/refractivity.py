@@ -260,8 +260,10 @@ def _get_k_factor_itur(lat: float, lon: float) -> float:
             "Install it using: pip install 'giga-spatial[elevation]'"
         )
 
-    # p=50 -> median value
+    # p=50 -> median value; itur returns dN/dh (negative N-units/km), whereas
+    # k_factor_from_dn1 expects the positive 1 km lapse rate ΔN₁ = -dN/dh.
     dn1_quantity = itur.models.itu453.DN1(lat, lon, p=50)
-    dn1_value = float(dn1_quantity.value)
+    dn1_gradient = float(getattr(dn1_quantity, "value", dn1_quantity))
+    dn1_lapse_rate = -dn1_gradient
 
-    return k_factor_from_dn1(dn1_value)
+    return k_factor_from_dn1(dn1_lapse_rate)
