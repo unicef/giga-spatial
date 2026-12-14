@@ -1,17 +1,19 @@
 # RF link analysis
 
-`gigaspatial.processing.rf` provides point-to-point radio propagation models and link-budget analysis. Pure-NumPy ITU-R P.525, P.526-15, P.838, and P.530 models run offline with no extra dependencies. Optional ITU-R P.676 gaseous attenuation, P.837 rainfall rate, and P.453 1% refractivity gradient lookups use `itur` via `pip install "giga-spatial[rf]"`.
+`gigaspatial.processing.rf` provides point-to-point radio propagation models and link-budget analysis. Pure-NumPy ITU-R P.525, P.526-15, P.838, P.530, and P.1812-8 models run offline with no extra dependencies. Optional ITU-R P.676 gaseous attenuation, P.837 rainfall rate, and P.453 refractivity gradient lookups use `itur` via `pip install "giga-spatial[rf]"`.
 
-All public functions, configs, and results standardize on `frequency_mhz`. The subpackage loads lazily and is not re-exported from top-level `gigaspatial`. See [RF link analysis concepts](../concepts/rf-link-analysis.md) for how the models work and how they were validated, [ADR 0015](../adr/0015-rf-link-analysis-architecture.md) for the architecture, and [Processing](processing.md#elevation-and-line-of-sight-analysis) for `LOSAnalyzer` and `SRTMManager`.
+All public functions, configs, and results standardize on `frequency_mhz`. The subpackage loads lazily and is not re-exported from top-level `gigaspatial`. See [RF link analysis concepts](../concepts/rf-link-analysis.md) for how the models work and how they were validated, [ADR 0015](../adr/0015-rf-link-analysis-architecture.md) and [ADR 0016](../adr/0016-rf-p1812-clutter-and-viewshed.md) for the architecture, and [Processing](processing.md#elevation-and-line-of-sight-analysis) for `LOSAnalyzer` and `SRTMManager`.
 
 ```python
 from gigaspatial.processing.rf import (
     LinkBudgetAnalyzer,
     LinkBudgetConfig,
     LinkBudgetResult,
+    P1812Result,
     RadioConfig,
     delta_bullington_diffraction,
     free_space_path_loss,
+    p1812_path_loss,
 )
 ```
 
@@ -86,6 +88,42 @@ Pure-NumPy ITU-R P.525 free-space path loss, P.526-15 diffraction, P.838 specifi
 ::: gigaspatial.processing.rf.multipath.multipath_outage_probability
     options:
       show_source: false
+
+## ITU-R P.1812-8 path loss
+
+`p1812_path_loss` evaluates Recommendation ITU-R P.1812-8 path-specific basic transmission loss and field strength on 1D NumPy arrays and returns a frozen `P1812Result` (including median diffraction loss `ld50_db`).
+
+### Parameter bounds
+
+- `distances_km`: strictly increasing 1D array starting at `0.0` with at least 5 points.
+- `frequency_mhz`: `[30.0, 6000.0]` MHz.
+- `tx_height_m`, `rx_height_m`: `[1.0, 3000.0]` m AGL.
+- `tx_lat`, `rx_lat`: `[-80.0, 80.0]` degrees; `tx_lon`, `rx_lon`: `[-180.0, 180.0]` degrees.
+- `time_pct`: `[1.0, 50.0]` %.
+- `location_pct`: `(0.0, 100.0)` % open interval. This extends Recommendation ITU-R P.1812-8 Table 1's 1% to 99% range to match upstream `Py1812`.
+- `sigma_location_db`: `>= 0.0` dB.
+- `polarization`: `"H"` or `"V"`.
+- `dn`: `(0.0, 157.0)` N-units/km when given explicitly.
+
+### Defaults and caveats
+
+- `zone=None` treats every sample as inland (`4`) with `dct_km = 500.0` km and `dcr_km = 500.0` km. Under ITU-R P.1812-8 Section 3.3, that inland default does not capture coastal or over-sea ducting; pass explicit `zone` (`1` sea, `3` coastal land, `4` inland), `dct_km`, and `dcr_km` for coastal or maritime links. Any endpoint with `zone == 1` sets its coastal distance to `0.0` km automatically.
+- `clutter_heights_m=None` adds no clutter. When supplied, representative clutter heights apply to interior samples `1` through `n - 2` only; endpoints `0` and `-1` remain at bare terrain per ITU-R P.1812-8 Section 3.2.1.
+- `dn=None` resolves at the great-circle path midpoint via optional `itur` ITU-R P.453 `DN1(mid_lat, mid_lon, 50)` (negated) or a climate-zone median fallback (`27` to `55` N-units/km). `n0=None` defaults to `325.0` N-units. No ITU digital map files are bundled.
+
+### Warnings
+
+- Calling `p1812_path_loss` with `frequency_mhz >= 3000.0` and `clutter_heights_m=None` emits a `UserWarning`. This 3 GHz threshold is a GigaSpatial heuristic based on Step 2a UK Ofcom uncluttered-SRTM validation, not an ITU-R P.1812-8 rule. Calls below `3000.0` MHz and calls passing any explicit `clutter_heights_m` array (including zeros) stay silent.
+- Calling `p1812_path_loss` with `distances_km[-1] < 0.25` km emits a `UserWarning` because Recommendation ITU-R P.1812-8 Table 1 sets 0.25 km as the lower path-length bound.
+
+::: gigaspatial.processing.rf.p1812.p1812_path_loss
+    options:
+      show_source: false
+
+::: gigaspatial.processing.rf.p1812.P1812Result
+    options:
+      show_source: false
+      members: false
 
 ## Atmospheric lookups
 

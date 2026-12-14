@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **Public ITU-R P.1812-8 API and domain warnings (`gigaspatial/processing/rf/__init__.py`, `gigaspatial/processing/rf/p1812.py`, `docs/api/rf.md`)**
+    -   Exported `p1812_path_loss` and `P1812Result` lazily from `gigaspatial.processing.rf` (with no top-level `gigaspatial` re-export and no eager import of `p1812`, `itur`, or `gigaspatial.processing.elevation`), and added median diffraction loss `ld50_db` to `P1812Result`.
+    -   Emitted a `UserWarning` from `p1812_path_loss` when `frequency_mhz >= 3000.0` and `clutter_heights_m is None` (a GigaSpatial heuristic, silent on any explicit `clutter_heights_m` array including zeros) and when path length is shorter than `0.25` km (ITU-R P.1812-8 Table 1 lower bound).
+    -   Tightened the 63-case ITU-R SG3 validation gate to `1e-6` dB (with a `_P2001_LIGHT_FACTOR = 0.3` regression check and SG3 fixture haversine check), added 6 golden cases with intermediate checks plus unequal-zone, boundary-horizon, and polar (`|lat| > 70`) parity tests pinned to upstream `eeveetza/Py1812` (`6c9061dd`, after the Issue #9 `beta0` fix `3dd9d6f9`), and documented the public P.1812 API in `docs/api/rf.md`.
+
 -   **ETH Global Canopy Height handler (`gigaspatial/handlers/eth_canopy_height.py`)**
     -   Added `ETHCanopyHeightHandler` with its config, downloader and reader, for the ETH Global Canopy Height 2020 map at 10 m (Lang et al. 2023), downloaded anonymously from ETH's libdrive share. A geometry or a country resolves to the 3x3 degree land tiles listed in the publisher's mosaic VRT, and `load_data` returns a `TifProcessor` per tile. `layer="sd"` loads the standard deviation layer instead of canopy height.
     -   Values are whole metres in `uint8`. 255 stays raster nodata. It covers built-up areas, snow and ice, permanent water, and pixels without a WorldCover 2020 class.

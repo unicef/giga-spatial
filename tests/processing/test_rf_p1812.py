@@ -8,6 +8,7 @@ import csv
 from dataclasses import FrozenInstanceError, dataclass
 import importlib
 import io
+import math
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -22,7 +23,8 @@ import zipfile
 import numpy as np
 import pytest
 
-from gigaspatial.processing.rf.p1812 import P1812Result, p1812_path_loss
+from gigaspatial.processing.rf import P1812Result, p1812_path_loss
+from gigaspatial.processing.rf import p1812 as p1812_mod
 
 
 def _flat_profile(distance_km: float = 10.0, n: int = 101, elev_m: float = 50.0):
@@ -112,6 +114,7 @@ class TestP1812CoreAndDefaults:
             "field_strength_dbuv_m",
             "free_space_loss_db",
             "diffraction_loss_db",
+            "ld50_db",
             "ducting_loss_db",
             "troposcatter_loss_db",
             "dn",
@@ -154,6 +157,8 @@ class TestP1812CoreAndDefaults:
         assert res.basic_transmission_loss_db == pytest.approx(177.34577826, abs=1e-6)
         assert res.field_strength_dbuv_m == pytest.approx(47.62874653, abs=1e-6)
         assert res.diffraction_loss_db > 0.0
+        assert res.ld50_db > 0.0
+        assert res.ld50_db != pytest.approx(res.diffraction_loss_db, abs=1e-6)
         assert res.free_space_loss_db > 0.0
         assert res.ducting_loss_db > 0.0
         assert res.troposcatter_loss_db > 0.0
@@ -263,10 +268,11 @@ class TestP1812CoreAndDefaults:
         r_endpoints_only = np.zeros_like(d4)
         r_endpoints_only[0] = 25.0
         r_endpoints_only[-1] = 25.0
-        res_bare = p1812_path_loss(
-            d4, h4, 30.0, 12.0, 5850.0, 43.0, 5.0, 43.2, 5.1,
-            time_pct=20.0, zone=z4, dct_km=15.0, dcr_km=500.0, dn=50.0, n0=350.0,
-        )
+        with pytest.warns(UserWarning, match="clutter"):
+            res_bare = p1812_path_loss(
+                d4, h4, 30.0, 12.0, 5850.0, 43.0, 5.0, 43.2, 5.1,
+                time_pct=20.0, zone=z4, dct_km=15.0, dcr_km=500.0, dn=50.0, n0=350.0,
+            )
         res_end_clutter = p1812_path_loss(
             d4, h4, 30.0, 12.0, 5850.0, 43.0, 5.0, 43.2, 5.1,
             time_pct=20.0, clutter_heights_m=r_endpoints_only, zone=z4,
@@ -389,9 +395,11 @@ class TestP1812PhysicalInvariants:
 
         # Monotonic with carrier frequency across the P.1812 domain
         d, h = _flat_profile(distance_km=10.0, n=101, elev_m=50.0)
+        zeros = np.zeros_like(h)
         losses_by_freq = [
             p1812_path_loss(
-                d, h, 30.0, 10.0, freq_mhz, 52.0, 0.0, 52.1, 0.0, dn=40.0, n0=325.0
+                d, h, 30.0, 10.0, freq_mhz, 52.0, 0.0, 52.1, 0.0,
+                clutter_heights_m=zeros, dn=40.0, n0=325.0,
             ).basic_transmission_loss_db
             for freq_mhz in (100.0, 450.0, 900.0, 2400.0, 5850.0)
         ]
@@ -557,6 +565,89 @@ class TestP1812Validation:
 
 
 # ---------------------------------------------------------------------------
+# Domain Warnings (>= 3000 MHz Missing Clutter and < 0.25 km Short Paths)
+# ---------------------------------------------------------------------------
+
+
+class TestP1812Warnings:
+    @pytest.mark.parametrize("frequency_mhz", [3000.0, 3500.0, 5850.0, 6000.0])
+    def test_missing_clutter_at_or_above_3ghz_emits_user_warning(self, frequency_mhz):
+        d, h = _flat_profile(distance_km=5.0, n=51, elev_m=50.0)
+        with pytest.warns(UserWarning, match="clutter_heights_m"):
+            res = p1812_path_loss(
+                d, h, 20.0, 1.5, frequency_mhz, 52.98, -0.02, 53.02, 0.0,
+                dn=40.0, n0=325.0,
+            )
+        assert np.isfinite(res.basic_transmission_loss_db)
+
+    @pytest.mark.parametrize("frequency_mhz", [30.0, 915.95, 2400.0, 2999.99])
+    def test_missing_clutter_below_3ghz_is_silent(self, frequency_mhz):
+        d, h = _flat_profile(distance_km=5.0, n=51, elev_m=50.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            p1812_path_loss(
+                d, h, 20.0, 1.5, frequency_mhz, 52.98, -0.02, 53.02, 0.0,
+                dn=40.0, n0=325.0,
+            )
+        assert caught == []
+
+    @pytest.mark.parametrize("clutter_fill", [0.0, 10.0])
+    def test_explicit_clutter_including_zeros_at_or_above_3ghz_is_silent(
+        self, clutter_fill
+    ):
+        d, h = _flat_profile(distance_km=5.0, n=51, elev_m=50.0)
+        clutter = np.full_like(h, clutter_fill)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            p1812_path_loss(
+                d, h, 20.0, 1.5, 5850.0, 52.98, -0.02, 53.02, 0.0,
+                clutter_heights_m=clutter, dn=40.0, n0=325.0,
+            )
+        assert caught == []
+
+    def test_short_path_below_0_25_km_emits_user_warning_and_boundary_is_silent(self):
+        d_short, h_short = _flat_profile(distance_km=0.20, n=11, elev_m=50.0)
+        with pytest.warns(UserWarning, match="0.25 km"):
+            res_short = p1812_path_loss(
+                d_short, h_short, 15.0, 1.5, 915.95, 52.98, -0.02, 52.982, -0.02,
+                dn=40.0, n0=325.0,
+            )
+        assert np.isfinite(res_short.basic_transmission_loss_db)
+
+        d_exact, h_exact = _flat_profile(distance_km=0.25, n=11, elev_m=50.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            p1812_path_loss(
+                d_exact, h_exact, 15.0, 1.5, 915.95, 52.98, -0.02, 52.982, -0.02,
+                dn=40.0, n0=325.0,
+            )
+        assert caught == []
+
+    def test_short_path_and_missing_3ghz_clutter_emit_both_warnings(self):
+        d_short, h_short = _flat_profile(distance_km=0.20, n=11, elev_m=50.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            p1812_path_loss(
+                d_short, h_short, 15.0, 1.5, 5850.0, 52.98, -0.02, 52.982, -0.02,
+                dn=40.0, n0=325.0,
+            )
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert len(user_warnings) == 2
+
+    def test_validation_error_precedes_warnings(self):
+        d_short, h_short = _flat_profile(distance_km=0.20, n=11, elev_m=50.0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError):
+                p1812_path_loss(
+                    d_short, h_short, 15.0, 1.5, 5850.0, 52.98, -0.02, 52.982, -0.02,
+                    polarization="C",  # type: ignore[arg-type]
+                    dn=40.0, n0=325.0,
+                )
+        assert caught == []
+
+
+# ---------------------------------------------------------------------------
 # No-Maps DN / N0 Resolution Cascade (Mocked itur + Fallback + Real Smoke)
 # ---------------------------------------------------------------------------
 
@@ -708,20 +799,27 @@ class TestP1812IsolationAndAttribution:
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id not in {"open", "print"}
 
-    def test_p1812_remains_unexported_from_public_rf_init(self):
+    def test_p1812_is_lazily_exported_from_rf_and_absent_from_top_level(self):
         import gigaspatial
         import gigaspatial.processing.rf as rf
 
-        for symbol in ("p1812", "p1812_path_loss", "P1812Result"):
-            assert symbol not in rf.__all__
-            assert symbol not in gigaspatial.__all__
         for symbol in ("p1812_path_loss", "P1812Result"):
-            assert not hasattr(rf, symbol)
+            assert symbol in rf.__all__
+            assert symbol not in gigaspatial.__all__
+            assert getattr(rf, symbol) is not None
+        assert "p1812" not in rf.__all__
+        assert "p1812" not in gigaspatial.__all__
+        assert rf.p1812_path_loss is p1812_path_loss
+        assert rf.P1812Result is P1812Result
 
-        # In a fresh interpreter, importing gigaspatial.processing.rf never loads p1812
+        # In a fresh interpreter, importing gigaspatial.processing.rf loads lazily
+        # without eagerly importing p1812, itur, or elevation.
         code = (
-            "import sys, gigaspatial.processing.rf as rf; "
-            "print('gigaspatial.processing.rf.p1812' in sys.modules, hasattr(rf, 'p1812'))"
+            "import sys; before = set(sys.modules); "
+            "import gigaspatial.processing.rf; "
+            "forbidden = ['gigaspatial.processing.rf.p1812', 'itur', "
+            "'gigaspatial.processing.elevation']; "
+            "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
         )
         proc = subprocess.run(
             [sys.executable, "-W", "ignore", "-c", code],
@@ -729,7 +827,7 @@ class TestP1812IsolationAndAttribution:
             text=True,
             check=True,
         )
-        assert proc.stdout.strip() == "False False"
+        assert proc.stdout.strip() == ""
 
     def test_notice_attribution_and_packaging_registration(self):
         repo_root = Path(__file__).resolve().parents[2]
@@ -757,15 +855,37 @@ class TestP1812IsolationAndAttribution:
 
 
 # ---------------------------------------------------------------------------
-# ITU-R SG3 19-Profile Validation Suite (63 Cases, <= 1e-4 dB)
+# ITU-R SG3 19-Profile Validation Suite (63 Cases, <= 1e-6 dB)
 # ---------------------------------------------------------------------------
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SG3_PROFILES_DIR = _REPO_ROOT / "tests" / "data" / "p1812_validation_profiles"
 _SG3_EXPECTED_FILE_COUNT = 19
 _SG3_EXPECTED_CASE_COUNT = 63
-_SG3_TOLERANCE_DB = 1e-4
+_SG3_TOLERANCE_DB = 1e-6
 _SG3_POLARIZATION_MAP: dict[int, Literal["H", "V"]] = {1: "H", 2: "V"}
+# Known-bad upstream SG3 fixtures where the profile was truncated to 1/10/100 km
+# without updating the header RX coordinates from the 235.1 km b2iseac parent path.
+_SG3_KNOWN_BAD_TRUNCATED_FIXTURES = frozenset(
+    {
+        "b2iseac_rural_land_1km_eqdist",
+        "b2iseac_rural_land_10km_eqdist",
+        "b2iseac_rural_land_100km_eqdist",
+    }
+)
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    earth_radius_km = 6371.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
+    )
+    return 2.0 * earth_radius_km * math.asin(math.sqrt(a))
 
 
 @dataclass(frozen=True)
@@ -918,6 +1038,36 @@ def _sg3_case_id(item: tuple[_SG3ValidationProfile, _SG3ValidationCase]) -> str:
     )
 
 
+def _run_sg3_case(
+    profile: _SG3ValidationProfile, case: _SG3ValidationCase
+) -> P1812Result:
+    return p1812_path_loss(
+        distances_km=profile.distances_km,
+        elevations_m=profile.elevations_m,
+        tx_height_m=case.tx_height_m,
+        rx_height_m=case.rx_height_m,
+        frequency_mhz=case.frequency_mhz,
+        tx_lat=profile.tx_lat,
+        tx_lon=profile.tx_lon,
+        rx_lat=profile.rx_lat,
+        rx_lon=profile.rx_lon,
+        time_pct=case.time_pct,
+        location_pct=50.0,
+        sigma_location_db=0.0,
+        polarization=case.polarization,
+        clutter_heights_m=profile.clutter_heights_m,
+        zone=profile.zone,
+        dct_km=500.0,
+        dcr_km=500.0,
+        dn=profile.dn,
+        n0=profile.n0,
+        tx_power_kw=case.tx_power_kw,
+        tx_gain_dbi=0.0,
+        rx_gain_dbi=0.0,
+        flag4=False,
+    )
+
+
 class TestP1812ITUSG3Validation:
     def test_sg3_fixture_inventory_and_notice_acknowledgment(self):
         csv_files = sorted(_SG3_PROFILES_DIR.glob("*.csv"))
@@ -934,31 +1084,7 @@ class TestP1812ITUSG3Validation:
     )
     def test_sg3_validation_case_within_tolerance(self, profile_and_case):
         profile, case = profile_and_case
-        res = p1812_path_loss(
-            distances_km=profile.distances_km,
-            elevations_m=profile.elevations_m,
-            tx_height_m=case.tx_height_m,
-            rx_height_m=case.rx_height_m,
-            frequency_mhz=case.frequency_mhz,
-            tx_lat=profile.tx_lat,
-            tx_lon=profile.tx_lon,
-            rx_lat=profile.rx_lat,
-            rx_lon=profile.rx_lon,
-            time_pct=case.time_pct,
-            location_pct=50.0,
-            sigma_location_db=0.0,
-            polarization=case.polarization,
-            clutter_heights_m=profile.clutter_heights_m,
-            zone=profile.zone,
-            dct_km=500.0,
-            dcr_km=500.0,
-            dn=profile.dn,
-            n0=profile.n0,
-            tx_power_kw=case.tx_power_kw,
-            tx_gain_dbi=0.0,
-            rx_gain_dbi=0.0,
-            flag4=False,
-        )
+        res = _run_sg3_case(profile, case)
 
         assert res.dn_source == "explicit"
         assert res.n0_source == "explicit"
@@ -978,6 +1104,605 @@ class TestP1812ITUSG3Validation:
                 f"{profile.filename} case {case.case_index}: "
                 f"Lb predicted={res.basic_transmission_loss_db:.8f} vs "
                 f"ref={case.ref_basic_transmission_loss_db:.8f} (err={lb_err:.3e} dB)"
+            )
+
+    def test_sg3_gate_fails_when_p2001_light_factor_is_replaced_with_0_3(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(p1812_mod, "_P2001_LIGHT_FACTOR", 0.3)
+
+        max_err_db = 0.0
+        for profile, case in _SG3_VALIDATION_CASES:
+            res = _run_sg3_case(profile, case)
+            max_err_db = max(
+                max_err_db, abs(res.field_strength_dbuv_m - case.ref_field_strength_dbuv_m)
+            )
+            if case.ref_basic_transmission_loss_db is not None:
+                max_err_db = max(
+                    max_err_db,
+                    abs(
+                        res.basic_transmission_loss_db
+                        - case.ref_basic_transmission_loss_db
+                    ),
+                )
+
+        assert max_err_db > _SG3_TOLERANCE_DB
+
+    def test_sg3_fixture_haversine_matches_profile_length(self):
+        csv_files = sorted(_SG3_PROFILES_DIR.glob("*.csv"))
+        seen_allowlisted: set[str] = set()
+
+        for csv_path in csv_files:
+            profile = _load_sg3_validation_profile(csv_path)
+            stem = csv_path.stem
+            dtot = float(profile.distances_km[-1])
+            hav_km = _haversine_km(
+                profile.tx_lat, profile.tx_lon, profile.rx_lat, profile.rx_lon
+            )
+            rel_err = abs(hav_km - dtot) / dtot
+
+            if stem in _SG3_KNOWN_BAD_TRUNCATED_FIXTURES:
+                seen_allowlisted.add(stem)
+                assert rel_err > 0.01, (
+                    f"Allowlisted fixture {stem} unexpectedly agrees within 1% "
+                    f"(hav={hav_km:.4f} km vs d[-1]={dtot:.4f} km)"
+                )
+            else:
+                assert rel_err <= 0.01, (
+                    f"SG3 fixture {stem}: haversine={hav_km:.4f} km differs from "
+                    f"d[-1]={dtot:.4f} km by {rel_err * 100:.2f}% (> 1%)"
+                )
+
+        assert seen_allowlisted == _SG3_KNOWN_BAD_TRUNCATED_FIXTURES
+
+
+# ---------------------------------------------------------------------------
+# Upstream Py1812 Golden Cases (30 m, 1.5 m RX, 5850 MHz) and Edge-Case Tests
+# ---------------------------------------------------------------------------
+
+# Upstream eeveetza/Py1812 commits pinned for independent reference values:
+# - Issue #9 beta0 polar fix (mu1 ^ 0.3 -> mu1 ** 0.3 for |lat| > 70):
+#   3dd9d6f9f148f9a78bab70cd3c37460b8c1b282a
+#   (merged via PR #10 a5205e6a65db27391a8ba79bd5a365e5391f9fdf)
+# - Reference commit (v8.0, includes Issue #9 beta0 fix and Issue #11 Lbda copy fix):
+#   6c9061dd022e93c84169059a016643926ce89964
+_UPSTREAM_PY1812_BETA0_FIX_SHA = "3dd9d6f9f148f9a78bab70cd3c37460b8c1b282a"
+_UPSTREAM_PY1812_REF_SHA = "6c9061dd022e93c84169059a016643926ce89964"
+
+_GOLDEN_INTERMEDIATE_KEYS = (
+    "Lb",
+    "Ep",
+    "Lbfs",
+    "Lb0p",
+    "Ld50",
+    "Lbd",
+    "Lbam",
+    "dlt",
+    "dlr",
+    "theta_t",
+    "theta_r",
+    "hm",
+)
+
+
+def _build_py1812_golden_cases() -> list[tuple[str, dict, dict[str, float]]]:
+    """Six 30 m, 1.5 m RX, 5850 MHz golden cases with non-zero R[1] and R[n-2].
+
+    Expected outputs generated directly from upstream eeveetza/Py1812 at
+    commit 6c9061dd022e93c84169059a016643926ce89964.
+    """
+    cases: list[tuple[str, dict, dict[str, float]]] = []
+
+    # Case 1: Flat 3.0 km (101 pts, 30 m), near-terminal + scattered clutter, 50%, V
+    d1 = np.arange(101, dtype=np.float64) * 0.03
+    h1 = np.full_like(d1, 4.0)
+    r1 = np.zeros_like(d1)
+    r1[1] = 10.0
+    r1[40:55] = 15.0
+    r1[-2] = 12.0
+    cases.append(
+        (
+            "flat_near_terminal_clutter_50pct_v",
+            {
+                "distances_km": d1,
+                "elevations_m": h1,
+                "tx_height_m": 17.0,
+                "rx_height_m": 1.5,
+                "frequency_mhz": 5850.0,
+                "tx_lat": 52.98,
+                "tx_lon": -0.02,
+                "rx_lat": 53.005,
+                "rx_lon": 0.0,
+                "time_pct": 50.0,
+                "polarization": "V",
+                "clutter_heights_m": r1,
+                "zone": np.full(d1.shape, 4, dtype=np.int64),
+                "dn": 40.0,
+                "n0": 325.0,
+            },
+            {
+                "Lb": 162.20347350416986,
+                "Ep": 52.49964381747375,
+                "Lbfs": 117.28565834698871,
+                "Lb0p": 117.28565834698871,
+                "Ld50": 44.993563489086995,
+                "Lbd": 162.2792218360757,
+                "Lbam": 162.27922183556626,
+                "dlt": 2.76,
+                "dlr": 0.24,
+                "theta_t": -5.342072511401169,
+                "theta_r": 4.991168557778874,
+                "hm": 0.0,
+            },
+        )
+    )
+
+    # Case 2: Hilly transhorizon 6.0 km (201 pts, 30 m), 10%, H, location variability,
+    # non-zero endpoint clutter R[0], R[-1] ignored per Section 3.2.1.
+    d2 = np.arange(201, dtype=np.float64) * 0.03
+    h2 = 120.0 + 180.0 * np.exp(-((d2 - 2.7) / 0.9) ** 2) + 40.0 * np.sin(np.pi * d2 / 6.0)
+    r2 = np.zeros_like(d2)
+    r2[0] = 20.0
+    r2[1] = 8.0
+    r2[85:105] = 14.0
+    r2[-2] = 15.0
+    r2[-1] = 20.0
+    cases.append(
+        (
+            "hilly_transhorizon_clutter_10pct_h",
+            {
+                "distances_km": d2,
+                "elevations_m": h2,
+                "tx_height_m": 25.0,
+                "rx_height_m": 1.5,
+                "frequency_mhz": 5850.0,
+                "tx_lat": 51.75,
+                "tx_lon": -3.38,
+                "rx_lat": 51.80,
+                "rx_lon": -3.34,
+                "time_pct": 10.0,
+                "location_pct": 90.0,
+                "sigma_location_db": 5.5,
+                "polarization": "H",
+                "clutter_heights_m": r2,
+                "zone": np.full(d2.shape, 4, dtype=np.int64),
+                "dn": 45.0,
+                "n0": 330.0,
+            },
+            {
+                "Lb": 192.20906979643956,
+                "Ep": 22.494047525204053,
+                "Lbfs": 123.30620907531355,
+                "Lb0p": 122.51662889172376,
+                "Ld50": 62.648894459113066,
+                "Lbd": 185.159561300746,
+                "Lbam": 185.159561300746,
+                "dlt": 2.55,
+                "dlr": 3.15,
+                "theta_t": 73.81752680023286,
+                "theta_r": 67.48141878035642,
+                "hm": 219.49519866161108,
+            },
+        )
+    )
+
+    # Case 3: Coastal/sea mixed 4.5 km (151 pts, 30 m), 1%, V, explicit dct/dcr
+    d3 = np.arange(151, dtype=np.float64) * 0.03
+    h3 = np.where((d3 >= 1.2) & (d3 <= 3.3), 0.0, 15.0 * np.sin(np.pi * d3 / 4.5) + 5.0)
+    r3 = np.zeros_like(d3)
+    r3[1] = 14.0
+    r3[10:25] = 10.0
+    r3[-2] = 10.0
+    z3 = np.where(d3 < 0.6, 4, np.where(d3 < 1.2, 3, np.where(d3 <= 3.3, 1, 3)))
+    cases.append(
+        (
+            "coastal_mixed_zone_1pct_v",
+            {
+                "distances_km": d3,
+                "elevations_m": h3,
+                "tx_height_m": 30.0,
+                "rx_height_m": 1.5,
+                "frequency_mhz": 5850.0,
+                "tx_lat": 50.80,
+                "tx_lon": -0.50,
+                "rx_lat": 50.84,
+                "rx_lon": -0.48,
+                "time_pct": 1.0,
+                "polarization": "V",
+                "clutter_heights_m": r3,
+                "zone": z3,
+                "dct_km": 1.2,
+                "dcr_km": 0.5,
+                "dn": 52.0,
+                "n0": 345.0,
+            },
+            {
+                "Lb": 156.38472538338294,
+                "Ep": 58.318391938260675,
+                "Lbfs": 120.80754179399908,
+                "Lb0p": 119.2666028707562,
+                "Ld50": 42.794611414357085,
+                "Lbd": 162.05761743021105,
+                "Lbam": 159.74740339484083,
+                "dlt": 3.33,
+                "dlr": 0.96,
+                "theta_t": -5.9000799086334235,
+                "theta_r": 8.092369861089182,
+                "hm": 10.934529411321176,
+            },
+        )
+    )
+
+    # Case 4: LoS valley 1.5 km (51 pts, 30 m), bare-earth LoS with clutter at 1 and n-2
+    d4 = np.arange(51, dtype=np.float64) * 0.03
+    h4 = 60.0 - 25.0 * np.sin(np.pi * d4 / 1.5)
+    r4 = np.zeros_like(d4)
+    r4[1] = 6.0
+    r4[25] = 12.0
+    r4[-2] = 9.0
+    cases.append(
+        (
+            "los_valley_clutter_50pct_v",
+            {
+                "distances_km": d4,
+                "elevations_m": h4,
+                "tx_height_m": 20.0,
+                "rx_height_m": 1.5,
+                "frequency_mhz": 5850.0,
+                "tx_lat": 53.30,
+                "tx_lon": -1.70,
+                "rx_lat": 53.313,
+                "rx_lon": -1.69,
+                "time_pct": 50.0,
+                "polarization": "V",
+                "clutter_heights_m": r4,
+                "zone": np.full(d4.shape, 4, dtype=np.int64),
+                "dn": 38.0,
+                "n0": 325.0,
+            },
+            {
+                "Lb": 150.1847988429696,
+                "Ep": 64.51831847867402,
+                "Lbfs": 111.26560306268118,
+                "Lb0p": 111.26560306268118,
+                "Ld50": 38.92390201772925,
+                "Lbd": 150.1895050804104,
+                "Lbam": 150.189505080138,
+                "dlt": 1.47,
+                "dlr": 0.03,
+                "theta_t": -12.421922336514886,
+                "theta_r": 12.243493556600672,
+                "hm": 14.340494988654136,
+            },
+        )
+    )
+
+    # Case 5: Short sloped 0.9 km (31 pts, 30 m), 20%, H, flag4=True, non-unit Ptx/Gtx/Grx
+    d5 = np.arange(31, dtype=np.float64) * 0.03
+    h5 = 200.0 - 40.0 * (d5 / 0.9) + 8.0 * np.sin(2.0 * np.pi * d5 / 0.9)
+    r5 = np.zeros_like(d5)
+    r5[1] = 11.0
+    r5[12:18] = 15.0
+    r5[-2] = 10.0
+    cases.append(
+        (
+            "short_sloped_flag4_20pct_h",
+            {
+                "distances_km": d5,
+                "elevations_m": h5,
+                "tx_height_m": 15.0,
+                "rx_height_m": 1.5,
+                "frequency_mhz": 5850.0,
+                "tx_lat": 47.00,
+                "tx_lon": 8.30,
+                "rx_lat": 47.008,
+                "rx_lon": 8.305,
+                "time_pct": 20.0,
+                "polarization": "H",
+                "clutter_heights_m": r5,
+                "zone": np.full(d5.shape, 4, dtype=np.int64),
+                "tx_power_kw": 0.5,
+                "tx_gain_dbi": 10.0,
+                "rx_gain_dbi": 2.0,
+                "dn": 42.0,
+                "n0": 320.0,
+                "flag4": True,
+            },
+            {
+                "Lb": 152.00165745268848,
+                "Ep": 71.69115991231533,
+                "Lbfs": 106.84328687188226,
+                "Lb0p": 106.7542362871954,
+                "Ld50": 46.08900571040629,
+                "Lbd": 152.84123277421804,
+                "Lbam": 152.8238698696025,
+                "dlt": 0.27,
+                "dlr": 0.63,
+                "theta_t": -59.42612894731118,
+                "theta_r": 59.32301885972259,
+                "hm": 9.891899599374653,
+            },
+        )
+    )
+
+    # Case 6: Rolling 12.0 km (401 pts, 30 m) ending at sea (zone[-1]=1), 5%, V
+    d6 = np.arange(401, dtype=np.float64) * 0.03
+    h6 = np.where(d6 > 9.0, 0.0, 35.0 + 25.0 * np.cos(2.0 * np.pi * d6 / 9.0))
+    r6 = np.zeros_like(d6)
+    r6[1] = 15.0
+    r6[100:130] = 18.0
+    r6[-2] = 7.5
+    z6 = np.where(d6 <= 6.0, 4, np.where(d6 <= 9.0, 3, 1))
+    cases.append(
+        (
+            "rolling_sea_rx_5pct_v",
+            {
+                "distances_km": d6,
+                "elevations_m": h6,
+                "tx_height_m": 40.0,
+                "rx_height_m": 1.5,
+                "frequency_mhz": 5850.0,
+                "tx_lat": 53.05,
+                "tx_lon": 0.15,
+                "rx_lat": 53.15,
+                "rx_lon": 0.25,
+                "time_pct": 5.0,
+                "location_pct": 95.0,
+                "sigma_location_db": 6.0,
+                "polarization": "V",
+                "clutter_heights_m": r6,
+                "zone": z6,
+                "dct_km": 9.0,
+                "dcr_km": 500.0,
+                "dn": 48.0,
+                "n0": 340.0,
+            },
+            {
+                "Lb": 175.0632609976698,
+                "Ep": 39.63985632397382,
+                "Lbfs": 129.32703484618588,
+                "Lb0p": 127.5101397971576,
+                "Ld50": 48.59279261397194,
+                "Lbd": 175.99957135291498,
+                "Lbam": 175.64910487317223,
+                "dlt": 9.0,
+                "dlr": 3.0,
+                "theta_t": -4.9347832630498765,
+                "theta_r": 19.33413092599963,
+                "hm": 48.525093749999996,
+            },
+        )
+    )
+
+    return cases
+
+
+_PY1812_GOLDEN_CASES = _build_py1812_golden_cases()
+
+
+class TestP1812UpstreamGoldenAndEdgeCases:
+    @pytest.mark.parametrize(
+        ("case_name", "kwargs", "expected"),
+        _PY1812_GOLDEN_CASES,
+        ids=[c[0] for c in _PY1812_GOLDEN_CASES],
+    )
+    def test_upstream_py1812_golden_case_matches_intermediates(
+        self, case_name, kwargs, expected
+    ):
+        assert len(_UPSTREAM_PY1812_REF_SHA) == 40
+        # Confirm every golden case meets the 30 m, 1.5 m RX, 5850 MHz, R[1]/R[n-2] spec
+        d = kwargs["distances_km"]
+        r = kwargs["clutter_heights_m"]
+        assert np.allclose(np.diff(d), 0.03, atol=1e-12)
+        assert kwargs["rx_height_m"] == 1.5
+        assert kwargs["frequency_mhz"] == 5850.0
+        assert r[1] > 0.0 and r[-2] > 0.0
+
+        res, intermediates = p1812_mod._p1812_with_intermediates(**kwargs)
+        pub_res = p1812_path_loss(**kwargs)
+        assert pub_res == res
+        assert res.ld50_db == pytest.approx(expected["Ld50"], abs=1e-6)
+
+        for key in _GOLDEN_INTERMEDIATE_KEYS:
+            assert intermediates[key] == pytest.approx(expected[key], abs=1e-6), (
+                f"{case_name}: intermediate {key} mismatch "
+                f"(got {intermediates[key]!r}, expected {expected[key]!r})"
+            )
+
+    def test_unequally_spaced_radio_climatic_zone_fractions(self):
+        # Unequally spaced profile with mixed inland (4), coastal (3), and sea (1):
+        # Analytical midpoint-boundary lengths:
+        #   sea (idx 3..4, d=4.4..11.2): (11.2 - 4.4) + 0.5*(4.4 - 3.6) + 0.5*(16.0 - 11.2) = 9.6 km
+        #   -> omega = 9.6 / 24.0 = 0.4 (vs naive point fraction 2/7 = 0.2857)
+        #   land (idx 5..6, d=16.0..24.0): (24.0 - 16.0) + 0.5*(16.0 - 11.2) = 10.4 km -> dtm = 10.4
+        #   inland (idx 6, d=24.0): 0.0 + 0.5*(24.0 - 16.0) = 4.0 km -> dlm = 4.0
+        # Verified against eeveetza/Py1812 at commit 6c9061dd022e93c84169059a016643926ce89964.
+        d = np.array([0.0, 0.8, 3.6, 4.4, 11.2, 16.0, 24.0], dtype=np.float64)
+        h = np.array([20.0, 35.0, 110.0, 0.0, 0.0, 95.0, 18.0], dtype=np.float64)
+        zone = np.array([4, 4, 3, 1, 1, 3, 4], dtype=np.int64)
+
+        res, intermediates = p1812_mod._p1812_with_intermediates(
+            distances_km=d,
+            elevations_m=h,
+            tx_height_m=25.0,
+            rx_height_m=10.0,
+            frequency_mhz=900.0,
+            tx_lat=51.0,
+            tx_lon=1.0,
+            rx_lat=51.2,
+            rx_lon=1.2,
+            time_pct=5.0,
+            polarization="V",
+            zone=zone,
+            dct_km=4.0,
+            dcr_km=10.0,
+            dn=42.0,
+            n0=335.0,
+        )
+
+        assert intermediates["omega"] == pytest.approx(0.4, abs=1e-12)
+        assert intermediates["dtm"] == pytest.approx(10.4, abs=1e-12)
+        assert intermediates["dlm"] == pytest.approx(4.0, abs=1e-12)
+        assert res.basic_transmission_loss_db == pytest.approx(155.145970966291, abs=1e-6)
+        assert res.field_strength_dbuv_m == pytest.approx(43.298879222495, abs=1e-6)
+        assert intermediates["Ld50"] == pytest.approx(39.39582774, abs=1e-6)
+        assert intermediates["dlt"] == pytest.approx(3.6, abs=1e-12)
+        assert intermediates["dlr"] == pytest.approx(8.0, abs=1e-12)
+
+        # Confirm the zone fractions materially change Lb relative to an all-inland path
+        res_inland = p1812_path_loss(
+            distances_km=d,
+            elevations_m=h,
+            tx_height_m=25.0,
+            rx_height_m=10.0,
+            frequency_mhz=900.0,
+            tx_lat=51.0,
+            tx_lon=1.0,
+            rx_lat=51.2,
+            rx_lon=1.2,
+            time_pct=5.0,
+            polarization="V",
+            dct_km=4.0,
+            dcr_km=10.0,
+            dn=42.0,
+            n0=335.0,
+        )
+        assert res.basic_transmission_loss_db < res_inland.basic_transmission_loss_db
+
+    def test_horizons_at_index_1_and_index_n_minus_2(self):
+        # Sharp ridges at interior indices 1 and n-2 force TX horizon lt=1 and RX horizon lr=n-2.
+        # Verified against eeveetza/Py1812 at commit 6c9061dd022e93c84169059a016643926ce89964.
+        d = np.array([0.0, 0.3, 2.0, 5.0, 8.0, 9.7, 10.0], dtype=np.float64)
+        h = np.array([50.0, 140.0, 60.0, 55.0, 60.0, 135.0, 50.0], dtype=np.float64)
+
+        res, intermediates = p1812_mod._p1812_with_intermediates(
+            distances_km=d,
+            elevations_m=h,
+            tx_height_m=20.0,
+            rx_height_m=10.0,
+            frequency_mhz=1800.0,
+            tx_lat=46.5,
+            tx_lon=7.5,
+            rx_lat=46.58,
+            rx_lon=7.55,
+            time_pct=10.0,
+            polarization="H",
+            dn=40.0,
+            n0=325.0,
+        )
+
+        assert res.path_type == "transhorizon"
+        assert intermediates["dlt"] == pytest.approx(float(d[1]), abs=1e-12)
+        assert intermediates["dlr"] == pytest.approx(float(d[-1] - d[-2]), abs=1e-12)
+
+        expected = {
+            "Lb": 178.97376277630525,
+            "Ep": 25.491687325760893,
+            "Lbfs": 117.50545444500877,
+            "Lb0p": 117.39962185005463,
+            "Ld50": 61.584032170204544,
+            "Lbd": 178.97376277630525,
+            "Lbam": 178.97376277630525,
+            "dlt": 0.3,
+            "dlr": 0.3,
+            "theta_t": 229.21529348678695,
+            "theta_r": 244.9621494904829,
+            "hm": 90.0,
+        }
+        for key in _GOLDEN_INTERMEDIATE_KEYS:
+            assert intermediates[key] == pytest.approx(expected[key], abs=1e-6), key
+
+    @pytest.mark.parametrize(
+        ("hemisphere", "kwargs", "expected_b0", "expected"),
+        [
+            (
+                "north_polar",
+                {
+                    "tx_height_m": 20.0,
+                    "rx_height_m": 10.0,
+                    "frequency_mhz": 300.0,
+                    "tx_lat": 74.5,
+                    "tx_lon": 16.0,
+                    "rx_lat": 74.63,
+                    "rx_lon": 16.1,
+                    "time_pct": 5.0,
+                    "polarization": "V",
+                    "dn": 27.0,
+                    "n0": 325.0,
+                },
+                2.2410973372960727,
+                {
+                    "Lb": 123.93883841629487,
+                    "Ep": 64.9635866780984,
+                    "Lbfs": 105.46425220570416,
+                    "Lb0p": 103.53827688338347,
+                    "Ld50": 21.61121364592794,
+                    "Lbd": 123.93984093945514,
+                    "Lbam": 123.93984097046751,
+                    "dlt": 7.5,
+                    "dlr": 6.0,
+                    "theta_t": -1.154045771573225,
+                    "theta_r": 0.32107091925088505,
+                    "hm": 15.0,
+                },
+            ),
+            (
+                "south_polar",
+                {
+                    "tx_height_m": 25.0,
+                    "rx_height_m": 10.0,
+                    "frequency_mhz": 450.0,
+                    "tx_lat": -76.0,
+                    "tx_lon": 10.0,
+                    "rx_lat": -76.13,
+                    "rx_lon": 10.1,
+                    "time_pct": 10.0,
+                    "polarization": "H",
+                    "dn": 27.0,
+                    "n0": 325.0,
+                },
+                2.2410973372960727,
+                {
+                    "Lb": 124.46897146380876,
+                    "Ep": 67.95527881169814,
+                    "Lbfs": 108.98607979956316,
+                    "Lb0p": 107.59504753603316,
+                    "Ld50": 17.840566439996934,
+                    "Lbd": 124.46803481766207,
+                    "Lbam": 124.46902373433784,
+                    "dlt": 8.5,
+                    "dlr": 6.0,
+                    "theta_t": -1.76739537169776,
+                    "theta_r": 0.32107091925088505,
+                    "hm": 14.672214011007082,
+                },
+            ),
+        ],
+        ids=["north_polar_74.5N", "south_polar_76.0S"],
+    )
+    def test_polar_latitude_matches_upstream_after_beta0_fix(
+        self, hemisphere, kwargs, expected_b0, expected
+    ):
+        # Expected values generated from eeveetza/Py1812 at commit
+        # 6c9061dd022e93c84169059a016643926ce89964, which includes the Issue #9
+        # beta0 polar fix (3dd9d6f9f148f9a78bab70cd3c37460b8c1b282a: mu1 ^ 0.3 -> mu1 ** 0.3).
+        assert _UPSTREAM_PY1812_BETA0_FIX_SHA == "3dd9d6f9f148f9a78bab70cd3c37460b8c1b282a"
+        assert _UPSTREAM_PY1812_REF_SHA == "6c9061dd022e93c84169059a016643926ce89964"
+
+        d = np.linspace(0.0, 15.0, 31)
+        h = 20.0 + 15.0 * np.sin(np.pi * d / 15.0)
+        res, intermediates = p1812_mod._p1812_with_intermediates(
+            distances_km=d,
+            elevations_m=h,
+            **kwargs,
+        )
+
+        # b0 == 2.241097... confirms mu1 < 1 so mu4 = mu1 ** 0.3 is non-trivial
+        assert intermediates["b0"] == pytest.approx(expected_b0, abs=1e-9), hemisphere
+        assert res.ld50_db == pytest.approx(expected["Ld50"], abs=1e-6), hemisphere
+        for key in _GOLDEN_INTERMEDIATE_KEYS:
+            assert intermediates[key] == pytest.approx(expected[key], abs=1e-6), (
+                f"{hemisphere}: {key} mismatch"
             )
 
 
