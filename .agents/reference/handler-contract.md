@@ -44,7 +44,7 @@ Out of scope: fetchers, GEE, image downloaders, BigQuery clients, and `AdminBoun
 `crop_to_source=True` crops to the search geometry, with declared exceptions:
 
 - Path sources are returned as loaded, logged at debug level.
-- Country sources are not cropped on configs with `units_match_country = True` (WorldPop, OpenCellID, Google-MS combined, MS Buildings, HDX, RWI): their units are already country files.
+- Country sources are not cropped on configs with `units_match_country = True` (WorldPop, OpenCellID, Google-MS combined, MS Buildings, Google OBT, HDX, RWI): their units are already country files.
 - A source with no geometry, such as an HDX filter dict, raises `ValueError`.
 
 ## Not required
@@ -89,7 +89,7 @@ Re-verify each of these. Note the override, the return, and whether it still tak
 - `load(source, crop_to_source=False, **kwargs)`. Public entry. Resolve paths, `load_from_paths`, optional crop (see Cropping).
 - `resolve_source_paths(source, **kwargs)`. Public entry. Stored paths of the source's units, or the given paths for a path source. Callers outside the reader (Google-MS combined, the POI and zonal generators, `buildings_engine.py`) use it and rely on `Path.stem` for stored paths.
 - `resolve_by_paths(paths)`. Concrete. Wraps one path in a list.
-- `_load_raster_data`, `_load_tabular_data`, `crop_to_geometry`. Concrete helpers. `crop_to_geometry` still takes free kwargs (`crs`, clip options); it is a helper, not a seam.
+- `_load_raster_data`, `_load_tabular_data`, `crop_to_geometry`. Concrete helpers. `crop_to_geometry` still takes free kwargs (`crs`, clip options); it is a helper, not a seam. Given a list, such as separate `TifProcessor`s from `merge_rasters=False`, it crops each item through `self.crop_to_geometry`, so a reader never needs its own list override.
 
 ### `BaseHandler`
 
@@ -131,7 +131,12 @@ Search for classes that inherit the four bases. Do not treat the list below as c
 - `gigaspatial/handlers/rwi.py` (via HDX)
 - `gigaspatial/handlers/nasa/srtm.py`
 - `gigaspatial/handlers/wri/aqueduct_flood.py`
+- `gigaspatial/handlers/wri/global_power_plant.py`
 - `gigaspatial/handlers/osm/roads.py`
+- `gigaspatial/handlers/gshm.py`
+- `gigaspatial/handlers/google_obt.py`
+- `gigaspatial/handlers/cems/flood_hazard.py`
+- `gigaspatial/handlers/esa_worldcover.py`
 
 ## Leaks to watch for
 
