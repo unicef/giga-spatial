@@ -465,8 +465,8 @@ class GHSLDataHandler(BaseHandler):
         Args:
             product: The GHSL product to use. Must be one of:
                     - GHS_BUILT_S: Built-up surface
-                    - GHS_BUILT_H_AGBH: Average building height
-                    - GHS_BUILT_H_ANBH: Average number of building heights
+                    - GHS_BUILT_H_AGBH: Average gross building height (m; building volume per grid-cell area)
+                    - GHS_BUILT_H_ANBH: Average net building height (m; average height of built-up surfaces)
                     - GHS_BUILT_V: Building volume
                     - GHS_POP: Population
                     - GHS_SMOD: Settlement model

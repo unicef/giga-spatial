@@ -9,6 +9,7 @@ from gigaspatial.processing.rf import (
     CallableClutterSource,
     ClutterSample,
     ClutterSource,
+    DefaultClutterSource,
     LinkBudgetAnalyzer,
     LinkBudgetConfig,
     LinkBudgetResult,
@@ -31,7 +32,7 @@ from gigaspatial.processing.rf import (
 - Clear-air `path_loss_db` equals `p1812_result.basic_transmission_loss_db + (gas_loss_db or 0.0)`. Because P.1812 combines diffraction, ducting, troposcatter, focusing, and location variability nonlinearly, `fspl_db + diffraction_loss_db + (gas_loss_db or 0.0) != path_loss_db`.
 - `LinkBudgetResult.p1812_result` holds the frozen `P1812Result` (`None` under `"itu_p526"`), P.530 multipath and rain outage accounting stay unchanged, and a `"clear"` verdict requires median diffraction `p1812_result.ld50_db <= 0.5` dB regardless of `p1812_time_pct`.
 - `analyze`, `analyze_pairs`, `analyze_point_sets`, and `as_bridge_filter` default to `spacing_m=30.0` under `"p1812"` when `num_points` is omitted (matching ITU-R P.1812-8 Section 3.2.1), while `"itu_p526"` keeps its `num_points=200` default.
-- Pass custom clutter via `clutter` on `LinkBudgetAnalyzer` or `PathProfileBuilder` using a `ClutterSource`, a `TifProcessor` or GeoTIFF path (continuous meters, or categorical codes with `class_heights`), or a callable `(lats, lons) -> clutter_heights_m`. Omitting clutter at `>= 3000.0` MHz emits one `UserWarning` per link evaluation (a GigaSpatial heuristic, not an ITU-R P.1812-8 rule) and sets `clutter_source="none"` and `clutter_skipped=True` in `metadata` alongside `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, `dcr_km`, and `dn_source`.
+- Pass `clutter="default"` on `LinkBudgetAnalyzer` or `PathProfileBuilder` to use `DefaultClutterSource` (ESA WorldCover 2020, ETH Global Canopy Height 2020, and GHSL `GHS_BUILT_H_ANBH` 2018 at 100 m). You can also supply a custom `ClutterSource`, a `TifProcessor` or GeoTIFF path (continuous meters, or categorical codes with `class_heights`), or a callable `(lats, lons) -> clutter_heights_m`. Omitting clutter at `>= 3000.0` MHz emits one `UserWarning` per link evaluation (a GigaSpatial heuristic, not an ITU-R P.1812-8 rule) and sets `clutter_source="none"` and `clutter_skipped=True`. Passing `clutter="default"` suppresses that warning and records `clutter_skipped=False`, `clutter_source`, and `clutter_stack` in `metadata` alongside `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, `dcr_km`, and `dn_source`.
 - `analyze_pairs` and `analyze_point_sets` accept `on_error="raise"` (default, keeping the existing schema and `"clear"`, `"marginal"`, `"blocked"` statuses) or `on_error="row"` (recording per-profile `ValueError`s as `status="error"` rows with an `error` column and `NaN` numeric metrics). `as_bridge_filter` raises `ValueError` if any candidate link fails or produces an error row.
 
 ::: gigaspatial.processing.rf.link_budget.LinkBudgetAnalyzer
@@ -138,9 +139,60 @@ Pure-NumPy ITU-R P.525 free-space path loss, P.526-15 diffraction, P.838 specifi
       show_source: false
       members: false
 
-## Path profile builder and custom clutter
+## Path profile builder and clutter sources
 
-`PathProfileBuilder` composes `SRTMManager` with an optional `ClutterSource` inside `gigaspatial.processing.rf`, keeping `gigaspatial.processing.elevation` free of clutter handlers. SRTM 30 m is a C-band radar surface model (not bare-earth terrain); `PathProfileBuilder` keeps sampled SRTM surface-model elevation untouched in `elevation` (used as `h` in P.1812), defaults to `spacing_m=30.0` and `interpolate_voids=True` (`max_void_gap=10`), warns if `spacing_m < 30.0` is requested with clutter (citing ITU-R P.1812-8 Section 3.2.1), sets `clutter_height_m` to `0.0` at endpoints `0` and `-1`, attaches nullable `Int64` `land_cover_class` at every sample when a categorical raster is sampled, and records `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, and `dcr_km` in `profile.attrs`.
+`PathProfileBuilder` composes `SRTMManager` with an optional `ClutterSource` inside `gigaspatial.processing.rf`, keeping `gigaspatial.processing.elevation` free of clutter handlers. SRTM 30 m is a C-band radar surface model, not bare-earth terrain; `PathProfileBuilder` leaves sampled SRTM surface-model elevation untouched in `elevation` (used as `h` in P.1812). Profiles default to `spacing_m=30.0` and `interpolate_voids=True` (`max_void_gap=10`), and warn if `spacing_m < 30.0` is requested with clutter (citing ITU-R P.1812-8 Section 3.2.1). `clutter_height_m` is set to `0.0` at endpoints `0` and `-1`, nullable `Int64` `land_cover_class` is attached at every sample for categorical sources, and `profile.attrs` records `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, `dcr_km`, and (for `DefaultClutterSource`) `clutter_stack`.
+
+### Default global clutter stack
+
+Passing `clutter="default"` to `PathProfileBuilder` or `LinkBudgetAnalyzer` constructs a `DefaultClutterSource` over three global, no-login, CC BY 4.0 handlers already in GigaSpatial:
+
+1. `ESAWorldCoverHandler(year=2020)` (10 m land cover, pinned to 2020 so it matches ETH Global Canopy Height's WorldCover 2020 mask).
+2. `ETHCanopyHeightHandler()` (10 m, 2020, `layer="height"`, `uint8` whole meters, `255` = nodata).
+3. `GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)` (100 m / 3 arc-second WGS84 average net building height in meters).
+
+```python
+from gigaspatial.processing.rf import LinkBudgetAnalyzer, RadioConfig
+
+radio = RadioConfig(
+    frequency_mhz=5800.0,
+    tx_power_dbm=23.0,
+    tx_gain_dbi=23.0,
+    rx_gain_dbi=23.0,
+    tx_loss_db=1.5,
+    rx_loss_db=1.5,
+    rx_sensitivity_dbm=-82.0,
+)
+analyzer = LinkBudgetAnalyzer(
+    propagation_model="p1812",
+    clutter="default",
+)
+result = analyzer.analyze(
+    51.75, -3.38, 51.78, -3.32, radio=radio, tx_height_m=17.0, rx_height_m=1.5
+)
+print(result.metadata["clutter_stack"], result.metadata["clutter_skipped"])
+```
+
+#### Combination rule and ITU-R P.1812 Table 2 fallbacks
+
+- Permanent water (`80`) and snow/ice (`70`): always `0.0` m.
+- Built-up (`50`): GHSL `GHS_BUILT_H_ANBH` when enabled and valid `> 0.0` m; falls back to `10.0` m (Table 2 suburban) when GHSL is absent, nodata, or `0`.
+- All other WorldCover 2020 classes: ETH canopy height when enabled and valid (`!= 255`); otherwise Table 2 fallback heights:
+  - Tree cover (`10`) and mangroves (`95`): `15.0` m.
+  - Shrubland (`20`), grassland (`30`), cropland (`40`), bare/sparse vegetation (`60`), herbaceous wetland (`90`), moss and lichen (`100`), and nodata (`0`): `0.0` m.
+- Terminal endpoints `0` and `-1` keep `clutter_height_m == 0.0` (with ignored raw endpoint heights saved in `metadata["ignored_endpoint_clutter_m"]`) while `land_cover_class` retains the sampled WorldCover 2020 code at every point.
+
+#### Caveats
+
+- SRTM 30 m is a C-band radar surface model that already retains partial canopy and building height in both interior elevations `h[1:-1]` and terminal heights (`hts`/`hrs`). Adding ETH canopy height and GHSL `ANBH` on top of SRTM surface-model elevation used as `h` can partially double-count obstructions along densely wooded or built-up paths.
+- When `zone=None`, `PathProfileBuilder` and `LinkBudgetAnalyzer` assume all-inland terrain (`zone=4`, `dct_km = dcr_km = 500.0` km, `zone_source="default_inland"`). Under ITU-R P.1812-8 Section 3.3, that default omits coastal and over-sea ducting on coastal or maritime paths (such as Boston, UK); pass explicit `zone`, `dct_km`, and `dcr_km` where coastal effects matter.
+- The `>= 3000.0` MHz missing-clutter warning threshold is a GigaSpatial heuristic based on UK Ofcom uncluttered-SRTM benchmark results, not an ITU-R P.1812-8 rule. Passing `clutter="default"`, a custom clutter source, or an explicit array (including zeros) suppresses it.
+
+#### Dataset attributions and DOIs
+
+- ESA WorldCover 2020 (v100, 10 m, CC BY 4.0): © ESA WorldCover project 2020 / Contains modified Copernicus Sentinel data (2020) processed by ESA WorldCover consortium. DOI: [10.5281/zenodo.5571936](https://doi.org/10.5281/zenodo.5571936).
+- ETH Global Canopy Height 2020 (v1, 10 m, CC BY 4.0): Lang, N., Jetz, W., Schindler, K. & Wegner, J. D. (2023). A high-resolution canopy height model of the Earth. *Nature Ecology & Evolution* 7, 1778-1789, DOI: [10.1038/s41559-023-02206-6](https://doi.org/10.1038/s41559-023-02206-6). Dataset DOI: [10.3929/ethz-b-000609802](https://doi.org/10.3929/ethz-b-000609802).
+- GHSL `GHS-BUILT-H` R2023A (`GHS_BUILT_H_ANBH`, 2018, 100 m, CC BY 4.0): Pesaresi, M. & Politis, P. (2023). *GHS-BUILT-H R2023A - GHS building height, derived from AW3D30, SRTM30, and Sentinel2 composite (2018)*. European Commission, Joint Research Centre (JRC). DOI: [10.2905/85005901-3A49-48DD-9D19-6261354F56FE](https://doi.org/10.2905/85005901-3A49-48DD-9D19-6261354F56FE).
 
 ::: gigaspatial.processing.rf.profile.PathProfileBuilder
     options:
@@ -148,6 +200,14 @@ Pure-NumPy ITU-R P.525 free-space path loss, P.526-15 diffraction, P.838 specifi
       members:
         - from_manager
         - build
+
+::: gigaspatial.processing.rf.clutter.DefaultClutterSource
+    options:
+      show_source: false
+      members:
+        - clutter_stack
+        - source_name
+        - sample
 
 ::: gigaspatial.processing.rf.clutter.ClutterSource
     options:

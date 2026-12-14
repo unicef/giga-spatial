@@ -135,7 +135,25 @@ print(result.summary())
 
 GigaSpatial includes a pure-NumPy implementation of Recommendation ITU-R P.1812-8 (30 MHz to 6000 MHz, 1% to 50% time percentage). You can call `p1812_path_loss` directly from `gigaspatial.processing.rf` or select `propagation_model="p1812"` in `LinkBudgetAnalyzer`.
 
-Under `"p1812"`, `LinkBudgetAnalyzer` defaults to `spacing_m=30.0` when `num_points` is omitted (matching ITU-R P.1812-8 Section 3.2.1) and accepts custom clutter via `PathProfileBuilder`, `RasterClutterSource`, `TifProcessor`, GeoTIFF paths, or `(lats, lons) -> clutter_heights_m` callables. It adds optional ITU-R P.676 gaseous absorption onto `p1812.basic_transmission_loss_db` (since P.1812 omits gas loss) and attaches the frozen `P1812Result` as `LinkBudgetResult.p1812_result`. SRTM 30 m is a C-band radar surface model whose elevation is left untouched as `h`, while representative clutter heights apply to interior samples only (`0.0` m at terminal endpoints `0` and `-1`, with ignored endpoint heights recorded in metadata). P.530 multipath and rain outage accounting stay unchanged, and offline profiles can supply an optional `clutter_height_m` column. A `"clear"` verdict requires median diffraction `p1812.ld50_db <= 0.5` dB regardless of `p1812_time_pct`, and values of `p1812_time_pct < 50.0` model enhanced signal levels (ducting or interference) rather than fade margin. See the [RF API reference](../api/rf.md#itu-r-p1812-8-path-loss) for signatures, parameter bounds, defaults, and warnings.
+Under `"p1812"`, `LinkBudgetAnalyzer` defaults to `spacing_m=30.0` when `num_points` is omitted (matching ITU-R P.1812-8 Section 3.2.1) and accepts `clutter="default"` (`DefaultClutterSource`) or custom clutter via `PathProfileBuilder`, `RasterClutterSource`, `TifProcessor`, GeoTIFF paths, or `(lats, lons) -> clutter_heights_m` callables. It adds optional ITU-R P.676 gaseous absorption onto `p1812.basic_transmission_loss_db` (since P.1812 omits gas loss) and attaches the frozen `P1812Result` as `LinkBudgetResult.p1812_result`. SRTM 30 m is a C-band radar surface model whose elevation is left untouched as `h`, while representative clutter heights apply to interior samples only (`0.0` m at terminal endpoints `0` and `-1`, with ignored endpoint heights recorded in metadata). P.530 multipath and rain outage accounting stay unchanged, and offline profiles can supply an optional `clutter_height_m` column. A `"clear"` verdict requires median diffraction `p1812.ld50_db <= 0.5` dB regardless of `p1812_time_pct`, and values of `p1812_time_pct < 50.0` model enhanced signal levels (ducting or interference) rather than fade margin. See the [RF API reference](../api/rf.md#itu-r-p1812-8-path-loss) for signatures, parameter bounds, defaults, and warnings.
+
+### Default clutter stack
+
+When you pass `clutter="default"` to `PathProfileBuilder` or `LinkBudgetAnalyzer`, GigaSpatial samples three global, no-login, CC BY 4.0 datasets using existing handlers:
+
+- ESA WorldCover 2020 (v100, 10 m): pinned to `year=2020` because ETH Global Canopy Height 2020 was masked against WorldCover 2020; using 2021 would leave changed pixels inconsistent between the two datasets.
+- ETH Global Canopy Height 2020 (v1, 10 m, `layer="height"`): whole-meter vegetation canopy top heights (`uint8`, `255` = nodata over built-up, water, snow/ice, and unclassed pixels).
+- GHSL `GHS_BUILT_H_ANBH` R2023A (2018, 100 m / 3 arc-seconds WGS84): average net building height in meters over built-up surfaces, avoiding the volume-per-cell dilution of gross building height (`AGBH`) on sparse rural structures.
+
+Permanent water (`80`) and snow/ice (`70`) always map to `0.0` m. Built-up pixels (`50`) use GHSL `ANBH` when valid `> 0.0` m and fall back to `10.0` m otherwise. All other WorldCover classes use ETH canopy height when valid (`!= 255`), falling back to fixed ITU-R P.1812 Table 2 heights (`15.0` m for tree cover `10` and mangroves `95`, `0.0` m for shrubland `20` and open/rural classes or nodata `0`). Endpoints `0` and `-1` always keep `clutter_height_m == 0.0` per ITU-R P.1812-8 Section 3.2.1 (with raw endpoint heights logged in metadata), while `land_cover_class` keeps the WorldCover 2020 code at every sample.
+
+Passing `clutter="default"` suppresses the `>= 3000.0` MHz missing-clutter `UserWarning` and records `clutter_skipped=False` and `clutter_stack` in `metadata`. That `3000` MHz threshold is a GigaSpatial heuristic grounded in the UK Ofcom uncluttered-SRTM benchmark below, not an ITU-R P.1812-8 rule.
+
+Outputs built with the default clutter stack should carry the dataset attributions and DOIs:
+
+- ESA WorldCover 2020: © ESA WorldCover project 2020 / Contains modified Copernicus Sentinel data (2020) processed by ESA WorldCover consortium. DOI: [10.5281/zenodo.5571936](https://doi.org/10.5281/zenodo.5571936).
+- ETH Global Canopy Height 2020: Lang, N., Jetz, W., Schindler, K. & Wegner, J. D. (2023). *Nature Ecology & Evolution* 7, 1778-1789, DOI: [10.1038/s41559-023-02206-6](https://doi.org/10.1038/s41559-023-02206-6); dataset DOI: [10.3929/ethz-b-000609802](https://doi.org/10.3929/ethz-b-000609802).
+- GHSL `GHS-BUILT-H` R2023A (`GHS_BUILT_H_ANBH`): Pesaresi, M. & Politis, P. (2023). *GHS-BUILT-H R2023A - GHS building height, derived from AW3D30, SRTM30, and Sentinel2 composite (2018)*. European Commission, Joint Research Centre (JRC). DOI: [10.2905/85005901-3A49-48DD-9D19-6261354F56FE](https://doi.org/10.2905/85005901-3A49-48DD-9D19-6261354F56FE).
 
 ### Numerical parity and single-core speed
 
@@ -177,6 +195,14 @@ Published P.1812 evaluations on Ofcom measurements give helpful context, though 
 Both Phase 1 diffraction (`LinkBudgetAnalyzer` and `LOSAnalyzer`) and the uncluttered P.1812-8 benchmark use SRTM 30 m surface-model elevation as `h` with no added clutter (`R = 0`), missing unresolved trees, hedgerows, buildings, and embankments.
 
 Because those above-ground obstacles are missing, predicted path loss tends to be lower (stronger predicted signal) than real measurements at higher frequencies and low receiver heights. In the UK Ofcom 30 m SRTM benchmark with a 1.5 m vehicle-roof receiver at 5850.00 MHz, pooled mean bias is -5.96 dB (15.17 dB RMSE), Merthyr Tydfil has -5.22 dB bias (17.00 dB RMSE), Scar Hill has -0.36 dB bias (10.62 dB RMSE), and flat Boston has -12.29 dB mean bias (16.97 dB RMSE), where 40.3% (403 of 1,000) of sampled links appear line-of-sight on uncluttered SRTM. Roadside hedgerows, trees, farm buildings, and embankments absent from SRTM are the likely cause of that extra attenuation. Elevated mast or rooftop antennas clear much of the near-ground clutter seen at 1.5 m, but you should still treat uncluttered predictions at 3 GHz and above as optimistic when paths cross vegetation or buildings.
+
+### SRTM partial-DSM double-counting
+
+SRTM 30 m is a C-band radar surface model, not a bare-earth digital terrain model. Its elevations already retain partial canopy and building height across interior profile points `h[1:-1]` as well as at the transmitter and receiver endpoints used to derive `hts` and `hrs`. Adding ETH canopy height and GHSL `ANBH` on top of SRTM surface-model elevation used as `h` can therefore partially double-count obstructions along densely wooded or urban paths.
+
+### Inland radio-climatic zone default (ITU-R P.1812-8 Section 3.3)
+
+When `zone=None`, `p1812_path_loss`, `PathProfileBuilder`, and `LinkBudgetAnalyzer` treat every sample as inland (`zone=4`) with `dct_km = dcr_km = 500.0` km (`zone_source="default_inland"`). Under ITU-R P.1812-8 Section 3.3, that assumption misses coastal and over-sea ducting at coastal sites such as Boston, UK. GigaSpatial does not derive radio-climatic zones automatically from coastline datasets; supply explicit `zone`, `dct_km`, and `dcr_km` on coastal or maritime links.
 
 ### Missing atmospheric data
 

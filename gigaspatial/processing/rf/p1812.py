@@ -17,7 +17,7 @@ Modified on 2026-12-13 for GigaSpatial:
   ``DN`` fallback, and temperate sea-level default ``N0 = 325.0``.
 - Removed file-logging I/O, SG3 CSV parsers, and clutter-code tables.
 - Adapted API and units to GigaSpatial conventions (``frequency_mhz``,
-  ``polarization`` in ``{"H", "V"}``, bare-earth inland defaults, frozen
+  ``polarization`` in ``{"H", "V"}``, inland zone defaults, frozen
   ``P1812Result``).
 - Enforced strict ``ValueError`` domain validation without printing warnings.
 - Applied single-profile NumPy cleanups (``np.max``/``np.min``,
@@ -262,7 +262,7 @@ def _validate_inputs(
     rx_gain_dbi: float = 0.0,
     flag4: bool = False,
 ) -> _ValidatedInputs:
-    """Strictly validate all ITU-R P.1812-8 inputs and apply bare-earth defaults."""
+    """Strictly validate all ITU-R P.1812-8 inputs and apply inland zone and zero-clutter defaults."""
     try:
         d = np.asarray(distances_km, dtype=np.float64)
         h = np.asarray(elevations_m, dtype=np.float64)
@@ -1294,8 +1294,8 @@ def p1812_path_loss(
         ``UserWarning`` because ITU-R P.1812-8 Table 1 specifies a 0.25 km
         lower bound.
     elevations_m : array-like
-        1D bare-earth terrain elevations AMSL in meters, matching
-        ``distances_km``.
+        1D terrain height ``h`` AMSL in meters (with SRTM, surface-model
+        elevation used as ``h``), matching ``distances_km``.
     tx_height_m : float
         TX antenna center height above ground level (m), within ``[1, 3000]``.
     rx_height_m : float
@@ -1321,7 +1321,7 @@ def p1812_path_loss(
     clutter_heights_m : array-like, optional
         1D non-negative representative clutter heights (m) matching
         ``distances_km``. Added to interior points only (indices ``1`` through
-        ``n - 2``); endpoints ``0`` and ``-1`` stay at bare terrain per
+        ``n - 2``); endpoints ``0`` and ``-1`` stay at terrain height ``h`` per
         ITU-R P.1812-8 Section 3.2.1. Defaults to ``None`` (no added clutter).
         When ``frequency_mhz >= 3000.0`` and ``clutter_heights_m is None``, a
         ``UserWarning`` is emitted; pass an explicit array (including zeros) to
