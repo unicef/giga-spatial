@@ -163,6 +163,7 @@ class Config(BaseSettings):
             "poi": "poi",
             "zonal": "zonal",
             "nasa_srtm": "nasa_srtm",
+            "esa_worldcover": "esa_worldcover",
             "transmission_node": "transmission_node",
             "wireless_site": "wireless_site",
             "wireless_access_service": "wireless_access_service",

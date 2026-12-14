@@ -40,6 +40,7 @@ __getattr__, __dir__, _exports = attach(
         ],
         "gigaspatial.handlers.rwi": ["RWIHandler"],
         "gigaspatial.handlers.nasa.srtm": ["NasaSRTMHandler"],
+        "gigaspatial.handlers.esa_worldcover": ["ESAWorldCoverHandler"],
         "gigaspatial.handlers.wri.aqueduct_flood": ["AqueductFloodHandler"],
         "gigaspatial.handlers.wri.global_power_plant": ["GlobalPowerPlantHandler"],
         "gigaspatial.handlers.osm.roads": ["OSMRoadsHandler"],
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
     )
     from gigaspatial.handlers.rwi import RWIHandler
     from gigaspatial.handlers.nasa.srtm import NasaSRTMHandler
+    from gigaspatial.handlers.esa_worldcover import ESAWorldCoverHandler
     from gigaspatial.handlers.wri.aqueduct_flood import AqueductFloodHandler
     from gigaspatial.handlers.wri.global_power_plant import GlobalPowerPlantHandler
     from gigaspatial.handlers.osm.roads import OSMRoadsHandler

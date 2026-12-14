@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **ESA WorldCover handler (`gigaspatial/handlers/esa_worldcover.py`)**
+    -   Added `ESAWorldCoverHandler` with its config, downloader and reader, for the 10 m ESA WorldCover maps of 2020 (v100) and 2021 (v200) on the public `esa-worldcover` S3 bucket. `year` defaults to 2021. A geometry or a country resolves to the land tiles listed in the published grid, and `load_data` returns a `TifProcessor` per tile.
+    -   Added `ESAWorldCoverClass`, an `IntEnum` of the 11 class codes with their Product User Manual names, and `config.attribution` and `config.doi` for the configured year.
+    -   Added module-level 3x3 degree tile helpers (`tile_name`, `tile_bounds`, `tiles_for_geometry`, `load_tile_names`) for other datasets on the same grid.
+
 -   **Decoupled `ConnectionPlanner` `bridge_filter` and analyzer helpers (`gigaspatial/processing/network/planning.py`, `gigaspatial/processing/elevation/los_analyzer.py`, `gigaspatial/processing/rf/link_budget.py`)**
     -   Added `bridge_filter: Optional[Callable[[pd.DataFrame], np.ndarray]] = None` to `ConnectionPlanner.__init__`, passing a candidate bridges `DataFrame` (`u`, `v`, `start_lat`, `start_lon`, `end_lat`, `end_lon`, `length`) when `bridge_cost` is set and candidates exist, strictly validating a length-matched 1D boolean array return value (`ValueError` otherwise), filtering `_bridge_candidates` before planning while keeping linear `bridge_cost * length` pricing, and keeping `gigaspatial.processing.network` free of `elevation` and `rf` imports.
     -   Recorded `candidates`, `offered`, and `used` bridge counts in `ConnectionPlan.metadata["bridges"]` (preserving existing `offered` and `used` keys and behavior when `bridge_filter` is `None`).
