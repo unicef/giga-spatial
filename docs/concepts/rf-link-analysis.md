@@ -6,7 +6,7 @@ This page explains how those models go beyond plain geometric line-of-sight, how
 
 - Choose between geometric **line-of-sight analysis** (`LOSAnalyzer`), point-to-point link budgets (`LinkBudgetAnalyzer`), and filtered microwave **bridges** in `ConnectionPlanner`.
 - Read a `LinkBudgetResult`, keep clear-air loss and rain outage distinct, and handle `None` or `NaN` values when `itur` is not installed.
-- Judge where bare-earth terrain modeling holds up and where missing buildings, trees, or atmospheric data introduce bias.
+- Judge where SRTM surface-model terrain profiles hold up and where missing buildings, trees, or atmospheric data introduce bias.
 
 See the [RF link analysis API](../api/rf.md) for signatures and [ADR 0015](../adr/0015-rf-link-analysis-architecture.md) for module boundaries.
 
@@ -135,7 +135,7 @@ print(result.summary())
 
 GigaSpatial includes a pure-NumPy implementation of Recommendation ITU-R P.1812-8 (30 MHz to 6000 MHz, 1% to 50% time percentage). You can call `p1812_path_loss` directly from `gigaspatial.processing.rf` or select `propagation_model="p1812"` in `LinkBudgetAnalyzer`.
 
-Under `"p1812"`, `LinkBudgetAnalyzer` adds optional ITU-R P.676 gaseous absorption onto `p1812.basic_transmission_loss_db` (since P.1812 omits gas loss) and attaches the frozen `P1812Result` as `LinkBudgetResult.p1812_result`. P.530 multipath and rain outage accounting stay unchanged, and offline profiles can supply an optional `clutter_height_m` column. A `"clear"` verdict requires median diffraction `p1812.ld50_db <= 0.5` dB regardless of `p1812_time_pct`, and values of `p1812_time_pct < 50.0` model enhanced signal levels (ducting or interference) rather than fade margin. See the [RF API reference](../api/rf.md#itu-r-p1812-8-path-loss) for signatures, parameter bounds, defaults, and warnings.
+Under `"p1812"`, `LinkBudgetAnalyzer` defaults to `spacing_m=30.0` when `num_points` is omitted (matching ITU-R P.1812-8 Section 3.2.1) and accepts custom clutter via `PathProfileBuilder`, `RasterClutterSource`, `TifProcessor`, GeoTIFF paths, or `(lats, lons) -> clutter_heights_m` callables. It adds optional ITU-R P.676 gaseous absorption onto `p1812.basic_transmission_loss_db` (since P.1812 omits gas loss) and attaches the frozen `P1812Result` as `LinkBudgetResult.p1812_result`. SRTM 30 m is a C-band radar surface model whose elevation is left untouched as `h`, while representative clutter heights apply to interior samples only (`0.0` m at terminal endpoints `0` and `-1`, with ignored endpoint heights recorded in metadata). P.530 multipath and rain outage accounting stay unchanged, and offline profiles can supply an optional `clutter_height_m` column. A `"clear"` verdict requires median diffraction `p1812.ld50_db <= 0.5` dB regardless of `p1812_time_pct`, and values of `p1812_time_pct < 50.0` model enhanced signal levels (ducting or interference) rather than fade margin. See the [RF API reference](../api/rf.md#itu-r-p1812-8-path-loss) for signatures, parameter bounds, defaults, and warnings.
 
 ### Numerical parity and single-core speed
 
@@ -145,10 +145,10 @@ On one Apple M1 Pro CPU core, evaluating every distance ring along 360 radials o
 
 ### UK Ofcom field accuracy
 
-The accuracy benchmark tested bare-earth inland defaults (clutter height 0 m, 17 m TX, 1.5 m RX, vertical polarization) over NASA SRTM 30 m tiles at three rural UK sites (Boston, Merthyr Tydfil, and Scar Hill) at 915.95 MHz and 5850.00 MHz, drawing deterministic 10-bin distance-stratified subsamples of 1,000 valid measurements per site (3,000 pooled per frequency).
+The accuracy benchmark tested inland defaults with no added clutter (clutter height 0 m, 17 m TX, 1.5 m RX, vertical polarization) over NASA SRTM 30 m surface-model elevation used as `h` at three rural UK sites (Boston, Merthyr Tydfil, and Scar Hill) at 915.95 MHz and 5850.00 MHz, drawing deterministic 10-bin distance-stratified subsamples of 1,000 valid measurements per site (3,000 pooled per frequency).
 
-![UK Ofcom bare-earth SRTM 30 m benchmark showing RMSE and mean bias by site and frequency](../assets/rf-link-analysis/ofcom-benchmark-light.svg#only-light)
-![UK Ofcom bare-earth SRTM 30 m benchmark showing RMSE and mean bias by site and frequency](../assets/rf-link-analysis/ofcom-benchmark-dark.svg#only-dark)
+![UK Ofcom uncluttered SRTM 30 m surface-model benchmark showing RMSE and mean bias by site and frequency](../assets/rf-link-analysis/ofcom-benchmark-light.svg#only-light)
+![UK Ofcom uncluttered SRTM 30 m surface-model benchmark showing RMSE and mean bias by site and frequency](../assets/rf-link-analysis/ofcom-benchmark-dark.svg#only-dark)
 
 | Location (terrain) | Frequency (MHz) | Mean bias (dB) | RMSE (dB) | MAE (dB) |
 | --- | --- | --- | --- | --- |
@@ -163,7 +163,7 @@ The accuracy benchmark tested bare-earth inland defaults (clutter height 0 m, 17
 
 All SRTM 30 m rows above use `itur` `DN`. Switching from 90 m to 30 m SRTM reduces pooled RMSE by 0.38 dB at 915.95 MHz and 1.02 dB at 5850.00 MHz, while `itur` `DN` and the temperate 40.0 N-units/km fallback agree within 0.052 dB RMSE across all six 30 m datasets; see [benchmarks/rf_p1812/results.md](https://github.com/unicef/giga-spatial/blob/main/benchmarks/rf_p1812/results.md) for the full 90 m and fallback tables.
 
-Published P.1812 evaluations on Ofcom measurements give helpful context, though the numbers are **not directly comparable** because the P.1812 revisions, clutter inputs, site sets, and sampling differ from our bare-earth P.1812-8 run over three rural sites:
+Published P.1812 evaluations on Ofcom measurements give helpful context, though the numbers are **not directly comparable** because the P.1812 revisions, clutter inputs, site sets, and sampling differ from our uncluttered SRTM surface-model P.1812-8 run over three rural sites:
 
 | Study | P.1812 version | Geospatial inputs and scope | Published RMSE (dB) |
 | --- | --- | --- | --- |
@@ -172,9 +172,9 @@ Published P.1812 evaluations on Ofcom measurements give helpful context, though 
 
 ## Known limitations
 
-### Bare-earth terrain and 5.8 GHz optimistic bias
+### Uncluttered SRTM surface-model terrain and 5.8 GHz optimistic bias
 
-Both Phase 1 diffraction (`LinkBudgetAnalyzer` and `LOSAnalyzer`) and the P.1812-8 benchmark read SRTM elevations with no added clutter (0 m clutter height), leaving out trees, hedgerows, buildings, and embankments.
+Both Phase 1 diffraction (`LinkBudgetAnalyzer` and `LOSAnalyzer`) and the uncluttered P.1812-8 benchmark use SRTM 30 m surface-model elevation as `h` with no added clutter (`R = 0`), missing unresolved trees, hedgerows, buildings, and embankments.
 
 Because those above-ground obstacles are missing, predicted path loss tends to be lower (stronger predicted signal) than real measurements at higher frequencies and low receiver heights. In the UK Ofcom 30 m SRTM benchmark with a 1.5 m vehicle-roof receiver at 5850.00 MHz, pooled mean bias is -5.96 dB (15.17 dB RMSE), Merthyr Tydfil has -5.22 dB bias (17.00 dB RMSE), Scar Hill has -0.36 dB bias (10.62 dB RMSE), and flat Boston has -12.29 dB mean bias (16.97 dB RMSE), where 40.3% (403 of 1,000) of sampled links appear line-of-sight on uncluttered SRTM. Roadside hedgerows, trees, farm buildings, and embankments absent from SRTM are the likely cause of that extra attenuation. Elevated mast or rooftop antennas clear much of the near-ground clutter seen at 1.5 m, but you should still treat uncluttered predictions at 3 GHz and above as optimistic when paths cross vegetation or buildings.
 

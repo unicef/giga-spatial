@@ -104,7 +104,8 @@ def test_rf_bare_import_is_lazy_and_isolated():
         "'gigaspatial.processing.rf.free_space', 'gigaspatial.processing.rf.diffraction', "
         "'gigaspatial.processing.rf.rain', 'gigaspatial.processing.rf.multipath', "
         "'gigaspatial.processing.rf.atmosphere', 'gigaspatial.processing.rf._batch', "
-        "'gigaspatial.processing.rf.link_budget', 'gigaspatial.processing.rf.p1812']; "
+        "'gigaspatial.processing.rf.link_budget', 'gigaspatial.processing.rf.p1812', "
+        "'gigaspatial.processing.rf.clutter', 'gigaspatial.processing.rf.profile']; "
         "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
     )
     result = subprocess.run(
@@ -123,7 +124,9 @@ def test_rf_atmosphere_and_propagation_submodules_do_not_eagerly_import_itur():
         "rain_specific_attenuation, rain_outage_probability, "
         "multipath_outage_probability, resolve_gaseous_attenuation, resolve_rain_outage, "
         "RadioConfig, LinkBudgetConfig, LinkBudgetResult, LinkBudgetAnalyzer, "
-        "P1812Result, p1812_path_loss; "
+        "P1812Result, p1812_path_loss, "
+        "ClutterSample, ClutterSource, RasterClutterSource, "
+        "CallableClutterSource, PathProfileBuilder; "
         "print('itur' in sys.modules and 'itur' not in before)"
     )
     result = subprocess.run(
@@ -154,6 +157,7 @@ def test_rf_pure_propagation_modules_do_not_import_elevation():
         "multipath.py",
         "atmosphere.py",
         "p1812.py",
+        "clutter.py",
     ):
         tree = ast.parse((rf_dir / module_name).read_text())
         for node in ast.walk(tree):

@@ -39,6 +39,15 @@ __getattr__, __dir__, __all__ = attach(
             "P1812Result",
             "p1812_path_loss",
         ],
+        "gigaspatial.processing.rf.clutter": [
+            "ClutterSample",
+            "ClutterSource",
+            "RasterClutterSource",
+            "CallableClutterSource",
+        ],
+        "gigaspatial.processing.rf.profile": [
+            "PathProfileBuilder",
+        ],
     },
 )
 
@@ -77,3 +86,10 @@ if TYPE_CHECKING:
         P1812Result,
         p1812_path_loss,
     )
+    from gigaspatial.processing.rf.clutter import (
+        ClutterSample,
+        ClutterSource,
+        RasterClutterSource,
+        CallableClutterSource,
+    )
+    from gigaspatial.processing.rf.profile import PathProfileBuilder

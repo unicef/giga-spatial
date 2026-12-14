@@ -495,3 +495,144 @@ def test_los_as_bridge_filter_validates_arguments_and_dataframe(tmp_path):
         fn([{"start_lat": 36.1}])  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="missing required columns"):
         fn(pd.DataFrame({"start_lat": [36.1], "start_lon": [30.1]}))
+
+
+def test_srtm_manager_profile_spacing_m_and_mutual_exclusion(tmp_path):
+    store = LocalDataStore(base_path=tmp_path)
+    (tmp_path / "N36E030.hgt.zip").write_bytes(_create_synthetic_srtm3_zip("N36E030"))
+    manager = SRTMManager(srtm_directory=tmp_path, data_store=store)
+
+    # Backwards-compatible default: 100 samples when neither num_points nor spacing_m is given.
+    default_profile = manager.get_elevation_profile(36.10, 30.10, 36.10, 30.15)
+    assert len(default_profile) == 100
+    assert list(default_profile.columns) == [
+        "distance_km",
+        "latitude",
+        "longitude",
+        "elevation",
+    ]
+
+    # Explicit num_points positional and keyword calls continue working.
+    assert len(manager.get_elevation_profile(36.10, 30.10, 36.10, 30.15, 25)) == 25
+
+    # Metric spacing_m computes max(5, round(distance_km * 1000 / spacing_m) + 1).
+    # At lat 36.10, 0.05 deg lon is ~4.492 km -> at 30 m spacing, ~151 samples.
+    profile_30m = manager.get_elevation_profile(
+        36.10, 30.10, 36.10, 30.15, spacing_m=30.0
+    )
+    total_km = float(profile_30m["distance_km"].iloc[-1])
+    expected_n = max(5, int(round(total_km * 1000.0 / 30.0)) + 1)
+    assert len(profile_30m) == expected_n
+    assert profile_30m["distance_km"].iloc[0] == 0.0
+    assert np.all(np.diff(profile_30m["distance_km"].to_numpy()) > 0.0)
+
+    # Very short path floors at 5 samples.
+    short_profile = manager.get_elevation_profile(
+        36.10, 30.10, 36.10, 30.1003, spacing_m=30.0
+    )
+    assert len(short_profile) == 5
+
+    # Mutual exclusion between explicit num_points and spacing_m.
+    with pytest.raises(ValueError, match="num_points.*spacing_m|spacing_m.*num_points"):
+        manager.get_elevation_profile(
+            36.10, 30.10, 36.10, 30.15, num_points=50, spacing_m=30.0
+        )
+
+    # Invalid spacing_m / num_points rejected.
+    with pytest.raises(ValueError, match="spacing_m"):
+        manager.get_elevation_profile(36.10, 30.10, 36.10, 30.15, spacing_m=0.0)
+    with pytest.raises(ValueError, match="spacing_m"):
+        manager.get_elevation_profile(36.10, 30.10, 36.10, 30.15, spacing_m=-10.0)
+    with pytest.raises(ValueError, match="spacing_m"):
+        manager.get_elevation_profile(36.10, 30.10, 36.10, 30.15, spacing_m=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="num_points"):
+        manager.get_elevation_profile(36.10, 30.10, 36.10, 30.15, num_points=1)
+
+
+def test_srtm_manager_profile_void_interpolation_and_max_void_gap(tmp_path):
+    store = LocalDataStore(base_path=tmp_path)
+    # Linear ramp east-west from 100 m (col 0) to 1300 m (col 1200) -> 1 m per column.
+    cols = np.arange(1201, dtype=np.int16)
+    elev = np.broadcast_to(100 + cols, (1201, 1201)).astype(">i2").copy()
+
+    # Inject a 2-column void at cols 60..61 (~lon 30.05) on lat 36.5 (row 600).
+    elev[595:606, 60:62] = -32768
+    # Inject a 20-column void at cols 60..79 on lat 36.3 (row 840) to test > max_void_gap.
+    elev[835:846, 60:80] = -32768
+    # Inject an all-void strip on lat 36.1 (row 1080).
+    elev[1075:1086, :] = -32768
+
+    (tmp_path / "N36E030.hgt.zip").write_bytes(_create_synthetic_srtm3_zip("N36E030", elev))
+    manager = SRTMManager(srtm_directory=tmp_path, data_store=store)
+
+    # Default interpolate_voids=False preserves NaN voids without raising.
+    raw = manager.get_elevation_profile(36.50, 30.02, 36.50, 30.08, num_points=73)
+    assert np.isnan(raw["elevation"].to_numpy()).any()
+
+    # Isolated short void (<= max_void_gap=10) is linearly filled to match the ramp.
+    filled = manager.get_elevation_profile(
+        36.50, 30.02, 36.50, 30.08, num_points=73, interpolate_voids=True
+    )
+    assert not np.isnan(filled["elevation"].to_numpy()).any()
+    expected_ramp = np.linspace(
+        float(filled["elevation"].iloc[0]),
+        float(filled["elevation"].iloc[-1]),
+        len(filled),
+    )
+    np.testing.assert_allclose(filled["elevation"].to_numpy(), expected_ramp, atol=1e-3)
+
+    # Same short void fails when max_void_gap is tightened below its run length.
+    with pytest.raises(ValueError, match="max_void_gap"):
+        manager.get_elevation_profile(
+            36.50,
+            30.02,
+            36.50,
+            30.08,
+            num_points=73,
+            interpolate_voids=True,
+            max_void_gap=1,
+        )
+
+    # Contiguous void run longer than default max_void_gap=10 raises ValueError.
+    with pytest.raises(ValueError, match="max_void_gap"):
+        manager.get_elevation_profile(
+            36.30, 30.02, 36.30, 30.10, num_points=97, interpolate_voids=True
+        )
+
+    # All-NaN profile raises ValueError when interpolate_voids=True.
+    with pytest.raises(ValueError, match="NaN|void"):
+        manager.get_elevation_profile(
+            36.10, 30.02, 36.10, 30.08, num_points=25, interpolate_voids=True
+        )
+
+    # Negative or boolean max_void_gap raises ValueError.
+    with pytest.raises(ValueError, match="max_void_gap"):
+        manager.get_elevation_profile(
+            36.50, 30.02, 36.50, 30.08, num_points=25, interpolate_voids=True, max_void_gap=-1
+        )
+
+
+def test_elevation_package_imports_zero_clutter_handlers():
+    import ast
+    import gigaspatial.processing.elevation as elev_pkg
+
+    elev_dir = Path(elev_pkg.__file__).parent
+    forbidden = (
+        "esa_worldcover",
+        "eth_canopy_height",
+        "ghsl",
+        "google_obt",
+        "processing.rf",
+        "clutter",
+    )
+    for py_file in sorted(elev_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for token in forbidden:
+                        assert token not in alias.name, f"{py_file.name} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                for token in forbidden:
+                    assert token not in module, f"{py_file.name} imports from {module}"
