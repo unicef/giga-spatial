@@ -18,6 +18,8 @@ POLARIZATION_COS_2TAU: dict[str, float] = {
 
 
 def validate_finite_scalar(value: float, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite number, not bool.")
     val = float(value)
     if not np.isfinite(val):
         raise ValueError(f"{name} must be finite.")
@@ -25,6 +27,8 @@ def validate_finite_scalar(value: float, name: str) -> float:
 
 
 def validate_positive_scalar(value: float, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite positive number, not bool.")
     val = float(value)
     if not np.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be finite and strictly positive.")
@@ -32,10 +36,21 @@ def validate_positive_scalar(value: float, name: str) -> float:
 
 
 def validate_non_negative_scalar(value: float, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite non-negative number, not bool.")
     val = float(value)
     if not np.isfinite(val) or val < 0.0:
         raise ValueError(f"{name} must be finite and non-negative.")
     return val
+
+
+def validate_int_min(value: object, name: str, minimum: int) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}.")
+    int_val = int(value)
+    if int_val < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {int_val}.")
+    return int_val
 
 
 def validate_itu_frequency_mhz(frequency_mhz: float) -> float:

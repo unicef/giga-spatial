@@ -295,40 +295,112 @@ class SRTMManager:
         start_lon: float,
         end_lat: float,
         end_lon: float,
-        num_points: int = 100,
+        num_points: Optional[int] = None,
+        *,
+        spacing_m: Optional[float] = None,
+        interpolate_voids: bool = False,
+        max_void_gap: int = 10,
     ) -> pd.DataFrame:
         """
-        Get elevation profile between two points.
+        Get an SRTM surface-model elevation profile between two points.
 
-        Uses linear interpolation between points and automatically handles multiple SRTM tiles.
-        For more accurate great circle paths over long distances, consider using geopy.
+        Samples points linearly in latitude and longitude across one or more
+        SRTM tiles. SRTM is a C-band radar digital surface model (not
+        bare-earth terrain), and the returned ``elevation`` values are raw
+        sampled heights in meters.
 
         Parameters
         ----------
         start_lat : float
-            Starting latitude in decimal degrees
+            Starting latitude in decimal degrees.
         start_lon : float
-            Starting longitude in decimal degrees
+            Starting longitude in decimal degrees.
         end_lat : float
-            Ending latitude in decimal degrees
+            Ending latitude in decimal degrees.
         end_lon : float
-            Ending longitude in decimal degrees
-        num_points : int, default=100
-            Number of sample points along the path
+            Ending longitude in decimal degrees.
+        num_points : int, optional
+            Number of sample points along the path (integer >= 2). Defaults to
+            ``100`` when neither ``num_points`` nor ``spacing_m`` is given.
+            Mutually exclusive with ``spacing_m``.
+        spacing_m : float, optional
+            Target sample spacing along the path in meters (> 0). Computes
+            ``max(5, round(distance_km * 1000 / spacing_m) + 1)`` samples.
+            Mutually exclusive with ``num_points``.
+        interpolate_voids : bool, default=False
+            When ``True``, linearly fill isolated NaN SRTM void runs up to
+            ``max_void_gap`` contiguous samples. Raises ``ValueError`` if all
+            samples are NaN or any contiguous void run exceeds ``max_void_gap``.
+        max_void_gap : int, default=10
+            Maximum contiguous NaN void run length (in samples) permitted when
+            ``interpolate_voids=True``.
 
         Returns
         -------
         pd.DataFrame
-            DataFrame with columns: distance_km, latitude, longitude, elevation
+            DataFrame with columns: distance_km, latitude, longitude, elevation.
 
         Raises
         ------
+        ValueError
+            If both ``num_points`` and ``spacing_m`` are provided, if any
+            sampling parameter is invalid, or if ``interpolate_voids=True``
+            encounters an all-NaN profile or a contiguous void run longer than
+            ``max_void_gap``.
         FileNotFoundError
-            If any required SRTM tile along the path is not available
+            If any required SRTM tile along the path is not available.
         """
+        if num_points is not None and spacing_m is not None:
+            raise ValueError(
+                "Cannot specify both 'num_points' and 'spacing_m'."
+            )
+        if not isinstance(interpolate_voids, bool):
+            raise ValueError(
+                f"interpolate_voids must be a bool, got {type(interpolate_voids).__name__}."
+            )
+        if isinstance(max_void_gap, (bool, np.bool_)) or not isinstance(
+            max_void_gap, (int, np.integer)
+        ) or int(max_void_gap) < 0:
+            raise ValueError(
+                f"max_void_gap must be an integer >= 0, got {max_void_gap!r}."
+            )
+        resolved_max_void_gap = int(max_void_gap)
+
+        if spacing_m is not None:
+            if isinstance(spacing_m, (bool, np.bool_)):
+                raise ValueError(
+                    f"spacing_m must be a finite positive number, got {spacing_m!r}."
+                )
+            try:
+                spacing_val = float(spacing_m)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"spacing_m must be a finite positive number, got {spacing_m!r}."
+                ) from exc
+            if not np.isfinite(spacing_val) or spacing_val <= 0.0:
+                raise ValueError(
+                    f"spacing_m must be a finite positive number, got {spacing_m!r}."
+                )
+            total_distance_km = self._haversine_distance_km(
+                start_lat, start_lon, end_lat, end_lon
+            )
+            resolved_num_points = max(
+                5, int(round(total_distance_km * 1000.0 / spacing_val)) + 1
+            )
+        elif num_points is not None:
+            if isinstance(num_points, (bool, np.bool_)) or not isinstance(
+                num_points, (int, np.integer)
+            ) or int(num_points) < 2:
+                raise ValueError(
+                    f"num_points must be an integer >= 2, got {num_points!r}."
+                )
+            resolved_num_points = int(num_points)
+        else:
+            resolved_num_points = 100
+
         # Generate points along the path (linear interpolation)
-        lats = np.linspace(start_lat, end_lat, num_points)
-        lons = np.linspace(start_lon, end_lon, num_points)
+        lats = np.linspace(start_lat, end_lat, resolved_num_points)
+        lons = np.linspace(start_lon, end_lon, resolved_num_points)
 
         coordinates = np.column_stack((lats, lons))
 
@@ -337,6 +409,11 @@ class SRTMManager:
 
         # Calculate distances using Haversine formula
         distances = self._calculate_cumulative_distances(lats, lons)
+
+        if interpolate_voids:
+            elevations = self._interpolate_elevation_voids(
+                distances, elevations, resolved_max_void_gap
+            )
 
         # Create DataFrame
         profile = pd.DataFrame(
@@ -349,6 +426,53 @@ class SRTMManager:
         )
 
         return profile
+
+    @staticmethod
+    def _haversine_distance_km(
+        start_lat: float, start_lon: float, end_lat: float, end_lon: float
+    ) -> float:
+        """Compute great-circle distance in kilometers between two WGS84 points."""
+        R = 6371.0
+        lat1, lon1 = np.radians(start_lat), np.radians(start_lon)
+        lat2, lon2 = np.radians(end_lat), np.radians(end_lon)
+        dlat = lat2 - lat1
+        dlon = lon2 - lon1
+        a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+        c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
+        return float(R * c)
+
+    @staticmethod
+    def _interpolate_elevation_voids(
+        distances: np.ndarray, elevations: np.ndarray, max_void_gap: int
+    ) -> np.ndarray:
+        """Linearly fill NaN void runs up to ``max_void_gap`` contiguous samples."""
+        elev = np.asarray(elevations, dtype=np.float64).copy()
+        nan_mask = np.isnan(elev)
+        if not nan_mask.any():
+            return elev
+        if nan_mask.all():
+            raise ValueError(
+                "Elevation profile contains only NaN void samples; cannot interpolate."
+            )
+
+        padded = np.concatenate(([False], nan_mask, [False]))
+        transitions = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(transitions == 1)
+        ends = np.flatnonzero(transitions == -1)
+        max_run = int((ends - starts).max())
+        if max_run > max_void_gap:
+            raise ValueError(
+                f"Elevation profile contains a contiguous NaN void run of {max_run} "
+                f"samples, exceeding max_void_gap={max_void_gap}."
+            )
+
+        x = (
+            distances
+            if len(distances) > 1 and np.all(np.diff(distances) > 0.0)
+            else np.arange(len(elev), dtype=np.float64)
+        )
+        elev[nan_mask] = np.interp(x[nan_mask], x[~nan_mask], elev[~nan_mask])
+        return elev
 
     @staticmethod
     def _calculate_cumulative_distances(
@@ -369,25 +493,15 @@ class SRTMManager:
         np.ndarray
             Cumulative distances in kilometers
         """
-        R = 6371.0  # Earth radius in km
-
         distances = np.zeros(len(lats))
 
         for i in range(1, len(lats)):
-            # Haversine formula
-            lat1, lon1 = np.radians(lats[i - 1]), np.radians(lons[i - 1])
-            lat2, lon2 = np.radians(lats[i]), np.radians(lons[i])
-
-            dlat = lat2 - lat1
-            dlon = lon2 - lon1
-
-            a = (
-                np.sin(dlat / 2) ** 2
-                + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+            distances[i] = distances[i - 1] + SRTMManager._haversine_distance_km(
+                float(lats[i - 1]),
+                float(lons[i - 1]),
+                float(lats[i]),
+                float(lons[i]),
             )
-            c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
-
-            distances[i] = distances[i - 1] + R * c
 
         return distances
 

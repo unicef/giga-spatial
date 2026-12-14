@@ -8,6 +8,7 @@ models and optional ``itur`` atmospheric lookups in
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Union
@@ -54,6 +55,12 @@ from gigaspatial.processing.rf.atmosphere import (
     resolve_gaseous_attenuation,
     resolve_rain_outage,
 )
+from gigaspatial.processing.rf.clutter import (
+    ClutterInput,
+    ClutterSource,
+    resolve_clutter_source,
+    validate_clutter_heights,
+)
 from gigaspatial.processing.rf.diffraction import (
     delta_bullington_diffraction,
     single_knife_edge_diffraction,
@@ -69,6 +76,13 @@ from gigaspatial.processing.rf.p1812 import (
     _MIN_HEIGHT_M as _P1812_MIN_HEIGHT_M,
     p1812_path_loss,
 )
+from gigaspatial.processing.rf.profile import (
+    DEFAULT_P1812_SPACING_M,
+    PathProfileBuilder,
+    _UNSET,
+    attach_clutter_sample,
+    resolve_zone_inputs,
+)
 
 PropagationModel = Literal["itu_p526", "p1812"]
 DiffractionModel = Literal["delta_bullington", "knife_edge"]
@@ -79,6 +93,7 @@ _P1812_DEFAULT_TIME_PCT: float = 50.0
 _P1812_DEFAULT_LOCATION_PCT: float = 50.0
 _P1812_DEFAULT_SIGMA_LOCATION_DB: float = 0.0
 _P1812_CLEAR_LD50_MAX_DB: float = 0.5
+_P526_DEFAULT_NUM_POINTS: int = 200
 
 
 class RadioConfig(BaseModel):
@@ -397,6 +412,37 @@ def _validate_on_error(on_error: Any) -> BatchErrorMode:
     return on_error
 
 
+def _resolve_analyzer_clutter(
+    propagation_model: PropagationModel,
+    clutter: ClutterInput,
+    class_heights: Optional[Mapping[int, float]],
+) -> Optional[ClutterSource]:
+    """Validate and resolve clutter inputs, rejecting clutter under ``itu_p526``."""
+    if propagation_model != "p1812" and (clutter is not None or class_heights is not None):
+        raise ValueError(
+            "Cannot configure clutter with propagation_model='itu_p526'. "
+            "Switch to propagation_model='p1812' or omit clutter."
+        )
+    return resolve_clutter_source(clutter, class_heights=class_heights)
+
+
+def _resolve_sampling_args(
+    propagation_model: PropagationModel,
+    num_points: Optional[int],
+    spacing_m: Optional[float],
+) -> tuple[Optional[int], Optional[float]]:
+    """Resolve mutually exclusive ``num_points`` and ``spacing_m`` defaults."""
+    if num_points is not None and spacing_m is not None:
+        raise ValueError("Cannot specify both 'num_points' and 'spacing_m'.")
+    if num_points is not None:
+        return validate_int_min(num_points, "num_points", 2), None
+    if spacing_m is not None:
+        return None, validate_positive_scalar(spacing_m, "spacing_m")
+    if propagation_model == "p1812":
+        return None, DEFAULT_P1812_SPACING_M
+    return _P526_DEFAULT_NUM_POINTS, None
+
+
 def _validate_p1812_radio_and_heights(
     radio: RadioConfig,
     tx_height_m: Optional[float] = None,
@@ -469,10 +515,15 @@ class LinkBudgetAnalyzer:
         data_store: Optional[DataStore] = None,
         config: Optional[LinkBudgetConfig] = None,
         logger: Any = None,
+        clutter: ClutterInput = None,
+        class_heights: Optional[Mapping[int, float]] = None,
         **config_kwargs: Any,
     ) -> None:
         self.config = _resolve_config(config, config_kwargs)
         self.logger = logger or self.logger
+        self.clutter_source: Optional[ClutterSource] = _resolve_analyzer_clutter(
+            self.config.propagation_model, clutter, class_heights
+        )
         self.los_analyzer = LOSAnalyzer(
             srtm_directory=srtm_directory,
             downloader=downloader,
@@ -480,6 +531,10 @@ class LinkBudgetAnalyzer:
             data_store=data_store,
             config=self.config.los_config,
             logger=self.logger,
+        )
+        self.profile_builder = PathProfileBuilder.from_manager(
+            self.los_analyzer.manager,
+            clutter=self.clutter_source,
         )
         self.logger.debug("LinkBudgetAnalyzer initialized with config: %s", self.config)
 
@@ -489,6 +544,8 @@ class LinkBudgetAnalyzer:
         los_analyzer: LOSAnalyzer,
         config: Optional[LinkBudgetConfig] = None,
         logger: Any = None,
+        clutter: ClutterInput = None,
+        class_heights: Optional[Mapping[int, float]] = None,
         **config_kwargs: Any,
     ) -> "LinkBudgetAnalyzer":
         """Construct a ``LinkBudgetAnalyzer`` composing an existing ``LOSAnalyzer``.
@@ -501,6 +558,9 @@ class LinkBudgetAnalyzer:
                 f"los_analyzer must be a LOSAnalyzer, got {type(los_analyzer).__name__}."
             )
         resolved_cfg = _resolve_config(config, config_kwargs)
+        resolved_clutter = _resolve_analyzer_clutter(
+            resolved_cfg.propagation_model, clutter, class_heights
+        )
         if (
             resolved_cfg.los_config is not None
             and resolved_cfg.los_config != los_analyzer.config
@@ -513,7 +573,12 @@ class LinkBudgetAnalyzer:
 
         instance = cls.__new__(cls)
         instance.config = resolved_cfg
+        instance.clutter_source = resolved_clutter
         instance.los_analyzer = los_analyzer
+        instance.profile_builder = PathProfileBuilder.from_manager(
+            los_analyzer.manager,
+            clutter=resolved_clutter,
+        )
         instance.logger = logger or cls.logger
         instance.logger.debug(
             "LinkBudgetAnalyzer created from existing LOSAnalyzer with config: %s",
@@ -527,6 +592,8 @@ class LinkBudgetAnalyzer:
         manager: SRTMManager,
         config: Optional[LinkBudgetConfig] = None,
         logger: Any = None,
+        clutter: ClutterInput = None,
+        class_heights: Optional[Mapping[int, float]] = None,
         **config_kwargs: Any,
     ) -> "LinkBudgetAnalyzer":
         """Construct a ``LinkBudgetAnalyzer`` sharing an existing ``SRTMManager``."""
@@ -541,6 +608,8 @@ class LinkBudgetAnalyzer:
             los_analyzer=los_analyzer,
             config=resolved_cfg,
             logger=resolved_logger,
+            clutter=clutter,
+            class_heights=class_heights,
         )
 
     @property
@@ -581,9 +650,13 @@ class LinkBudgetAnalyzer:
         radio: RadioConfig,
         tx_height_m: float = 10.0,
         rx_height_m: float = 10.0,
-        num_points: int = 200,
+        num_points: Optional[int] = None,
+        *,
+        spacing_m: Optional[float] = None,
+        clutter: Any = _UNSET,
+        class_heights: Optional[Mapping[int, float]] = None,
     ) -> LinkBudgetResult:
-        """Fetch an SRTM elevation profile and compute the point-to-point link budget.
+        """Fetch an SRTM surface-model elevation profile and compute the link budget.
 
         Parameters
         ----------
@@ -601,8 +674,23 @@ class LinkBudgetAnalyzer:
             Transmitter antenna height above ground level (AGL) in meters.
         rx_height_m : float, default=10.0
             Receiver antenna height above ground level (AGL) in meters.
-        num_points : int, default=200
-            Number of elevation profile sample points along the path.
+        num_points : int or None, default=None
+            Explicit sample count along the path (mutually exclusive with
+            ``spacing_m``). When omitted alongside ``spacing_m``, defaults to
+            ``200`` under ``propagation_model="itu_p526"`` and to
+            ``spacing_m=30.0`` under ``propagation_model="p1812"`` (following
+            ITU-R P.1812-8 Section 3.2.1).
+        spacing_m : float or None, default=None
+            Target metric sample spacing in meters (> 0; mutually exclusive
+            with ``num_points``). Defaults to ``30.0`` m under
+            ``propagation_model="p1812"`` when ``num_points`` is omitted.
+        clutter : ClutterInput, optional
+            Optional per-call clutter source override (``ClutterSource``,
+            ``TifProcessor``, GeoTIFF path, callable, or ``None``). Omit to
+            use the clutter source configured on the analyzer.
+        class_heights : Mapping[int, float], optional
+            Optional class-code-to-height mapping used when ``clutter`` is a
+            per-call categorical raster input.
 
         Returns
         -------
@@ -610,14 +698,36 @@ class LinkBudgetAnalyzer:
             Frozen link-budget result for the link.
         """
         tx_h, rx_h = self._validate_link_inputs(radio, tx_height_m, rx_height_m)
-
-        profile = self.manager.get_elevation_profile(
-            start_lat=start_lat,
-            start_lon=start_lon,
-            end_lat=end_lat,
-            end_lon=end_lon,
-            num_points=num_points,
+        n_points, resolved_spacing_m = _resolve_sampling_args(
+            self.config.propagation_model, num_points, spacing_m
         )
+
+        if self.config.propagation_model == "p1812":
+            profile = self.profile_builder.build(
+                start_lat=start_lat,
+                start_lon=start_lon,
+                end_lat=end_lat,
+                end_lon=end_lon,
+                spacing_m=resolved_spacing_m,
+                num_points=n_points,
+                clutter=clutter,
+                class_heights=class_heights,
+            )
+        else:
+            if clutter is not _UNSET or class_heights is not None:
+                _resolve_analyzer_clutter(
+                    self.config.propagation_model,
+                    None if clutter is _UNSET else clutter,
+                    class_heights,
+                )
+            profile = self.manager.get_elevation_profile(
+                start_lat=start_lat,
+                start_lon=start_lon,
+                end_lat=end_lat,
+                end_lon=end_lon,
+                num_points=n_points,
+                spacing_m=resolved_spacing_m,
+            )
         return self.analyze_profile(
             profile=profile,
             radio=radio,
@@ -631,8 +741,10 @@ class LinkBudgetAnalyzer:
         radio: RadioConfig,
         tx_height_m: float = 10.0,
         rx_height_m: float = 10.0,
-        num_points: int = 200,
+        num_points: Optional[int] = None,
         on_error: BatchErrorMode = "raise",
+        *,
+        spacing_m: Optional[float] = None,
     ) -> gpd.GeoDataFrame:
         """Evaluate point-to-point link budgets for a table of origin-to-target pairs.
 
@@ -651,8 +763,11 @@ class LinkBudgetAnalyzer:
             Default transmitter (origin) antenna height AGL in meters.
         rx_height_m : float, default=10.0
             Default receiver (target) antenna height AGL in meters.
-        num_points : int, default=200
-            Number of elevation profile sample points along each path.
+        num_points : int or None, default=None
+            Explicit sample count along each path (mutually exclusive with
+            ``spacing_m``). When omitted alongside ``spacing_m``, defaults to
+            ``200`` under ``propagation_model="itu_p526"`` and to
+            ``spacing_m=30.0`` under ``propagation_model="p1812"``.
         on_error : {"raise", "row"}, default="raise"
             Per-profile error handling mode. ``"raise"`` preserves the default
             batch schema and ADR 0015's three statuses (``"clear"``,
@@ -661,6 +776,10 @@ class LinkBudgetAnalyzer:
             error rows (``status="error"``, error message in ``error``, numeric
             metrics ``NaN``) while keeping upfront table, schema, and
             coordinate validation fail-fast.
+        spacing_m : float or None, default=None
+            Target metric sample spacing in meters (> 0; mutually exclusive
+            with ``num_points``). Defaults to ``30.0`` m under
+            ``propagation_model="p1812"`` when ``num_points`` is omitted.
 
         Returns
         -------
@@ -695,7 +814,9 @@ class LinkBudgetAnalyzer:
             check_p1812_tx_height=check_tx_h,
             check_p1812_rx_height=check_rx_h,
         )
-        n_points = validate_int_min(num_points, "num_points", 2)
+        n_points, resolved_spacing_m = _resolve_sampling_args(
+            self.config.propagation_model, num_points, spacing_m
+        )
 
         if missing:
             raise ValueError(
@@ -785,6 +906,7 @@ class LinkBudgetAnalyzer:
                     tx_height_m=row_tx_h,
                     rx_height_m=row_rx_h,
                     num_points=n_points,
+                    spacing_m=resolved_spacing_m,
                 )
             except ValueError as exc:
                 if not include_error:
@@ -815,12 +937,14 @@ class LinkBudgetAnalyzer:
         k: Optional[int] = None,
         tx_height_m: float = 10.0,
         rx_height_m: float = 10.0,
-        num_points: int = 200,
+        num_points: Optional[int] = None,
         origin_id_column: Optional[str] = None,
         target_id_column: Optional[str] = None,
         origin_height_column: Optional[str] = None,
         target_height_column: Optional[str] = None,
         on_error: BatchErrorMode = "raise",
+        *,
+        spacing_m: Optional[float] = None,
     ) -> gpd.GeoDataFrame:
         """Discover candidate links between two point sets and evaluate their link budgets.
 
@@ -852,8 +976,10 @@ class LinkBudgetAnalyzer:
             Default origin (transmitter) antenna height AGL in meters.
         rx_height_m : float, default=10.0
             Default target (receiver) antenna height AGL in meters.
-        num_points : int, default=200
-            Number of elevation profile sample points along each path.
+        num_points : int or None, default=None
+            Explicit sample count along each path (mutually exclusive with
+            ``spacing_m``). Defaults to ``200`` under ``"itu_p526"`` and to
+            ``spacing_m=30.0`` under ``"p1812"``.
         origin_id_column : str or None, default=None
             Optional column in ``origins`` holding origin identifiers. Uses
             ``origins.index`` when ``None``.
@@ -868,6 +994,10 @@ class LinkBudgetAnalyzer:
             AGL in meters (mapped to ``target_height_m``).
         on_error : {"raise", "row"}, default="raise"
             Per-profile error handling mode forwarded to :meth:`analyze_pairs`.
+        spacing_m : float or None, default=None
+            Target metric sample spacing in meters (> 0; mutually exclusive
+            with ``num_points``). Defaults to ``30.0`` m under ``"p1812"`` when
+            ``num_points`` is omitted.
 
         Returns
         -------
@@ -921,6 +1051,7 @@ class LinkBudgetAnalyzer:
             rx_height_m=rx_height_m,
             num_points=num_points,
             on_error=resolved_on_error,
+            spacing_m=spacing_m,
         )
 
     def as_bridge_filter(
@@ -929,7 +1060,9 @@ class LinkBudgetAnalyzer:
         tx_height_m: float = 10.0,
         rx_height_m: float = 10.0,
         allow_marginal: bool = False,
-        num_points: int = 200,
+        num_points: Optional[int] = None,
+        *,
+        spacing_m: Optional[float] = None,
     ) -> Callable[[pd.DataFrame], np.ndarray]:
         """Build a batch ``bridge_filter`` callable for ``ConnectionPlanner``.
 
@@ -952,8 +1085,14 @@ class LinkBudgetAnalyzer:
             When ``False``, only ``"clear"`` links pass. When ``True``, both
             ``"clear"`` and ``"marginal"`` links pass (while ``"blocked"``
             links are rejected).
-        num_points : int, default=200
-            Number of elevation profile sample points along each candidate path.
+        num_points : int or None, default=None
+            Explicit sample count along each candidate path (mutually exclusive
+            with ``spacing_m``). Defaults to ``200`` under ``"itu_p526"`` and
+            to ``spacing_m=30.0`` under ``"p1812"``.
+        spacing_m : float or None, default=None
+            Target metric sample spacing in meters (> 0; mutually exclusive
+            with ``num_points``). Defaults to ``30.0`` m under ``"p1812"`` when
+            ``num_points`` is omitted.
 
         Returns
         -------
@@ -968,7 +1107,9 @@ class LinkBudgetAnalyzer:
             raise TypeError(
                 f"allow_marginal must be a bool, got {type(allow_marginal).__name__}."
             )
-        n_points = validate_int_min(num_points, "num_points", 2)
+        n_points, resolved_spacing_m = _resolve_sampling_args(
+            self.config.propagation_model, num_points, spacing_m
+        )
 
         allowed_statuses = ("clear", "marginal") if allow_marginal else ("clear",)
         required_cols = ("start_lat", "start_lon", "end_lat", "end_lon")
@@ -1010,6 +1151,7 @@ class LinkBudgetAnalyzer:
                 tx_height_m=default_tx_h,
                 rx_height_m=default_rx_h,
                 num_points=n_points,
+                spacing_m=resolved_spacing_m,
             )
             error_mask = results["status"] == "error"
             if error_mask.any():
@@ -1068,8 +1210,27 @@ class LinkBudgetAnalyzer:
             float(raw_distances[-1]), "total_distance_km"
         )
 
+        working_profile = profile
+        sampled_clutter_heights: Optional[np.ndarray] = None
+        sampled_clutter_source: Optional[str] = None
+        sampled_ignored_endpoints: Optional[dict[str, float]] = None
+
+        if (
+            self.config.propagation_model == "p1812"
+            and "clutter_height_m" not in profile.columns
+            and self.clutter_source is not None
+            and not profile.attrs.get("clutter_skipped", False)
+        ):
+            working_profile = profile.copy()
+            (
+                sampled_clutter_heights,
+                sampled_clutter_source,
+                sampled_ignored_endpoints,
+                _,
+            ) = attach_clutter_sample(working_profile, self.clutter_source)
+
         los_result = self.los_analyzer.analyze_profile(
-            profile=profile,
+            profile=working_profile,
             tx_height_m=tx_h,
             rx_height_m=rx_h,
             frequency_mhz=radio.frequency_mhz,
@@ -1103,21 +1264,67 @@ class LinkBudgetAnalyzer:
         p1812_result: Optional[P1812Result] = None
         clutter_source: Optional[str] = None
         clutter_skipped: Optional[bool] = None
+        ignored_endpoint_clutter_m: Optional[dict[str, float]] = None
+        zone_source: str = "default_inland"
+        resolved_dct_km: float = 500.0
+        resolved_dcr_km: float = 500.0
 
         if self.config.propagation_model == "p1812":
-            has_clutter_col = "clutter_height_m" in profile.columns
-            if has_clutter_col:
-                effective_clutter = to_float_array(
-                    profile["clutter_height_m"], "clutter_height_m"
-                )
-                clutter_source = "profile"
+            if sampled_clutter_heights is not None:
+                has_clutter = True
+                effective_clutter = sampled_clutter_heights
+                clutter_source = sampled_clutter_source or "custom"
                 clutter_skipped = False
+                ignored_endpoint_clutter_m = sampled_ignored_endpoints
+            elif "clutter_height_m" in profile.columns:
+                has_clutter = True
+                effective_clutter = validate_clutter_heights(
+                    to_float_array(profile["clutter_height_m"], "clutter_height_m"),
+                    expected_len=len(elevations_m),
+                    name="clutter_height_m",
+                )
+                attr_source = profile.attrs.get("clutter_source")
+                if (
+                    isinstance(attr_source, str)
+                    and attr_source
+                    and attr_source != "none"
+                ):
+                    clutter_source = attr_source
+                else:
+                    clutter_source = "profile"
+                clutter_skipped = False
+                attr_ignored = profile.attrs.get("ignored_endpoint_clutter_m")
+                if (
+                    isinstance(attr_ignored, Mapping)
+                    and "tx" in attr_ignored
+                    and "rx" in attr_ignored
+                ):
+                    ignored_endpoint_clutter_m = {
+                        "tx": float(attr_ignored["tx"]),
+                        "rx": float(attr_ignored["rx"]),
+                    }
+                else:
+                    ignored_endpoint_clutter_m = {
+                        "tx": float(effective_clutter[0]),
+                        "rx": float(effective_clutter[-1]),
+                    }
             else:
+                has_clutter = False
                 clutter_source = "none"
                 clutter_skipped = True
+                ignored_endpoint_clutter_m = None
                 # Pass explicit zeros so inner p1812_path_loss does not emit a
                 # duplicate >= 3000 MHz warning while preserving < 0.25 km warnings.
                 effective_clutter = np.zeros_like(elevations_m)
+
+            zone_arr, zone_source, resolved_dct_km, resolved_dcr_km = (
+                resolve_zone_inputs(
+                    profile["zone"].to_numpy() if "zone" in profile.columns else None,
+                    expected_len=len(elevations_m),
+                    dct_km=profile.attrs.get("dct_km", 500.0),
+                    dcr_km=profile.attrs.get("dcr_km", 500.0),
+                )
+            )
 
             p1812_pol: Literal["H", "V"] = "H" if radio.polarization == "H" else "V"
             p1812_result = p1812_path_loss(
@@ -1135,16 +1342,20 @@ class LinkBudgetAnalyzer:
                 sigma_location_db=self.config.p1812_sigma_location_db,
                 polarization=p1812_pol,
                 clutter_heights_m=effective_clutter,
+                zone=zone_arr,
+                dct_km=resolved_dct_km,
+                dcr_km=resolved_dcr_km,
             )
-            if not has_clutter_col and radio.frequency_mhz >= _CLUTTER_WARNING_FREQUENCY_MHZ:
+            if not has_clutter and radio.frequency_mhz >= _CLUTTER_WARNING_FREQUENCY_MHZ:
                 warnings.warn(
                     f"LinkBudgetAnalyzer running propagation_model='p1812' "
                     f"at {radio.frequency_mhz:g} MHz without clutter "
                     "(profile lacks 'clutter_height_m'). Omitting clutter at "
-                    ">= 3000 MHz under-predicts path loss on uncluttered "
-                    "elevation profiles (a GigaSpatial heuristic, not an "
-                    "ITU-R P.1812-8 rule). Supply a 'clutter_height_m' "
-                    "column (including zeros) to silence this warning.",
+                    ">= 3000 MHz under-predicts path loss on SRTM surface-model "
+                    "elevation profiles used as h (a GigaSpatial heuristic, not "
+                    "an ITU-R P.1812-8 rule). Supply a 'clutter_height_m' "
+                    "column (including zeros) or a clutter source to silence "
+                    "this warning.",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -1265,11 +1476,12 @@ class LinkBudgetAnalyzer:
                     "dn_source": p1812_result.dn_source,
                     "n0": p1812_result.n0,
                     "n0_source": p1812_result.n0_source,
-                    "zone_source": "default_inland",
-                    "dct_km": 500.0,
-                    "dcr_km": 500.0,
+                    "zone_source": zone_source,
+                    "dct_km": resolved_dct_km,
+                    "dcr_km": resolved_dcr_km,
                     "clutter_source": clutter_source,
                     "clutter_skipped": clutter_skipped,
+                    "ignored_endpoint_clutter_m": ignored_endpoint_clutter_m,
                 }
             )
             if enhanced_signal_mode:
