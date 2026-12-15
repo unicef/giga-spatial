@@ -147,6 +147,32 @@ def test_rf_symbols_not_exported_at_top_level():
     assert overlap == set()
 
 
+def test_elevation_fresnel_radius_lazy_export_and_not_top_level():
+    import gigaspatial
+    import gigaspatial.processing.elevation as elevation
+
+    assert "fresnel_radius" in elevation.__all__
+    assert "fresnel_radius" not in gigaspatial.__all__
+    assert not hasattr(gigaspatial, "fresnel_radius")
+
+    code = (
+        "import sys; before = set(sys.modules); "
+        "import gigaspatial.processing.elevation; "
+        "forbidden = ["
+        "'gigaspatial.processing.elevation.los_analyzer', "
+        "'gigaspatial.processing.elevation.srtm_manager', "
+        "'gigaspatial.processing.elevation.refractivity']; "
+        "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == ""
+
+
 def test_rf_pure_propagation_modules_do_not_import_elevation():
     rf_dir = Path(importlib.import_module("gigaspatial.processing.rf").__file__).parent
     for module_name in (
