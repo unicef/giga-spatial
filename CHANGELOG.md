@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **Confirmatory UK Ofcom clutter benchmark (`benchmarks/rf_p1812/ofcom_accuracy.py`, `benchmarks/rf_p1812/results.md`, `benchmarks/rf_p1812/README.md`, `docs/concepts/rf-link-analysis.md`)**
+    -   Added `--clutter none|default|table2` through `PathProfileBuilder` (tiles cached under `benchmarks/rf_p1812/.cache/clutter/`), side-by-side `R = 0` vs default clutter reporting, 5850.00 MHz land-cover stratification, reporting-only diagnostics (`R[1]`/`R[n-2]`, Table-2-only, 15 m grid offset), and automatic pre-registered gate checks.
+    -   Recorded the measured scorecard (1 of 13 gates passed; `+13.02` dB / `+13.61` dB positive bias from SRTM partial-DSM double-counting, near-terminal `R[n-2]` diffraction at 1.5 m RX, and ETH canopy height over rural cropland/grassland) in `results.md` and `docs/concepts/rf-link-analysis.md`.
+
 -   **Default P.1812 clutter stack (`gigaspatial/processing/rf/clutter.py`, `gigaspatial/processing/rf/link_budget.py`, `docs/api/rf.md`, `docs/concepts/rf-link-analysis.md`)**
     -   Added `DefaultClutterSource` (lazily exported from `gigaspatial.processing.rf`) and wired `clutter="default"` into `PathProfileBuilder` and `LinkBudgetAnalyzer`, combining `ESAWorldCoverHandler(year=2020)`, `ETHCanopyHeightHandler()` (`layer="height"`), and `GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)` with fixed ITU-R P.1812 Table 2 fallbacks (`80`/`70` -> `0.0` m; `50` -> GHSL `ANBH` when `> 0.0` m else `10.0` m; other classes -> ETH when `!= 255` else `15.0` m for `10`/`95` and `0.0` m otherwise).
     -   Passing `clutter="default"` keeps endpoint clutter at `0.0` m while preserving `land_cover_class` at every sample, suppresses the `>= 3000` MHz missing-clutter warning, and records `clutter_skipped=False` and `clutter_stack` in metadata.
@@ -80,13 +84,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   **GHSL `GHS_BUILT_H` download folder (`gigaspatial/handlers/ghsl.py`)**
+    -   Mapped `GHS_BUILT_H_ANBH` and `GHS_BUILT_H_AGBH` to JRC's shared `GHS_BUILT_H_GLOBE_<release>` parent directory instead of `<product>_GLOBE_<release>`, fixing HTTP 404 errors when fetching live building-height tiles.
+
 -   **Cropping of separate raster tiles (`gigaspatial/handlers/base/reader.py`)**
     -   Fixed `crop_to_source=True` returning uncropped tiles, with no warning, when a load produced several separate `TifProcessor`s (`merge_rasters=False`) in `GHSLDataHandler`, `GoogleOBTHandler` and `WPPopulationHandler`. Each processor in the list is now cropped to the source.
 
 -   **ITU-R P.453 `DN1` sign in k-factor derivation (`gigaspatial/processing/elevation/refractivity.py`)**
--   **GHSL `GHS_BUILT_H` download folder (`gigaspatial/handlers/ghsl.py`)**
-    -   Mapped `GHS_BUILT_H_ANBH` and `GHS_BUILT_H_AGBH` to JRC's shared `GHS_BUILT_H_GLOBE_<release>` parent directory instead of `<product>_GLOBE_<release>`, fixing HTTP 404 errors when fetching live building-height tiles.
-
     -   Fixed the sign of the `DN1` refractivity gradient used to derive k-factors. With `itur` installed, `get_median_k_factor`, `get_clearance_k_factors` and `LOSAnalyzer(k_factors="itu-r-p453")` returned a median k of about 0.81 instead of about 1.315, which overstated Earth bulge and understated clearance. The bug was present since v0.9.7.
 
 -   **`LOSAnalyzer._knife_edge_loss` sign and Fresnel radius deduplication (`gigaspatial/processing/elevation/los_analyzer.py`)**

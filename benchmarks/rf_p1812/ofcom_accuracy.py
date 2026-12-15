@@ -1,8 +1,8 @@
-"""Offline UK Ofcom rural accuracy benchmark for internal ITU-R P.1812-8 over SRTM.
+"""Offline UK Ofcom rural accuracy benchmark for ITU-R P.1812-8 over SRTM.
 
-Evaluates bare-earth SRTM ITU-R P.1812-8 predictions against Ofcom sub-6 GHz
-drive-test measurements at Boston, Merthyr Tydfil, and Scar Hill (915.95 MHz
-and 5850.00 MHz).
+Evaluates SRTM surface-model elevation used as ``h`` (with optional clutter
+through ``PathProfileBuilder``) against Ofcom sub-6 GHz drive-test measurements
+at Boston, Merthyr Tydfil, and Scar Hill (915.95 MHz and 5850.00 MHz).
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import contextlib
 from dataclasses import asdict, dataclass
 import importlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -34,12 +35,23 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from gigaspatial.core.io.local_data_store import LocalDataStore  # noqa: E402
+from gigaspatial.handlers.esa_worldcover import ESAWorldCoverHandler  # noqa: E402
+from gigaspatial.handlers.eth_canopy_height import ETHCanopyHeightHandler  # noqa: E402
+from gigaspatial.handlers.ghsl import GHSLDataHandler  # noqa: E402
 from gigaspatial.handlers.nasa.srtm import NasaSRTMConfig, NasaSRTMDownloader  # noqa: E402
 from gigaspatial.processing.elevation.srtm_manager import SRTMManager  # noqa: E402
+from gigaspatial.processing.rf.clutter import (  # noqa: E402
+    WORLDCOVER_TABLE2_HEIGHTS_M,
+    CallableClutterSource,
+    ClutterSource,
+    DefaultClutterSource,
+)
 from gigaspatial.processing.rf.p1812 import p1812_path_loss  # noqa: E402
+from gigaspatial.processing.rf.profile import PathProfileBuilder  # noqa: E402
 
 SRTMResolution = Literal["30m", "90m"]
 DNMode = Literal["itur", "climate_zone_fallback"]
+ClutterMode = Literal["none", "default", "table2"]
 
 _EARTH_RADIUS_KM: float = 6371.0
 MIN_DISTANCE_KM: float = 0.25
@@ -50,9 +62,37 @@ RMSE_TARGET_915_DB: float = 15.0
 RMSE_TARGET_5850_DB: float = 16.0
 BIAS_TARGET_MIN_DB: float = -10.0
 BIAS_TARGET_MAX_DB: float = 6.0
+GRID_OFFSET_DIAGNOSTIC_M: float = 15.0
+
+# Pre-registered Phase 2b confirmatory gates (frozen prior to benchmark run).
+GATE_5850_POOLED_RMSE_DB: float = 13.5
+GATE_5850_POOLED_BIAS_MIN_DB: float = -4.0
+GATE_5850_POOLED_BIAS_MAX_DB: float = 4.0
+GATE_5850_SITE_RMSE_DB: float = 15.5
+GATE_5850_SITE_BIAS_MIN_DB: float = -7.5
+GATE_5850_SITE_BIAS_MAX_DB: float = 5.0
+GATE_915_POOLED_RMSE_DB: float = 9.5
+GATE_915_SITE_RMSE_DB: float = 11.0
+GATE_915_POOLED_BIAS_MIN_DB: float = -4.0
+GATE_915_POOLED_BIAS_MAX_DB: float = 4.0
+
+LandCoverStratum = Literal["vegetated_dominant", "built_up_dominant", "open_uncluttered"]
+ClutterPositionStratum = Literal["near_terminal", "interior_only", "uncluttered"]
+LAND_COVER_STRATA_ORDER: tuple[LandCoverStratum, ...] = (
+    "vegetated_dominant",
+    "built_up_dominant",
+    "open_uncluttered",
+)
+CLUTTER_POSITION_STRATA_ORDER: tuple[ClutterPositionStratum, ...] = (
+    "near_terminal",
+    "interior_only",
+    "uncluttered",
+)
+_WORLDCOVER_BUILT_UP_CODE: int = 50
 DEFAULT_CACHE_DIR: Path = Path(__file__).resolve().parent / ".cache"
 DEFAULT_OFCOM_SUBDIR: str = "ofcom"
 DEFAULT_SRTM_SUBDIR: str = "srtm"
+DEFAULT_CLUTTER_SUBDIR: str = "clutter"
 DEFAULT_SRTM_CACHE_SIZE: int = 16
 OFCOM_OPEN_DATA_PAGE_URL: str = "https://www.ofcom.org.uk/about-ofcom/our-research/opendata"
 OFCOM_DATASET_TITLE: str = (
@@ -634,6 +674,336 @@ class FileEvaluationSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class PooledEvaluationSummary:
+    """Pooled error statistics across all evaluated sites for one arm, frequency, and DN mode."""
+
+    arm: str
+    frequency_mhz: float
+    dn_mode: DNMode
+    sample_count: int
+    mean_bias_db: float
+    rmse_db: float
+    mae_db: float
+    p90_abs_error_db: float
+
+
+@dataclass(frozen=True, slots=True)
+class StratumSummary:
+    """Error summary statistics for one stratified subset of links."""
+
+    stratum: str
+    sample_count: int
+    mean_bias_db: Optional[float]
+    rmse_db: Optional[float]
+    mae_db: Optional[float]
+    p90_abs_error_db: Optional[float]
+    mean_delta_loss_db: Optional[float] = None
+    baseline_mean_bias_db: Optional[float] = None
+    baseline_rmse_db: Optional[float] = None
+
+
+@dataclass(frozen=True, slots=True)
+class StratifiedBreakdown:
+    """Collection of stratum error summaries for one scope (pooled or site) and frequency."""
+
+    scope: str
+    frequency_mhz: float
+    dn_mode: DNMode
+    strata: tuple[StratumSummary, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GateCheckResult:
+    """Pass/fail record for one pre-registered Phase 2b confirmatory gate."""
+
+    gate_id: str
+    description: str
+    frequency_mhz: float
+    scope: str
+    metric: str
+    measured_value: float
+    threshold_desc: str
+    passed: bool
+
+
+def classify_land_cover_dominance(
+    clutter_heights_m: NDArray[np.float64],
+    land_cover_class: Optional[pd.arrays.IntegerArray],
+) -> LandCoverStratum:
+    """Classify a path by dominant interior clutter type (built-up vs vegetated vs open).
+
+    Inspects interior samples ``1 .. n-2`` (matching ITU-R P.1812-8 Section 3.2.1):
+    - ``"open_uncluttered"`` when every interior clutter height is ``0.0`` m.
+    - ``"built_up_dominant"`` when total interior clutter height on ESA WorldCover
+      class ``50`` (Built-up) strictly exceeds total interior clutter height on
+      all non-built-up classes.
+    - ``"vegetated_dominant"`` otherwise (non-zero interior clutter dominated by
+      tree cover / canopy height).
+    """
+    r = np.asarray(clutter_heights_m, dtype=np.float64)
+    if r.ndim != 1 or r.size < 3:
+        return "open_uncluttered"
+    interior_r = r[1:-1]
+    if not np.any(interior_r > 0.0):
+        return "open_uncluttered"
+    if land_cover_class is None:
+        return "vegetated_dominant"
+
+    interior_lc = land_cover_class[1:-1]
+    is_built = np.asarray(
+        [
+            (not pd.isna(code)) and int(code) == _WORLDCOVER_BUILT_UP_CODE
+            for code in interior_lc
+        ],
+        dtype=bool,
+    )
+    built_sum = float(np.sum(interior_r[is_built]))
+    veg_sum = float(np.sum(interior_r[~is_built]))
+    if built_sum > veg_sum:
+        return "built_up_dominant"
+    return "vegetated_dominant"
+
+
+def classify_clutter_position(
+    clutter_heights_m: NDArray[np.float64],
+) -> ClutterPositionStratum:
+    """Classify a path by whether clutter appears at near-terminal samples ``R[1]``/``R[n-2]``."""
+    r = np.asarray(clutter_heights_m, dtype=np.float64)
+    if r.ndim != 1 or r.size < 3:
+        return "uncluttered"
+    if float(r[1]) > 0.0 or float(r[-2]) > 0.0:
+        return "near_terminal"
+    if r.size > 4 and np.any(r[2:-2] > 0.0):
+        return "interior_only"
+    return "uncluttered"
+
+
+def summarize_stratified_errors(
+    predicted_db: NDArray[np.float64] | Sequence[float],
+    measured_db: NDArray[np.float64] | Sequence[float],
+    labels: Sequence[str],
+    *,
+    baseline_predicted_db: Optional[NDArray[np.float64] | Sequence[float]] = None,
+    strata_order: Optional[Sequence[str]] = None,
+) -> tuple[StratumSummary, ...]:
+    """Compute per-stratum bias, RMSE, MAE, p90 |err|, and optional baseline delta."""
+    pred = np.asarray(predicted_db, dtype=np.float64)
+    meas = np.asarray(measured_db, dtype=np.float64)
+    base = (
+        np.asarray(baseline_predicted_db, dtype=np.float64)
+        if baseline_predicted_db is not None
+        else None
+    )
+    if pred.shape != meas.shape or len(labels) != pred.size:
+        raise ValueError("predicted_db, measured_db, and labels must have matching lengths.")
+    if base is not None and base.shape != pred.shape:
+        raise ValueError("baseline_predicted_db must match predicted_db shape.")
+
+    label_arr = np.asarray(list(labels), dtype=object)
+    ordered_names = (
+        list(strata_order)
+        if strata_order is not None
+        else sorted(set(labels))
+    )
+    summaries: list[StratumSummary] = []
+    for name in ordered_names:
+        mask = label_arr == name
+        count = int(np.count_nonzero(mask))
+        if count == 0:
+            summaries.append(
+                StratumSummary(
+                    stratum=name,
+                    sample_count=0,
+                    mean_bias_db=None,
+                    rmse_db=None,
+                    mae_db=None,
+                    p90_abs_error_db=None,
+                    mean_delta_loss_db=None,
+                    baseline_mean_bias_db=None,
+                    baseline_rmse_db=None,
+                )
+            )
+            continue
+        err = pred[mask] - meas[mask]
+        abs_err = np.abs(err)
+        mean_delta: Optional[float] = None
+        base_bias: Optional[float] = None
+        base_rmse: Optional[float] = None
+        if base is not None:
+            mean_delta = float(np.mean(pred[mask] - base[mask]))
+            base_err = base[mask] - meas[mask]
+            base_bias = float(np.mean(base_err))
+            base_rmse = float(np.sqrt(np.mean(base_err * base_err)))
+        summaries.append(
+            StratumSummary(
+                stratum=name,
+                sample_count=count,
+                mean_bias_db=float(np.mean(err)),
+                rmse_db=float(np.sqrt(np.mean(err * err))),
+                mae_db=float(np.mean(abs_err)),
+                p90_abs_error_db=float(np.percentile(abs_err, 90)),
+                mean_delta_loss_db=mean_delta,
+                baseline_mean_bias_db=base_bias,
+                baseline_rmse_db=base_rmse,
+            )
+        )
+    return tuple(summaries)
+
+
+def _slugify_scope(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+
+
+def evaluate_confirmatory_gates(
+    per_site_results: Sequence[FileEvaluationSummary],
+    pooled_results: Sequence[PooledEvaluationSummary],
+    *,
+    dn_mode: DNMode,
+) -> tuple[GateCheckResult, ...]:
+    """Evaluate all pre-registered Phase 2b confirmatory gates without modification."""
+    checks: list[GateCheckResult] = []
+
+    pooled_by_freq = {
+        round(p.frequency_mhz, 2): p
+        for p in pooled_results
+        if p.dn_mode == dn_mode
+    }
+    site_5850 = [
+        r
+        for r in per_site_results
+        if r.dn_mode == dn_mode and r.frequency_mhz >= 2000.0
+    ]
+    site_915 = [
+        r
+        for r in per_site_results
+        if r.dn_mode == dn_mode and r.frequency_mhz < 2000.0
+    ]
+
+    pooled_5850 = next(
+        (p for freq, p in pooled_by_freq.items() if freq >= 2000.0), None
+    )
+    if pooled_5850 is not None:
+        checks.append(
+            GateCheckResult(
+                gate_id="5850_pooled_rmse",
+                description="5850.00 MHz pooled RMSE",
+                frequency_mhz=pooled_5850.frequency_mhz,
+                scope="pooled",
+                metric="rmse_db",
+                measured_value=pooled_5850.rmse_db,
+                threshold_desc=f"<= {GATE_5850_POOLED_RMSE_DB:.1f} dB",
+                passed=pooled_5850.rmse_db <= GATE_5850_POOLED_RMSE_DB,
+            )
+        )
+        checks.append(
+            GateCheckResult(
+                gate_id="5850_pooled_bias",
+                description="5850.00 MHz pooled mean bias",
+                frequency_mhz=pooled_5850.frequency_mhz,
+                scope="pooled",
+                metric="mean_bias_db",
+                measured_value=pooled_5850.mean_bias_db,
+                threshold_desc=(
+                    f"in [{GATE_5850_POOLED_BIAS_MIN_DB:+.1f}, "
+                    f"{GATE_5850_POOLED_BIAS_MAX_DB:+.1f}] dB"
+                ),
+                passed=(
+                    GATE_5850_POOLED_BIAS_MIN_DB
+                    <= pooled_5850.mean_bias_db
+                    <= GATE_5850_POOLED_BIAS_MAX_DB
+                ),
+            )
+        )
+
+    for r in site_5850:
+        slug = _slugify_scope(r.location)
+        checks.append(
+            GateCheckResult(
+                gate_id=f"5850_site_rmse_{slug}",
+                description=f"5850.00 MHz {r.location} RMSE",
+                frequency_mhz=r.frequency_mhz,
+                scope=r.location,
+                metric="rmse_db",
+                measured_value=r.metrics.rmse_db,
+                threshold_desc=f"<= {GATE_5850_SITE_RMSE_DB:.1f} dB",
+                passed=r.metrics.rmse_db <= GATE_5850_SITE_RMSE_DB,
+            )
+        )
+        checks.append(
+            GateCheckResult(
+                gate_id=f"5850_site_bias_{slug}",
+                description=f"5850.00 MHz {r.location} mean bias",
+                frequency_mhz=r.frequency_mhz,
+                scope=r.location,
+                metric="mean_bias_db",
+                measured_value=r.metrics.mean_bias_db,
+                threshold_desc=(
+                    f"in [{GATE_5850_SITE_BIAS_MIN_DB:+.1f}, "
+                    f"{GATE_5850_SITE_BIAS_MAX_DB:+.1f}] dB"
+                ),
+                passed=(
+                    GATE_5850_SITE_BIAS_MIN_DB
+                    <= r.metrics.mean_bias_db
+                    <= GATE_5850_SITE_BIAS_MAX_DB
+                ),
+            )
+        )
+
+    pooled_915 = next(
+        (p for freq, p in pooled_by_freq.items() if freq < 2000.0), None
+    )
+    if pooled_915 is not None:
+        checks.append(
+            GateCheckResult(
+                gate_id="915_pooled_rmse",
+                description="915.95 MHz pooled RMSE",
+                frequency_mhz=pooled_915.frequency_mhz,
+                scope="pooled",
+                metric="rmse_db",
+                measured_value=pooled_915.rmse_db,
+                threshold_desc=f"<= {GATE_915_POOLED_RMSE_DB:.1f} dB",
+                passed=pooled_915.rmse_db <= GATE_915_POOLED_RMSE_DB,
+            )
+        )
+        checks.append(
+            GateCheckResult(
+                gate_id="915_pooled_bias",
+                description="915.95 MHz pooled mean bias",
+                frequency_mhz=pooled_915.frequency_mhz,
+                scope="pooled",
+                metric="mean_bias_db",
+                measured_value=pooled_915.mean_bias_db,
+                threshold_desc=(
+                    f"in [{GATE_915_POOLED_BIAS_MIN_DB:+.1f}, "
+                    f"{GATE_915_POOLED_BIAS_MAX_DB:+.1f}] dB"
+                ),
+                passed=(
+                    GATE_915_POOLED_BIAS_MIN_DB
+                    <= pooled_915.mean_bias_db
+                    <= GATE_915_POOLED_BIAS_MAX_DB
+                ),
+            )
+        )
+
+    for r in site_915:
+        slug = _slugify_scope(r.location)
+        checks.append(
+            GateCheckResult(
+                gate_id=f"915_site_rmse_{slug}",
+                description=f"915.95 MHz {r.location} RMSE",
+                frequency_mhz=r.frequency_mhz,
+                scope=r.location,
+                metric="rmse_db",
+                measured_value=r.metrics.rmse_db,
+                threshold_desc=f"<= {GATE_915_SITE_RMSE_DB:.1f} dB",
+                passed=r.metrics.rmse_db <= GATE_915_SITE_RMSE_DB,
+            )
+        )
+
+    return tuple(checks)
+
+
+@dataclass(frozen=True, slots=True)
 class OfcomBenchmarkReport:
     """Complete structured output from the UK Ofcom rural accuracy benchmark."""
 
@@ -643,6 +1013,17 @@ class OfcomBenchmarkReport:
     itur_available: bool
     skipped_dn_modes: tuple[str, ...]
     srtm_cache_info: dict[str, int]
+    pooled_results: tuple[PooledEvaluationSummary, ...] = ()
+    baseline_results: tuple[FileEvaluationSummary, ...] = ()
+    land_cover_stratification_5850: tuple[StratifiedBreakdown, ...] = ()
+    near_terminal_stratification: tuple[StratifiedBreakdown, ...] = ()
+    table2_diagnostic_results: tuple[FileEvaluationSummary, ...] = ()
+    table2_diagnostic_pooled: tuple[PooledEvaluationSummary, ...] = ()
+    grid_offset_diagnostic_results: tuple[FileEvaluationSummary, ...] = ()
+    grid_offset_diagnostic_pooled: tuple[PooledEvaluationSummary, ...] = ()
+    gate_checks: tuple[GateCheckResult, ...] = ()
+    gates_dn_mode: Optional[DNMode] = None
+    gates_all_passed: Optional[bool] = None
 
 
 def _itur_is_available() -> bool:
@@ -738,22 +1119,95 @@ def _tile_name(lat_tile: int, lon_tile: int) -> str:
     return f"{ns}{abs(lat_tile):02d}{ew}{abs(lon_tile):03d}"
 
 
-def _interpolate_voids(elevations: NDArray[np.float64]) -> NDArray[np.float64]:
-    """Fill isolated SRTM void NaNs via linear interpolation; reject all-NaN profiles."""
-    finite_mask = np.isfinite(elevations)
-    if np.all(finite_mask):
-        return elevations
-    if not np.any(finite_mask):
-        raise ValueError("SRTM elevation profile contains only void/NaN samples.")
-    indices = np.arange(elevations.size, dtype=np.float64)
-    filled = elevations.copy()
-    filled[~finite_mask] = np.interp(
-        indices[~finite_mask], indices[finite_mask], elevations[finite_mask]
+def _zero_clutter_heights(
+    lats: NDArray[np.float64], lons: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Return an explicit zero clutter height array matching ``lats``."""
+    return np.zeros(len(lats), dtype=np.float64)
+
+
+def create_benchmark_clutter_source(
+    clutter_mode: ClutterMode,
+    *,
+    cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    clutter_cache_dir: Optional[Path | str] = None,
+    ensure_available: bool = True,
+) -> ClutterSource:
+    """Create a benchmark ``ClutterSource`` with all tiles kept under the gitignored cache."""
+    if clutter_mode == "none":
+        return CallableClutterSource(_zero_clutter_heights, name="none_explicit_zeros")
+    if clutter_mode not in ("default", "table2"):
+        raise ValueError(
+            f"clutter_mode must be 'none', 'default', or 'table2', got {clutter_mode!r}."
+        )
+
+    clutter_root = (
+        Path(clutter_cache_dir).resolve()
+        if clutter_cache_dir is not None
+        else (Path(cache_dir).resolve() / DEFAULT_CLUTTER_SUBDIR)
     )
-    return filled
+    wc_dir = clutter_root / "esa_worldcover"
+    wc_dir.mkdir(parents=True, exist_ok=True)
+    wc_handler = ESAWorldCoverHandler(
+        year=2020,
+        base_path=wc_dir,
+        data_store=LocalDataStore(base_path=wc_dir),
+    )
+    if clutter_mode == "table2":
+        return DefaultClutterSource(
+            worldcover_handler=wc_handler,
+            use_eth_canopy=False,
+            use_ghsl_buildings=False,
+            ensure_available=ensure_available,
+        )
+
+    eth_dir = clutter_root / "eth_canopy_height"
+    ghsl_dir = clutter_root / "ghsl"
+    eth_dir.mkdir(parents=True, exist_ok=True)
+    ghsl_dir.mkdir(parents=True, exist_ok=True)
+    eth_handler = ETHCanopyHeightHandler(
+        base_path=eth_dir,
+        data_store=LocalDataStore(base_path=eth_dir),
+    )
+    ghsl_handler = GHSLDataHandler(
+        product="GHS_BUILT_H_ANBH",
+        year=2018,
+        resolution=100,
+        base_path=ghsl_dir,
+        data_store=LocalDataStore(base_path=ghsl_dir),
+    )
+    return DefaultClutterSource(
+        worldcover_handler=wc_handler,
+        eth_handler=eth_handler,
+        ghsl_handler=ghsl_handler,
+        use_eth_canopy=True,
+        use_ghsl_buildings=True,
+        ensure_available=ensure_available,
+    )
 
 
-def extract_elevation_profile(
+def _check_srtm_tiles_present(
+    srtm_manager: SRTMManager,
+    lats: NDArray[np.float64],
+    lons: NDArray[np.float64],
+    resolution: SRTMResolution,
+) -> None:
+    """Fail fast when required local SRTM tiles are absent and downloads are disabled."""
+    tile_coords = set(
+        zip(np.floor(lats).astype(int).tolist(), np.floor(lons).astype(int).tolist())
+    )
+    missing = sorted(
+        _tile_name(lat_t, lon_t)
+        for lat_t, lon_t in tile_coords
+        if not srtm_manager.check_coverage(float(lat_t) + 0.5, float(lon_t) + 0.5)
+    )
+    if missing:
+        raise FileNotFoundError(
+            f"Missing SRTM {resolution} tile(s) {missing} in {srtm_manager.srtm_directory}."
+        )
+
+
+def extract_path_profile(
     srtm_manager: SRTMManager,
     tx_lat: float,
     tx_lon: float,
@@ -762,8 +1216,10 @@ def extract_elevation_profile(
     *,
     resolution: SRTMResolution = "30m",
     allow_download: bool = True,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Extract a bare-earth SRTM elevation profile at native 30 m or 90 m spacing."""
+    clutter_source: Optional[ClutterSource] = None,
+    profile_builder: Optional[PathProfileBuilder] = None,
+) -> pd.DataFrame:
+    """Extract an SRTM surface-model and clutter profile through ``PathProfileBuilder``."""
     if resolution not in RESOLUTION_SPACING_M:
         raise ValueError(f"resolution must be '30m' or '90m', got {resolution!r}.")
 
@@ -777,30 +1233,135 @@ def extract_elevation_profile(
     if not allow_download:
         lats = np.linspace(tx_lat, rx_lat, num_points)
         lons = np.linspace(tx_lon, rx_lon, num_points)
-        tile_coords = set(
-            zip(np.floor(lats).astype(int).tolist(), np.floor(lons).astype(int).tolist())
-        )
-        missing = sorted(
-            _tile_name(lat_t, lon_t)
-            for lat_t, lon_t in tile_coords
-            if not srtm_manager.check_coverage(float(lat_t) + 0.5, float(lon_t) + 0.5)
-        )
-        if missing:
-            raise FileNotFoundError(
-                f"Missing SRTM {resolution} tile(s) {missing} in {srtm_manager.srtm_directory}."
-            )
+        _check_srtm_tiles_present(srtm_manager, lats, lons, resolution)
 
-    profile_df = srtm_manager.get_elevation_profile(
-        start_lat=tx_lat,
-        start_lon=tx_lon,
-        end_lat=rx_lat,
-        end_lon=rx_lon,
-        num_points=num_points,
+    builder = (
+        profile_builder
+        if profile_builder is not None
+        else PathProfileBuilder.from_manager(
+            srtm_manager,
+            clutter=(
+                clutter_source
+                if clutter_source is not None
+                else CallableClutterSource(
+                    _zero_clutter_heights, name="none_explicit_zeros"
+                )
+            ),
+            spacing_m=spacing_m,
+            interpolate_voids=True,
+            max_void_gap=10,
+        )
+    )
+    return builder.build(tx_lat, tx_lon, rx_lat, rx_lon, spacing_m=spacing_m)
+
+
+def table2_clutter_from_land_cover(
+    land_cover_class: Optional[pd.arrays.IntegerArray],
+    *,
+    expected_len: Optional[int] = None,
+) -> NDArray[np.float64]:
+    """Map ESA WorldCover 2020 class codes to fixed ITU-R P.1812 Table 2 heights (zeroed at endpoints)."""
+    if land_cover_class is None:
+        if expected_len is None:
+            raise ValueError("expected_len is required when land_cover_class is None.")
+        return np.zeros(expected_len, dtype=np.float64)
+    n = len(land_cover_class)
+    heights = np.zeros(n, dtype=np.float64)
+    for idx, code in enumerate(land_cover_class):
+        if pd.isna(code):
+            heights[idx] = 0.0
+        else:
+            heights[idx] = float(WORLDCOVER_TABLE2_HEIGHTS_M.get(int(code), 0.0))
+    if n >= 1:
+        heights[0] = 0.0
+        heights[-1] = 0.0
+    return heights
+
+
+def extract_grid_offset_profile(
+    srtm_manager: SRTMManager,
+    tx_lat: float,
+    tx_lon: float,
+    rx_lat: float,
+    rx_lon: float,
+    *,
+    clutter_source: ClutterSource,
+    resolution: SRTMResolution = "30m",
+    offset_m: float = GRID_OFFSET_DIAGNOSTIC_M,
+    allow_download: bool = True,
+) -> pd.DataFrame:
+    """Extract a grid-offset diagnostic profile shifting interior points by ``offset_m`` with fixed endpoints."""
+    if resolution not in RESOLUTION_SPACING_M:
+        raise ValueError(f"resolution must be '30m' or '90m', got {resolution!r}.")
+    if not math.isfinite(offset_m) or offset_m < 0.0:
+        raise ValueError(f"offset_m must be finite and non-negative, got {offset_m!r}.")
+
+    distance_km = float(_haversine_km(tx_lat, tx_lon, rx_lat, rx_lon))
+    if distance_km <= 0.0:
+        raise ValueError("TX and RX coordinates must be distinct.")
+
+    spacing_m = RESOLUTION_SPACING_M[resolution]
+    num_points = max(5, int(round((distance_km * 1000.0) / spacing_m)) + 1)
+
+    t = np.linspace(0.0, 1.0, num_points, dtype=np.float64)
+    shift_frac = min(offset_m / (distance_km * 1000.0), 0.99 / float(num_points - 1))
+    t_shifted = t.copy()
+    t_shifted[1:-1] = t[1:-1] + shift_frac
+
+    lats = tx_lat + t_shifted * (rx_lat - tx_lat)
+    lons = tx_lon + t_shifted * (rx_lon - tx_lon)
+    lats[0], lons[0] = tx_lat, tx_lon
+    lats[-1], lons[-1] = rx_lat, rx_lon
+
+    if not allow_download:
+        _check_srtm_tiles_present(srtm_manager, lats, lons, resolution)
+
+    coords = np.column_stack((lats, lons))
+    elevations = srtm_manager.get_elevation_batch(coords)
+    distances = srtm_manager._calculate_cumulative_distances(lats, lons)
+    elevations = srtm_manager._interpolate_elevation_voids(distances, elevations, 10)
+
+    sample = clutter_source.sample(lats, lons)
+    clutter_heights = np.asarray(sample.clutter_heights_m, dtype=np.float64).copy()
+    clutter_heights[0] = 0.0
+    clutter_heights[-1] = 0.0
+
+    profile = pd.DataFrame(
+        {
+            "distance_km": distances,
+            "latitude": lats,
+            "longitude": lons,
+            "elevation": elevations,
+            "clutter_height_m": clutter_heights,
+        }
+    )
+    if sample.land_cover_class is not None:
+        profile["land_cover_class"] = pd.array(sample.land_cover_class, dtype="Int64")
+    return profile
+
+
+def extract_elevation_profile(
+    srtm_manager: SRTMManager,
+    tx_lat: float,
+    tx_lon: float,
+    rx_lat: float,
+    rx_lon: float,
+    *,
+    resolution: SRTMResolution = "30m",
+    allow_download: bool = True,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Extract an SRTM surface-model elevation profile at native 30 m or 90 m spacing."""
+    profile_df = extract_path_profile(
+        srtm_manager,
+        tx_lat,
+        tx_lon,
+        rx_lat,
+        rx_lon,
+        resolution=resolution,
+        allow_download=allow_download,
     )
     distances_km = profile_df["distance_km"].to_numpy(dtype=np.float64)
-    elevations_m = _interpolate_voids(
-        profile_df["elevation"].to_numpy(dtype=np.float64)
-    )
+    elevations_m = profile_df["elevation"].to_numpy(dtype=np.float64)
     return distances_km, elevations_m
 
 
@@ -899,13 +1460,122 @@ def resolve_ofcom_files(
 
 @dataclass(frozen=True, slots=True)
 class _ExtractedProfile:
-    """Bare-earth elevation profile paired with its sampled Ofcom RX point."""
+    """Elevation and clutter profile paired with its sampled Ofcom RX point."""
 
     distances_km: NDArray[np.float64]
     elevations_m: NDArray[np.float64]
+    clutter_heights_m: NDArray[np.float64]
+    land_cover_class: Optional[pd.arrays.IntegerArray]
     rx_lat: float
     rx_lon: float
     measured_loss_db: float
+
+
+def _evaluate_profiles_for_dn_mode(
+    extracted: Sequence[_ExtractedProfile],
+    meta: OfcomMetadata,
+    *,
+    dn_mode: DNMode,
+    clutter_override: Optional[Sequence[NDArray[np.float64]]] = None,
+    use_zero_clutter: bool = False,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    str,
+    int,
+    int,
+    float,
+]:
+    if dn_mode not in ("itur", "climate_zone_fallback"):
+        raise ValueError(f"Unsupported dn_mode {dn_mode!r}.")
+
+    n = len(extracted)
+    predicted = np.empty(n, dtype=np.float64)
+    measured = np.empty(n, dtype=np.float64)
+    dn_values = np.empty(n, dtype=np.float64)
+    dn_sources: set[str] = set()
+    los_count = 0
+    transhorizon_count = 0
+
+    cm = (
+        _without_itur()
+        if dn_mode == "climate_zone_fallback"
+        else contextlib.nullcontext()
+    )
+    eval_t0 = time.perf_counter()
+    with cm:
+        for idx, profile in enumerate(extracted):
+            if use_zero_clutter:
+                clutter_arr = np.zeros_like(profile.elevations_m, dtype=np.float64)
+            elif clutter_override is not None:
+                clutter_arr = clutter_override[idx]
+            else:
+                clutter_arr = profile.clutter_heights_m
+            res = p1812_path_loss(
+                distances_km=profile.distances_km,
+                elevations_m=profile.elevations_m,
+                tx_height_m=meta.tx_height_m,
+                rx_height_m=meta.rx_height_m,
+                frequency_mhz=meta.frequency_mhz,
+                tx_lat=meta.tx_lat,
+                tx_lon=meta.tx_lon,
+                rx_lat=profile.rx_lat,
+                rx_lon=profile.rx_lon,
+                time_pct=50.0,
+                location_pct=50.0,
+                sigma_location_db=0.0,
+                polarization="V",
+                clutter_heights_m=clutter_arr,
+                zone=None,
+                dct_km=500.0,
+                dcr_km=500.0,
+            )
+            predicted[idx] = res.basic_transmission_loss_db
+            measured[idx] = profile.measured_loss_db
+            dn_values[idx] = res.dn
+            dn_sources.add(res.dn_source)
+            if res.path_type == "los":
+                los_count += 1
+            else:
+                transhorizon_count += 1
+    eval_wall_s = time.perf_counter() - eval_t0
+    return (
+        predicted,
+        measured,
+        dn_values,
+        ",".join(sorted(dn_sources)),
+        los_count,
+        transhorizon_count,
+        float(eval_wall_s),
+    )
+
+
+def _compute_pooled_summaries(
+    arm: str,
+    pooled_buffers: Mapping[tuple[float, DNMode], tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]],
+) -> tuple[PooledEvaluationSummary, ...]:
+    summaries: list[PooledEvaluationSummary] = []
+    for (freq_mhz, dn_mode) in sorted(pooled_buffers.keys()):
+        pred_chunks, meas_chunks = pooled_buffers[(freq_mhz, dn_mode)]
+        if not pred_chunks:
+            continue
+        pred = np.concatenate(pred_chunks)
+        meas = np.concatenate(meas_chunks)
+        metrics = compute_accuracy_metrics(pred, meas, frequency_mhz=freq_mhz)
+        summaries.append(
+            PooledEvaluationSummary(
+                arm=arm,
+                frequency_mhz=freq_mhz,
+                dn_mode=dn_mode,
+                sample_count=metrics.sample_count,
+                mean_bias_db=metrics.mean_bias_db,
+                rmse_db=metrics.rmse_db,
+                mae_db=metrics.mae_db,
+                p90_abs_error_db=metrics.p90_abs_error_db,
+            )
+        )
+    return tuple(summaries)
 
 
 def evaluate_ofcom_file(
@@ -921,8 +1591,12 @@ def evaluate_ofcom_file(
     noise_margin_db: float = DEFAULT_NOISE_MARGIN_DB,
     dn_modes: Sequence[DNMode] = ("itur", "climate_zone_fallback"),
     allow_srtm_download: bool = True,
+    clutter_source: Optional[ClutterSource] = None,
+    _pooled_buffers: Optional[
+        dict[tuple[float, DNMode], tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]]
+    ] = None,
 ) -> list[FileEvaluationSummary]:
-    """Evaluate one Ofcom CSV against bare-earth SRTM P.1812 across requested DN modes."""
+    """Evaluate one Ofcom CSV against SRTM P.1812 across requested DN modes."""
     dataset = load_ofcom_measurements(
         csv_path,
         min_distance_km=min_distance_km,
@@ -936,7 +1610,21 @@ def evaluate_ofcom_file(
     )
     meta = dataset.metadata
 
-    # Extract SRTM profiles once per sampled link so DN modes compare identical paths.
+    active_clutter = (
+        clutter_source
+        if clutter_source is not None
+        else CallableClutterSource(_zero_clutter_heights, name="none_explicit_zeros")
+    )
+    spacing_m = RESOLUTION_SPACING_M[resolution]
+    profile_builder = PathProfileBuilder.from_manager(
+        srtm_manager,
+        clutter=active_clutter,
+        spacing_m=spacing_m,
+        interpolate_voids=True,
+        max_void_gap=10,
+    )
+
+    # Extract SRTM + clutter profiles once per sampled link so DN modes compare identical paths.
     extracted: list[_ExtractedProfile] = []
     skipped_profiles = 0
     profile_t0 = time.perf_counter()
@@ -945,7 +1633,7 @@ def evaluate_ofcom_file(
         rx_lon = float(sample.rx_lons[idx])
         meas_loss = float(sample.measured_loss_db[idx])
         try:
-            d_km, h_m = extract_elevation_profile(
+            profile_df = extract_path_profile(
                 srtm_manager,
                 meta.tx_lat,
                 meta.tx_lon,
@@ -953,14 +1641,29 @@ def evaluate_ofcom_file(
                 rx_lon,
                 resolution=resolution,
                 allow_download=allow_srtm_download,
+                profile_builder=profile_builder,
             )
         except ValueError:
             skipped_profiles += 1
             continue
+        d_km = profile_df["distance_km"].to_numpy(dtype=np.float64)
+        h_m = profile_df["elevation"].to_numpy(dtype=np.float64)
+        r_m = (
+            profile_df["clutter_height_m"].to_numpy(dtype=np.float64)
+            if "clutter_height_m" in profile_df.columns
+            else np.zeros_like(h_m, dtype=np.float64)
+        )
+        lc = (
+            profile_df["land_cover_class"].array
+            if "land_cover_class" in profile_df.columns
+            else None
+        )
         extracted.append(
             _ExtractedProfile(
                 distances_km=d_km,
                 elevations_m=h_m,
+                clutter_heights_m=r_m,
+                land_cover_class=lc,
                 rx_lat=rx_lat,
                 rx_lon=rx_lon,
                 measured_loss_db=meas_loss,
@@ -975,48 +1678,20 @@ def evaluate_ofcom_file(
 
     summaries: list[FileEvaluationSummary] = []
     for dn_mode in dn_modes:
-        if dn_mode not in ("itur", "climate_zone_fallback"):
-            raise ValueError(f"Unsupported dn_mode {dn_mode!r}.")
+        (
+            predicted,
+            measured,
+            dn_values,
+            dn_source_observed,
+            los_count,
+            transhorizon_count,
+            eval_wall_s,
+        ) = _evaluate_profiles_for_dn_mode(extracted, meta, dn_mode=dn_mode)
 
-        predicted = np.empty(len(extracted), dtype=np.float64)
-        measured = np.empty(len(extracted), dtype=np.float64)
-        dn_values = np.empty(len(extracted), dtype=np.float64)
-        dn_sources: set[str] = set()
-        los_count = 0
-        transhorizon_count = 0
-
-        cm = _without_itur() if dn_mode == "climate_zone_fallback" else contextlib.nullcontext()
-        eval_t0 = time.perf_counter()
-        with cm:
-            for idx, profile in enumerate(extracted):
-                res = p1812_path_loss(
-                    distances_km=profile.distances_km,
-                    elevations_m=profile.elevations_m,
-                    tx_height_m=meta.tx_height_m,
-                    rx_height_m=meta.rx_height_m,
-                    frequency_mhz=meta.frequency_mhz,
-                    tx_lat=meta.tx_lat,
-                    tx_lon=meta.tx_lon,
-                    rx_lat=profile.rx_lat,
-                    rx_lon=profile.rx_lon,
-                    time_pct=50.0,
-                    location_pct=50.0,
-                    sigma_location_db=0.0,
-                    polarization="V",
-                    clutter_heights_m=None,
-                    zone=None,
-                    dct_km=500.0,
-                    dcr_km=500.0,
-                )
-                predicted[idx] = res.basic_transmission_loss_db
-                measured[idx] = profile.measured_loss_db
-                dn_values[idx] = res.dn
-                dn_sources.add(res.dn_source)
-                if res.path_type == "los":
-                    los_count += 1
-                else:
-                    transhorizon_count += 1
-        eval_wall_s = time.perf_counter() - eval_t0
+        if _pooled_buffers is not None:
+            buf = _pooled_buffers.setdefault((meta.frequency_mhz, dn_mode), ([], []))
+            buf[0].append(predicted)
+            buf[1].append(measured)
 
         metrics = compute_accuracy_metrics(
             predicted,
@@ -1033,7 +1708,7 @@ def evaluate_ofcom_file(
                 terrain=spec.terrain,
                 frequency_mhz=meta.frequency_mhz,
                 dn_mode=dn_mode,
-                dn_source_observed=",".join(sorted(dn_sources)),
+                dn_source_observed=dn_source_observed,
                 mean_dn=float(np.mean(dn_values)),
                 resolution=resolution,
                 total_rows=dataset.total_rows,
@@ -1063,11 +1738,87 @@ def _collect_environment() -> dict[str, str]:
     }
 
 
+def _summarize_near_terminal_strata(
+    predicted_db: NDArray[np.float64],
+    measured_db: NDArray[np.float64],
+    baseline_predicted_db: Optional[NDArray[np.float64]],
+    position_labels: Sequence[str],
+    has_r1: NDArray[np.bool_],
+    has_rn2: NDArray[np.bool_],
+) -> tuple[StratumSummary, ...]:
+    primary = list(
+        summarize_stratified_errors(
+            predicted_db,
+            measured_db,
+            position_labels,
+            baseline_predicted_db=baseline_predicted_db,
+            strata_order=CLUTTER_POSITION_STRATA_ORDER,
+        )
+    )
+    for subset_name, mask in (("r1_nonzero", has_r1), ("rn2_nonzero", has_rn2)):
+        sub_labels = [subset_name if flag else "_other" for flag in mask.tolist()]
+        sub_summary = summarize_stratified_errors(
+            predicted_db,
+            measured_db,
+            sub_labels,
+            baseline_predicted_db=baseline_predicted_db,
+            strata_order=(subset_name,),
+        )[0]
+        primary.append(sub_summary)
+    return tuple(primary)
+
+
+def _build_file_summary(
+    spec: OfcomDatasetSpec,
+    dataset: OfcomDataset,
+    *,
+    dn_mode: DNMode,
+    dn_source_observed: str,
+    mean_dn: float,
+    resolution: SRTMResolution,
+    evaluated_rows: int,
+    skipped_profiles: int,
+    los_count: int,
+    transhorizon_count: int,
+    predicted: NDArray[np.float64],
+    measured: NDArray[np.float64],
+    wall_s: float,
+) -> FileEvaluationSummary:
+    metrics = compute_accuracy_metrics(
+        predicted,
+        measured,
+        frequency_mhz=dataset.metadata.frequency_mhz,
+        rmse_target_db=spec.rmse_target_db,
+        bias_min_db=spec.bias_min_db,
+        bias_max_db=spec.bias_max_db,
+    )
+    return FileEvaluationSummary(
+        dataset_key=spec.key,
+        location=spec.location,
+        terrain=spec.terrain,
+        frequency_mhz=dataset.metadata.frequency_mhz,
+        dn_mode=dn_mode,
+        dn_source_observed=dn_source_observed,
+        mean_dn=mean_dn,
+        resolution=resolution,
+        total_rows=dataset.total_rows,
+        valid_rows=dataset.valid_count,
+        evaluated_rows=evaluated_rows,
+        skipped_profile_rows=skipped_profiles,
+        los_count=los_count,
+        transhorizon_count=transhorizon_count,
+        noise_threshold_dbm=dataset.noise_threshold_dbm,
+        metrics=metrics,
+        wall_s=float(wall_s),
+    )
+
+
 def run_ofcom_benchmark(
     *,
     ofcom_dir: Optional[Path | str] = None,
     srtm_dir: Optional[Path | str] = None,
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    clutter_cache_dir: Optional[Path | str] = None,
     resolution: SRTMResolution = "30m",
     samples_per_file: int = DEFAULT_SAMPLES,
     n_bins: int = DEFAULT_DISTANCE_BINS,
@@ -1076,11 +1827,20 @@ def run_ofcom_benchmark(
     noise_margin_db: float = DEFAULT_NOISE_MARGIN_DB,
     dn_modes: Sequence[DNMode] = ("itur", "climate_zone_fallback"),
     allow_srtm_download: bool = True,
+    allow_clutter_download: bool = True,
     dataset_keys: Optional[Sequence[str]] = None,
+    clutter_mode: ClutterMode = "none",
+    clutter_source: Optional[ClutterSource] = None,
+    run_diagnostics: Optional[bool] = None,
+    progress: bool = False,
 ) -> OfcomBenchmarkReport:
     """Execute the UK Ofcom rural accuracy benchmark over SRTM with a single reused SRTMManager."""
     if resolution not in RESOLUTION_SPACING_M:
         raise ValueError(f"resolution must be '30m' or '90m', got {resolution!r}.")
+    if clutter_mode not in ("none", "default", "table2"):
+        raise ValueError(
+            f"clutter_mode must be 'none', 'default', or 'table2', got {clutter_mode!r}."
+        )
 
     specs = _select_dataset_specs(dataset_keys)
     resolved_files = resolve_ofcom_files(
@@ -1109,22 +1869,390 @@ def run_ofcom_benchmark(
     )
     srtm_manager = create_srtm_manager(resolved_srtm_dir, resolution=resolution)
 
+    active_clutter = (
+        clutter_source
+        if clutter_source is not None
+        else create_benchmark_clutter_source(
+            clutter_mode,
+            cache_dir=cache_dir,
+            clutter_cache_dir=clutter_cache_dir,
+            ensure_available=allow_clutter_download,
+        )
+    )
+    arm_label = (
+        "no_clutter"
+        if clutter_mode == "none"
+        else ("default_clutter" if clutter_mode == "default" else "table2_only")
+    )
+    is_confirmatory = clutter_mode == "default"
+    do_diagnostics = (
+        is_confirmatory if run_diagnostics is None else (bool(run_diagnostics) and is_confirmatory)
+    )
+    primary_dn_mode: DNMode = "itur" if "itur" in active_modes else active_modes[0]
+
+    spacing_m = RESOLUTION_SPACING_M[resolution]
+    profile_builder = PathProfileBuilder.from_manager(
+        srtm_manager,
+        clutter=active_clutter,
+        spacing_m=spacing_m,
+        interpolate_voids=True,
+        max_void_gap=10,
+    )
+
+    pooled_main: dict[
+        tuple[float, DNMode], tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]
+    ] = {}
+    pooled_baseline: dict[
+        tuple[float, DNMode], tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]
+    ] = {}
+    pooled_table2: dict[
+        tuple[float, DNMode], tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]
+    ] = {}
+    pooled_grid_offset: dict[
+        tuple[float, DNMode], tuple[list[NDArray[np.float64]], list[NDArray[np.float64]]]
+    ] = {}
+
+    # Buffers for pooled stratification (primary DN mode).
+    lc_5850_buf: dict[str, list[Any]] = {
+        "pred": [],
+        "meas": [],
+        "base": [],
+        "labels": [],
+    }
+    nt_buf: dict[float, dict[str, list[Any]]] = {}
+
     all_summaries: list[FileEvaluationSummary] = []
+    baseline_summaries: list[FileEvaluationSummary] = []
+    table2_summaries: list[FileEvaluationSummary] = []
+    grid_offset_summaries: list[FileEvaluationSummary] = []
+    land_cover_5850_breakdowns: list[StratifiedBreakdown] = []
+    near_terminal_breakdowns: list[StratifiedBreakdown] = []
+
     for spec in specs:
-        file_summaries = evaluate_ofcom_file(
-            spec,
+        if progress:
+            print(
+                f"[ofcom] {spec.key} ({spec.location}, {spec.frequency_mhz:.2f} MHz, clutter={clutter_mode})...",
+                file=sys.stderr,
+                flush=True,
+            )
+        dataset = load_ofcom_measurements(
             resolved_files[spec.key],
-            srtm_manager,
-            resolution=resolution,
-            samples_per_file=samples_per_file,
-            n_bins=n_bins,
-            seed=seed,
             min_distance_km=min_distance_km,
             noise_margin_db=noise_margin_db,
-            dn_modes=active_modes,
-            allow_srtm_download=allow_srtm_download,
         )
-        all_summaries.extend(file_summaries)
+        sample = stratified_distance_sample(
+            dataset,
+            n_samples=samples_per_file,
+            n_bins=n_bins,
+            seed=seed,
+        )
+        meta = dataset.metadata
+
+        extracted: list[_ExtractedProfile] = []
+        skipped_profiles = 0
+        profile_t0 = time.perf_counter()
+        for idx in range(sample.count):
+            rx_lat = float(sample.rx_lats[idx])
+            rx_lon = float(sample.rx_lons[idx])
+            meas_loss = float(sample.measured_loss_db[idx])
+            try:
+                profile_df = extract_path_profile(
+                    srtm_manager,
+                    meta.tx_lat,
+                    meta.tx_lon,
+                    rx_lat,
+                    rx_lon,
+                    resolution=resolution,
+                    allow_download=allow_srtm_download,
+                    profile_builder=profile_builder,
+                )
+            except ValueError:
+                skipped_profiles += 1
+                continue
+            d_km = profile_df["distance_km"].to_numpy(dtype=np.float64)
+            h_m = profile_df["elevation"].to_numpy(dtype=np.float64)
+            r_m = (
+                profile_df["clutter_height_m"].to_numpy(dtype=np.float64)
+                if "clutter_height_m" in profile_df.columns
+                else np.zeros_like(h_m, dtype=np.float64)
+            )
+            lc = (
+                profile_df["land_cover_class"].array
+                if "land_cover_class" in profile_df.columns
+                else None
+            )
+            extracted.append(
+                _ExtractedProfile(
+                    distances_km=d_km,
+                    elevations_m=h_m,
+                    clutter_heights_m=r_m,
+                    land_cover_class=lc,
+                    rx_lat=rx_lat,
+                    rx_lon=rx_lon,
+                    measured_loss_db=meas_loss,
+                )
+            )
+        profile_wall_s = time.perf_counter() - profile_t0
+
+        if progress:
+            print(
+                f"[ofcom] {spec.key} extracted {len(extracted)}/{sample.count} profiles in {profile_wall_s:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+        if not extracted:
+            raise RuntimeError(
+                f"All {sample.count} sampled profiles failed SRTM extraction for {spec.key}."
+            )
+
+        table2_arrays: Optional[list[NDArray[np.float64]]] = None
+        if do_diagnostics:
+            table2_arrays = [
+                table2_clutter_from_land_cover(
+                    p.land_cover_class, expected_len=p.elevations_m.size
+                )
+                for p in extracted
+            ]
+
+        grid_offset_extracted: list[_ExtractedProfile] = []
+        grid_offset_profile_wall_s = 0.0
+        grid_offset_skipped = 0
+        if do_diagnostics:
+            go_t0 = time.perf_counter()
+            for idx in range(sample.count):
+                rx_lat = float(sample.rx_lats[idx])
+                rx_lon = float(sample.rx_lons[idx])
+                meas_loss = float(sample.measured_loss_db[idx])
+                try:
+                    go_df = extract_grid_offset_profile(
+                        srtm_manager,
+                        meta.tx_lat,
+                        meta.tx_lon,
+                        rx_lat,
+                        rx_lon,
+                        clutter_source=active_clutter,
+                        resolution=resolution,
+                        offset_m=GRID_OFFSET_DIAGNOSTIC_M,
+                        allow_download=allow_srtm_download,
+                    )
+                except ValueError:
+                    grid_offset_skipped += 1
+                    continue
+                grid_offset_extracted.append(
+                    _ExtractedProfile(
+                        distances_km=go_df["distance_km"].to_numpy(dtype=np.float64),
+                        elevations_m=go_df["elevation"].to_numpy(dtype=np.float64),
+                        clutter_heights_m=go_df["clutter_height_m"].to_numpy(dtype=np.float64),
+                        land_cover_class=(
+                            go_df["land_cover_class"].array
+                            if "land_cover_class" in go_df.columns
+                            else None
+                        ),
+                        rx_lat=rx_lat,
+                        rx_lon=rx_lon,
+                        measured_loss_db=meas_loss,
+                    )
+                )
+            grid_offset_profile_wall_s = time.perf_counter() - go_t0
+            if progress:
+                print(
+                    f"[ofcom] {spec.key} grid-offset extracted {len(grid_offset_extracted)}/{sample.count} profiles in {grid_offset_profile_wall_s:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        lc_labels: list[str] = []
+        pos_labels: list[str] = []
+        has_r1 = np.zeros(len(extracted), dtype=bool)
+        has_rn2 = np.zeros(len(extracted), dtype=bool)
+        if is_confirmatory:
+            for idx, prof in enumerate(extracted):
+                lc_labels.append(
+                    classify_land_cover_dominance(
+                        prof.clutter_heights_m, prof.land_cover_class
+                    )
+                )
+                pos_labels.append(classify_clutter_position(prof.clutter_heights_m))
+                if prof.clutter_heights_m.size >= 3:
+                    has_r1[idx] = float(prof.clutter_heights_m[1]) > 0.0
+                    has_rn2[idx] = float(prof.clutter_heights_m[-2]) > 0.0
+
+        for dn_mode in active_modes:
+            (
+                pred,
+                meas,
+                dn_vals,
+                dn_src,
+                los_n,
+                trans_n,
+                eval_s,
+            ) = _evaluate_profiles_for_dn_mode(extracted, meta, dn_mode=dn_mode)
+            buf = pooled_main.setdefault((meta.frequency_mhz, dn_mode), ([], []))
+            buf[0].append(pred)
+            buf[1].append(meas)
+            all_summaries.append(
+                _build_file_summary(
+                    spec,
+                    dataset,
+                    dn_mode=dn_mode,
+                    dn_source_observed=dn_src,
+                    mean_dn=float(np.mean(dn_vals)),
+                    resolution=resolution,
+                    evaluated_rows=len(extracted),
+                    skipped_profiles=skipped_profiles,
+                    los_count=los_n,
+                    transhorizon_count=trans_n,
+                    predicted=pred,
+                    measured=meas,
+                    wall_s=profile_wall_s + eval_s,
+                )
+            )
+
+            base_pred: Optional[NDArray[np.float64]] = None
+            if is_confirmatory:
+                (
+                    base_pred,
+                    base_meas,
+                    base_dn_vals,
+                    base_dn_src,
+                    base_los_n,
+                    base_trans_n,
+                    base_eval_s,
+                ) = _evaluate_profiles_for_dn_mode(
+                    extracted, meta, dn_mode=dn_mode, use_zero_clutter=True
+                )
+                bbuf = pooled_baseline.setdefault((meta.frequency_mhz, dn_mode), ([], []))
+                bbuf[0].append(base_pred)
+                bbuf[1].append(base_meas)
+                baseline_summaries.append(
+                    _build_file_summary(
+                        spec,
+                        dataset,
+                        dn_mode=dn_mode,
+                        dn_source_observed=base_dn_src,
+                        mean_dn=float(np.mean(base_dn_vals)),
+                        resolution=resolution,
+                        evaluated_rows=len(extracted),
+                        skipped_profiles=skipped_profiles,
+                        los_count=base_los_n,
+                        transhorizon_count=base_trans_n,
+                        predicted=base_pred,
+                        measured=base_meas,
+                        wall_s=base_eval_s,
+                    )
+                )
+
+                if dn_mode == primary_dn_mode:
+                    if meta.frequency_mhz >= 2000.0:
+                        site_lc = summarize_stratified_errors(
+                            pred,
+                            meas,
+                            lc_labels,
+                            baseline_predicted_db=base_pred,
+                            strata_order=LAND_COVER_STRATA_ORDER,
+                        )
+                        land_cover_5850_breakdowns.append(
+                            StratifiedBreakdown(
+                                scope=spec.location,
+                                frequency_mhz=meta.frequency_mhz,
+                                dn_mode=dn_mode,
+                                strata=site_lc,
+                            )
+                        )
+                        lc_5850_buf["pred"].append(pred)
+                        lc_5850_buf["meas"].append(meas)
+                        lc_5850_buf["base"].append(base_pred)
+                        lc_5850_buf["labels"].extend(lc_labels)
+
+                    site_nt = _summarize_near_terminal_strata(
+                        pred, meas, base_pred, pos_labels, has_r1, has_rn2
+                    )
+                    near_terminal_breakdowns.append(
+                        StratifiedBreakdown(
+                            scope=spec.location,
+                            frequency_mhz=meta.frequency_mhz,
+                            dn_mode=dn_mode,
+                            strata=site_nt,
+                        )
+                    )
+                    f_buf = nt_buf.setdefault(
+                        meta.frequency_mhz,
+                        {"pred": [], "meas": [], "base": [], "labels": [], "r1": [], "rn2": []},
+                    )
+                    f_buf["pred"].append(pred)
+                    f_buf["meas"].append(meas)
+                    f_buf["base"].append(base_pred)
+                    f_buf["labels"].extend(pos_labels)
+                    f_buf["r1"].append(has_r1)
+                    f_buf["rn2"].append(has_rn2)
+
+            if do_diagnostics and table2_arrays is not None:
+                (
+                    t2_pred,
+                    t2_meas,
+                    t2_dn_vals,
+                    t2_dn_src,
+                    t2_los_n,
+                    t2_trans_n,
+                    t2_eval_s,
+                ) = _evaluate_profiles_for_dn_mode(
+                    extracted, meta, dn_mode=dn_mode, clutter_override=table2_arrays
+                )
+                t2buf = pooled_table2.setdefault((meta.frequency_mhz, dn_mode), ([], []))
+                t2buf[0].append(t2_pred)
+                t2buf[1].append(t2_meas)
+                table2_summaries.append(
+                    _build_file_summary(
+                        spec,
+                        dataset,
+                        dn_mode=dn_mode,
+                        dn_source_observed=t2_dn_src,
+                        mean_dn=float(np.mean(t2_dn_vals)),
+                        resolution=resolution,
+                        evaluated_rows=len(extracted),
+                        skipped_profiles=skipped_profiles,
+                        los_count=t2_los_n,
+                        transhorizon_count=t2_trans_n,
+                        predicted=t2_pred,
+                        measured=t2_meas,
+                        wall_s=t2_eval_s,
+                    )
+                )
+
+            if do_diagnostics and grid_offset_extracted:
+                (
+                    go_pred,
+                    go_meas,
+                    go_dn_vals,
+                    go_dn_src,
+                    go_los_n,
+                    go_trans_n,
+                    go_eval_s,
+                ) = _evaluate_profiles_for_dn_mode(
+                    grid_offset_extracted, meta, dn_mode=dn_mode
+                )
+                gobuf = pooled_grid_offset.setdefault(
+                    (meta.frequency_mhz, dn_mode), ([], [])
+                )
+                gobuf[0].append(go_pred)
+                gobuf[1].append(go_meas)
+                grid_offset_summaries.append(
+                    _build_file_summary(
+                        spec,
+                        dataset,
+                        dn_mode=dn_mode,
+                        dn_source_observed=go_dn_src,
+                        mean_dn=float(np.mean(go_dn_vals)),
+                        resolution=resolution,
+                        evaluated_rows=len(grid_offset_extracted),
+                        skipped_profiles=grid_offset_skipped,
+                        los_count=go_los_n,
+                        transhorizon_count=go_trans_n,
+                        predicted=go_pred,
+                        measured=go_meas,
+                        wall_s=grid_offset_profile_wall_s + go_eval_s,
+                    )
+                )
 
     cache_stats = srtm_manager.get_cache_info()
     srtm_cache_info = {
@@ -1134,22 +2262,110 @@ def run_ofcom_benchmark(
         "currsize": int(cache_stats.currsize),
     }
 
+    pooled_all: list[PooledEvaluationSummary] = []
+    if is_confirmatory:
+        pooled_all.extend(_compute_pooled_summaries("no_clutter", pooled_baseline))
+    pooled_main_tuple = _compute_pooled_summaries(arm_label, pooled_main)
+    pooled_all.extend(pooled_main_tuple)
+
+    if is_confirmatory and lc_5850_buf["pred"]:
+        pooled_lc_strata = summarize_stratified_errors(
+            np.concatenate(lc_5850_buf["pred"]),
+            np.concatenate(lc_5850_buf["meas"]),
+            lc_5850_buf["labels"],
+            baseline_predicted_db=np.concatenate(lc_5850_buf["base"]),
+            strata_order=LAND_COVER_STRATA_ORDER,
+        )
+        land_cover_5850_breakdowns.insert(
+            0,
+            StratifiedBreakdown(
+                scope="pooled",
+                frequency_mhz=5850.0,
+                dn_mode=primary_dn_mode,
+                strata=pooled_lc_strata,
+            ),
+        )
+
+    if is_confirmatory and nt_buf:
+        pooled_nt_items: list[StratifiedBreakdown] = []
+        for freq_mhz in sorted(nt_buf.keys()):
+            f_buf = nt_buf[freq_mhz]
+            pooled_nt_strata = _summarize_near_terminal_strata(
+                np.concatenate(f_buf["pred"]),
+                np.concatenate(f_buf["meas"]),
+                np.concatenate(f_buf["base"]),
+                f_buf["labels"],
+                np.concatenate(f_buf["r1"]),
+                np.concatenate(f_buf["rn2"]),
+            )
+            pooled_nt_items.append(
+                StratifiedBreakdown(
+                    scope="pooled",
+                    frequency_mhz=freq_mhz,
+                    dn_mode=primary_dn_mode,
+                    strata=pooled_nt_strata,
+                )
+            )
+        near_terminal_breakdowns = pooled_nt_items + near_terminal_breakdowns
+
+    t2_pooled = (
+        _compute_pooled_summaries("table2_only", pooled_table2)
+        if do_diagnostics
+        else ()
+    )
+    go_pooled = (
+        _compute_pooled_summaries("grid_offset_15m", pooled_grid_offset)
+        if do_diagnostics
+        else ()
+    )
+
+    gate_checks: tuple[GateCheckResult, ...] = ()
+    gates_dn_mode: Optional[DNMode] = None
+    gates_all_passed: Optional[bool] = None
+    if is_confirmatory:
+        gates_dn_mode = primary_dn_mode
+        gate_checks = evaluate_confirmatory_gates(
+            all_summaries, pooled_main_tuple, dn_mode=primary_dn_mode
+        )
+        gates_all_passed = all(g.passed for g in gate_checks)
+
+    p1812_desc = (
+        "R=0 (explicit zeros), zone=4, dct=dcr=500 km, time_pct=50, location_pct=50, sigma_location_db=0, pol=V"
+        if clutter_mode == "none"
+        else f"clutter={active_clutter.source_name}, R[0]=R[-1]=0, zone=4, dct=dcr=500 km, time_pct=50, location_pct=50, sigma_location_db=0, pol=V"
+    )
+
     return OfcomBenchmarkReport(
         environment=_collect_environment(),
         parameters={
             "resolution": resolution,
+            "clutter_mode": clutter_mode,
+            "clutter_source": active_clutter.source_name,
             "samples_per_file": int(samples_per_file),
             "n_bins": int(n_bins),
             "seed": int(seed),
             "min_distance_km": float(min_distance_km),
             "noise_margin_db": float(noise_margin_db),
             "dn_modes": list(active_modes),
-            "p1812_defaults": "R=0, zone=4, dct=dcr=500 km, time_pct=50, location_pct=50, sigma_location_db=0, pol=V",
+            "diagnostics_enabled": bool(do_diagnostics),
+            "grid_offset_diagnostic_m": float(GRID_OFFSET_DIAGNOSTIC_M),
+            "p1812_defaults": p1812_desc,
         },
         results=tuple(all_summaries),
         itur_available=itur_avail,
         skipped_dn_modes=tuple(skipped_modes),
         srtm_cache_info=srtm_cache_info,
+        pooled_results=tuple(pooled_all),
+        baseline_results=tuple(baseline_summaries),
+        land_cover_stratification_5850=tuple(land_cover_5850_breakdowns),
+        near_terminal_stratification=tuple(near_terminal_breakdowns),
+        table2_diagnostic_results=tuple(table2_summaries),
+        table2_diagnostic_pooled=t2_pooled,
+        grid_offset_diagnostic_results=tuple(grid_offset_summaries),
+        grid_offset_diagnostic_pooled=go_pooled,
+        gate_checks=gate_checks,
+        gates_dn_mode=gates_dn_mode,
+        gates_all_passed=gates_all_passed,
     )
 
 
@@ -1398,32 +2614,78 @@ def _format_target_status(metrics: AccuracyMetrics) -> str:
     )
 
 
-def format_markdown_report(report: OfcomBenchmarkReport) -> str:
-    """Format structured Ofcom accuracy benchmark metrics as Markdown for results.md."""
-    env = report.environment
-    params = report.parameters
-    cache = report.srtm_cache_info
-
+def _format_diagnostic_arm_section(
+    heading: str,
+    site_results: Sequence[FileEvaluationSummary],
+    pooled_results: Sequence[PooledEvaluationSummary],
+) -> list[str]:
     rows = [
         [
             r.location,
-            r.terrain,
             f"{r.frequency_mhz:.2f}",
             r.dn_mode,
-            r.dn_source_observed,
-            f"{r.mean_dn:.2f}",
             f"{r.metrics.sample_count:,}",
             f"{r.metrics.mean_bias_db:+.2f}",
             f"{r.metrics.rmse_db:.2f}",
             f"{r.metrics.mae_db:.2f}",
             f"{r.metrics.p90_abs_error_db:.2f}",
-            _format_target_status(r.metrics),
         ]
-        for r in report.results
+        for r in site_results
+    ]
+    for p in pooled_results:
+        rows.append(
+            [
+                "Pooled",
+                f"{p.frequency_mhz:.2f}",
+                p.dn_mode,
+                f"{p.sample_count:,}",
+                f"{p.mean_bias_db:+.2f}",
+                f"{p.rmse_db:.2f}",
+                f"{p.mae_db:.2f}",
+                f"{p.p90_abs_error_db:.2f}",
+            ]
+        )
+    return [
+        "",
+        heading,
+        "",
+        _format_table(
+            [
+                "scope",
+                "freq (MHz)",
+                "DN mode",
+                "N",
+                "mean bias (dB)",
+                "RMSE (dB)",
+                "MAE (dB)",
+                "p90 |err| (dB)",
+            ],
+            rows,
+        ),
     ]
 
+
+def _fmt_opt(value: Optional[float], spec: str = ".2f") -> str:
+    if value is None or not math.isfinite(value):
+        return "-"
+    return format(value, spec)
+
+
+def format_markdown_report(report: OfcomBenchmarkReport) -> str:
+    """Format structured Ofcom accuracy benchmark metrics as Markdown for results.md."""
+    env = report.environment
+    params = report.parameters
+    cache = report.srtm_cache_info
+    clutter_mode = params.get("clutter_mode", "none")
+
+    title = (
+        "## UK Ofcom Rural Accuracy Benchmark (Confirmatory Clutter Stack, ITU-R P.1812-8)"
+        if clutter_mode == "default"
+        else "## UK Ofcom Rural Accuracy Benchmark (SRTM Surface-Model P.1812-8)"
+    )
+
     sections = [
-        "## UK Ofcom Rural Accuracy Benchmark (Bare-Earth SRTM P.1812-8)",
+        title,
         "",
         (
             f"Environment: {env['platform']} ({env['machine']}, {env['cpu_count']} CPUs); "
@@ -1432,6 +2694,7 @@ def format_markdown_report(report: OfcomBenchmarkReport) -> str:
         ),
         (
             f"Parameters: SRTM {params['resolution']} native spacing, "
+            f"clutter_mode={clutter_mode}, clutter_source={params.get('clutter_source', 'none')}, "
             f"samples/file={params['samples_per_file']:,} ({params['n_bins']} distance strata, "
             f"seed={params['seed']}), min_distance={params['min_distance_km']:.2f} km, "
             f"noise_margin=+{params['noise_margin_db']:.1f} dB above CSV System noise floor, "
@@ -1453,36 +2716,298 @@ def format_markdown_report(report: OfcomBenchmarkReport) -> str:
             f"Skipped DN modes (optional dependency unavailable): {', '.join(report.skipped_dn_modes)}."
         )
 
-    sections.extend(
-        [
-            "",
-            _format_table(
+    if report.baseline_results:
+        base_by_key = {(r.dataset_key, r.dn_mode): r for r in report.baseline_results}
+        side_rows: list[list[str]] = []
+        for r in report.results:
+            b = base_by_key.get((r.dataset_key, r.dn_mode))
+            side_rows.append(
                 [
-                    "location",
-                    "terrain",
-                    "freq (MHz)",
-                    "DN mode",
-                    "DN source",
-                    "mean DN",
-                    "N",
-                    "mean bias (dB)",
-                    "RMSE (dB)",
-                    "MAE (dB)",
-                    "p90 |err| (dB)",
-                    "review target",
-                ],
-                rows,
-            ),
-            "",
-            (
-                "Review targets (bare-earth SRTM): "
-                f"RMSE <= {RMSE_TARGET_915_DB:.1f} dB at 915.95 MHz, "
-                f"RMSE <= {RMSE_TARGET_5850_DB:.1f} dB at 5850.00 MHz, "
-                f"mean bias (predicted - measured) in "
-                f"[{BIAS_TARGET_MIN_DB:+.1f}, {BIAS_TARGET_MAX_DB:+.1f}] dB."
-            ),
+                    r.location,
+                    f"{r.frequency_mhz:.2f}",
+                    r.dn_mode,
+                    f"{r.metrics.sample_count:,}",
+                    _fmt_opt(b.metrics.mean_bias_db if b else None, "+.2f"),
+                    _fmt_opt(b.metrics.rmse_db if b else None, ".2f"),
+                    _fmt_opt(b.metrics.mae_db if b else None, ".2f"),
+                    _fmt_opt(b.metrics.p90_abs_error_db if b else None, ".2f"),
+                    f"{r.metrics.mean_bias_db:+.2f}",
+                    f"{r.metrics.rmse_db:.2f}",
+                    f"{r.metrics.mae_db:.2f}",
+                    f"{r.metrics.p90_abs_error_db:.2f}",
+                    _fmt_opt((r.metrics.rmse_db - b.metrics.rmse_db) if b else None, "+.2f"),
+                ]
+            )
+        pooled_by_arm = {
+            (p.arm, round(p.frequency_mhz, 2), p.dn_mode): p
+            for p in report.pooled_results
+        }
+        for (freq_r, dn_mode) in sorted(
+            {(round(p.frequency_mhz, 2), p.dn_mode) for p in report.pooled_results}
+        ):
+            pb = pooled_by_arm.get(("no_clutter", freq_r, dn_mode))
+            pc = pooled_by_arm.get(("default_clutter", freq_r, dn_mode))
+            if pc is None:
+                continue
+            side_rows.append(
+                [
+                    "Pooled",
+                    f"{pc.frequency_mhz:.2f}",
+                    dn_mode,
+                    f"{pc.sample_count:,}",
+                    _fmt_opt(pb.mean_bias_db if pb else None, "+.2f"),
+                    _fmt_opt(pb.rmse_db if pb else None, ".2f"),
+                    _fmt_opt(pb.mae_db if pb else None, ".2f"),
+                    _fmt_opt(pb.p90_abs_error_db if pb else None, ".2f"),
+                    f"{pc.mean_bias_db:+.2f}",
+                    f"{pc.rmse_db:.2f}",
+                    f"{pc.mae_db:.2f}",
+                    f"{pc.p90_abs_error_db:.2f}",
+                    _fmt_opt((pc.rmse_db - pb.rmse_db) if pb else None, "+.2f"),
+                ]
+            )
+        sections.extend(
+            [
+                "",
+                "### Side-by-Side Scorecard: No-Clutter (R=0) vs Default Clutter",
+                "",
+                _format_table(
+                    [
+                        "scope",
+                        "freq (MHz)",
+                        "DN mode",
+                        "N",
+                        "R=0 bias (dB)",
+                        "R=0 RMSE (dB)",
+                        "R=0 MAE (dB)",
+                        "R=0 p90 |err| (dB)",
+                        "clutter bias (dB)",
+                        "clutter RMSE (dB)",
+                        "clutter MAE (dB)",
+                        "clutter p90 |err| (dB)",
+                        "delta RMSE (dB)",
+                    ],
+                    side_rows,
+                ),
+            ]
+        )
+    else:
+        rows = [
+            [
+                r.location,
+                r.terrain,
+                f"{r.frequency_mhz:.2f}",
+                r.dn_mode,
+                r.dn_source_observed,
+                f"{r.mean_dn:.2f}",
+                f"{r.metrics.sample_count:,}",
+                f"{r.metrics.mean_bias_db:+.2f}",
+                f"{r.metrics.rmse_db:.2f}",
+                f"{r.metrics.mae_db:.2f}",
+                f"{r.metrics.p90_abs_error_db:.2f}",
+                _format_target_status(r.metrics),
+            ]
+            for r in report.results
         ]
-    )
+        sections.extend(
+            [
+                "",
+                _format_table(
+                    [
+                        "location",
+                        "terrain",
+                        "freq (MHz)",
+                        "DN mode",
+                        "DN source",
+                        "mean DN",
+                        "N",
+                        "mean bias (dB)",
+                        "RMSE (dB)",
+                        "MAE (dB)",
+                        "p90 |err| (dB)",
+                        "review target",
+                    ],
+                    rows,
+                ),
+            ]
+        )
+        if report.pooled_results:
+            pooled_rows = [
+                [
+                    p.arm,
+                    f"{p.frequency_mhz:.2f}",
+                    p.dn_mode,
+                    f"{p.sample_count:,}",
+                    f"{p.mean_bias_db:+.2f}",
+                    f"{p.rmse_db:.2f}",
+                    f"{p.mae_db:.2f}",
+                    f"{p.p90_abs_error_db:.2f}",
+                ]
+                for p in report.pooled_results
+            ]
+            sections.extend(
+                [
+                    "",
+                    "### Pooled Summary",
+                    "",
+                    _format_table(
+                        [
+                            "arm",
+                            "freq (MHz)",
+                            "DN mode",
+                            "N",
+                            "mean bias (dB)",
+                            "RMSE (dB)",
+                            "MAE (dB)",
+                            "p90 |err| (dB)",
+                        ],
+                        pooled_rows,
+                    ),
+                ]
+            )
+        sections.extend(
+            [
+                "",
+                (
+                    "Review targets (SRTM surface-model R=0): "
+                    f"RMSE <= {RMSE_TARGET_915_DB:.1f} dB at 915.95 MHz, "
+                    f"RMSE <= {RMSE_TARGET_5850_DB:.1f} dB at 5850.00 MHz, "
+                    f"mean bias (predicted - measured) in "
+                    f"[{BIAS_TARGET_MIN_DB:+.1f}, {BIAS_TARGET_MAX_DB:+.1f}] dB."
+                ),
+            ]
+        )
+
+    if report.gate_checks:
+        overall = "PASS" if report.gates_all_passed else "FAIL"
+        gate_rows = [
+            [
+                g.gate_id,
+                g.description,
+                f"{g.measured_value:+.2f}" if g.metric == "mean_bias_db" else f"{g.measured_value:.2f}",
+                g.threshold_desc,
+                "PASS" if g.passed else "FAIL",
+            ]
+            for g in report.gate_checks
+        ]
+        sections.extend(
+            [
+                "",
+                f"### Pre-Registered Confirmatory Gates (DN mode: {report.gates_dn_mode}; Overall: {overall})",
+                "",
+                _format_table(
+                    ["gate", "check", "measured (dB)", "threshold", "status"],
+                    gate_rows,
+                ),
+            ]
+        )
+
+    if report.land_cover_stratification_5850:
+        lc_rows: list[list[str]] = []
+        for breakdown in report.land_cover_stratification_5850:
+            for s in breakdown.strata:
+                lc_rows.append(
+                    [
+                        breakdown.scope,
+                        s.stratum,
+                        f"{s.sample_count:,}",
+                        _fmt_opt(s.baseline_mean_bias_db, "+.2f"),
+                        _fmt_opt(s.baseline_rmse_db, ".2f"),
+                        _fmt_opt(s.mean_bias_db, "+.2f"),
+                        _fmt_opt(s.rmse_db, ".2f"),
+                        _fmt_opt(s.mae_db, ".2f"),
+                        _fmt_opt(s.mean_delta_loss_db, "+.2f"),
+                    ]
+                )
+        sections.extend(
+            [
+                "",
+                "### 5850.00 MHz Land-Cover Stratification (Default Clutter)",
+                "",
+                _format_table(
+                    [
+                        "scope",
+                        "stratum",
+                        "N",
+                        "R=0 bias (dB)",
+                        "R=0 RMSE (dB)",
+                        "clutter bias (dB)",
+                        "clutter RMSE (dB)",
+                        "clutter MAE (dB)",
+                        "mean delta Lb (dB)",
+                    ],
+                    lc_rows,
+                ),
+            ]
+        )
+
+    if (
+        report.near_terminal_stratification
+        or report.table2_diagnostic_results
+        or report.grid_offset_diagnostic_results
+    ):
+        sections.extend(
+            [
+                "",
+                "### Pre-Registered Reporting-Only Diagnostics (Never Used to Pick a Configuration)",
+            ]
+        )
+
+    if report.near_terminal_stratification:
+        nt_rows: list[list[str]] = []
+        for breakdown in report.near_terminal_stratification:
+            for s in breakdown.strata:
+                nt_rows.append(
+                    [
+                        breakdown.scope,
+                        f"{breakdown.frequency_mhz:.2f}",
+                        s.stratum,
+                        f"{s.sample_count:,}",
+                        _fmt_opt(s.baseline_mean_bias_db, "+.2f"),
+                        _fmt_opt(s.mean_bias_db, "+.2f"),
+                        _fmt_opt(s.rmse_db, ".2f"),
+                        _fmt_opt(s.mean_delta_loss_db, "+.2f"),
+                    ]
+                )
+        sections.extend(
+            [
+                "",
+                "#### Near-Terminal Clutter Stratification (R[1]/R[n-2] vs Interior-Only)",
+                "",
+                _format_table(
+                    [
+                        "scope",
+                        "freq (MHz)",
+                        "stratum",
+                        "N",
+                        "R=0 bias (dB)",
+                        "clutter bias (dB)",
+                        "clutter RMSE (dB)",
+                        "mean delta Lb (dB)",
+                    ],
+                    nt_rows,
+                ),
+            ]
+        )
+
+    if report.table2_diagnostic_results:
+        sections.extend(
+            _format_diagnostic_arm_section(
+                "#### WorldCover 2020 Table-2-Only Arm (Reporting-Only)",
+                report.table2_diagnostic_results,
+                report.table2_diagnostic_pooled,
+            )
+        )
+
+    if report.grid_offset_diagnostic_results:
+        sections.extend(
+            _format_diagnostic_arm_section(
+                "#### 15 m Grid-Offset Arm (Reporting-Only, Endpoints Fixed)",
+                report.grid_offset_diagnostic_results,
+                report.grid_offset_diagnostic_pooled,
+            )
+        )
+
     return "\n".join(sections)
 
 
@@ -1490,7 +3015,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """Parse CLI arguments for the UK Ofcom rural accuracy benchmark."""
     parser = argparse.ArgumentParser(
         description=(
-            "Offline UK Ofcom rural accuracy benchmark for bare-earth SRTM ITU-R P.1812-8 "
+            "Offline UK Ofcom rural accuracy benchmark for ITU-R P.1812-8 over SRTM "
+            "surface-model elevation used as h, with optional clutter through PathProfileBuilder "
             "(Boston, Merthyr Tydfil, Scar Hill at 915.95 MHz and 5850.00 MHz)."
         )
     )
@@ -1572,6 +3098,37 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="DN refractivity mode(s) to evaluate (default: both).",
     )
     parser.add_argument(
+        "--clutter",
+        choices=("none", "default", "table2"),
+        default="none",
+        help=(
+            "Clutter stack to evaluate through PathProfileBuilder: 'none' passes "
+            "explicit zero clutter arrays, 'default' evaluates WorldCover 2020 + "
+            "ETH Canopy Height + GHSL ANBH alongside the R=0 baseline and reporting-only "
+            "diagnostics, and 'table2' evaluates WorldCover 2020 Table-2-only heights "
+            "(default: none)."
+        ),
+    )
+    parser.add_argument(
+        "--clutter-cache-dir",
+        type=str,
+        default=None,
+        help=(
+            "Directory for cached clutter GeoTIFFs (defaults to gitignored "
+            "benchmarks/rf_p1812/.cache/clutter/)."
+        ),
+    )
+    parser.add_argument(
+        "--no-clutter-download",
+        action="store_true",
+        help="Fail fast if required clutter tiles are not already present locally.",
+    )
+    parser.add_argument(
+        "--skip-diagnostics",
+        action="store_true",
+        help="Skip reporting-only diagnostics (15 m grid offset and Table-2-only arm).",
+    )
+    parser.add_argument(
         "--no-srtm-download",
         action="store_true",
         help="Fail fast if required SRTM tiles are not already present locally.",
@@ -1604,6 +3161,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entrypoint running the UK Ofcom rural accuracy benchmark."""
     args = parse_args(argv)
     cache_dir = Path(args.cache_dir)
+    logging.disable(logging.INFO)
 
     try:
         if args.download and args.ofcom_dir is None:
@@ -1616,6 +3174,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ofcom_dir=args.ofcom_dir,
             srtm_dir=args.srtm_dir,
             cache_dir=cache_dir,
+            clutter_cache_dir=args.clutter_cache_dir,
             resolution=args.resolution,
             samples_per_file=args.samples,
             n_bins=args.bins,
@@ -1624,17 +3183,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             noise_margin_db=args.noise_margin_db,
             dn_modes=_dn_modes_from_flag(args.dn_mode),
             allow_srtm_download=not args.no_srtm_download,
+            allow_clutter_download=not args.no_clutter_download,
             dataset_keys=args.datasets,
+            clutter_mode=args.clutter,
+            run_diagnostics=not args.skip_diagnostics,
+            progress=True,
         )
     except (OfcomDownloadError, FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        logging.disable(logging.NOTSET)
 
     print(format_markdown_report(report))
     if args.json_out is not None:
         out_path = Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
+        out_path.write_text(
+            json.dumps(asdict(report), indent=2, allow_nan=False), encoding="utf-8"
+        )
     return 0
 
 
