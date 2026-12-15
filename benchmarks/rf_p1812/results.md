@@ -175,3 +175,153 @@ Invocations (`ofcom_accuracy.py --ofcom-dir benchmarks/rf_p1812/.cache/ofcom --r
 2. **Default Phase 2b radial elevation extraction to 30 m spacing** (SRTM 30 m / Copernicus GLO-30) rather than 90 m: 30 m is measurably more accurate at both 915 MHz and 5850 MHz and completes a full 360-radial x 15 km every-ring sweep in ~15 s on 1 core.
 3. **Expose optional clutter height support in Phase 2b** (e.g., land-cover-derived `clutter_heights_m` or documented bare-earth optimism caveats for `>= 5 GHz` low-RX deployments).
 4. **Defer Phase 2b public API and docs promotion to Phase 2b tickets:** Keep `gigaspatial/processing/rf/__init__.py`, `gigaspatial/processing/rf/diffraction.py`, `gigaspatial/processing/elevation/refractivity.py`, `GLOSSARY.md`, and `docs/adr/` untouched in Step 2a, and track the separate `DN1` sign bugfix in `gigaspatial/processing/elevation/refractivity.py` in its own PR.
+
+## Phase 2b confirmatory UK Ofcom clutter benchmark
+
+### Verdict: FAIL on pre-registered gates (clutter ships as documented)
+
+The confirmatory run evaluated the frozen Phase 2b default clutter stack (`ESAWorldCoverHandler(year=2020)` + `ETHCanopyHeightHandler()` + `GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)`) over NASA SRTM 30 m surface-model elevation used as `h` across Boston, Merthyr Tydfil, and Scar Hill at 915.95 MHz and 5850.00 MHz (`N = 1,000`/site, `3,000` pooled per frequency, `seed = 0`, `itur` `DN`).
+
+Under the pre-registered confirmatory gates, **1 of 13 checks passed** (Merthyr Tydfil 5850.00 MHz RMSE `15.12 <= 15.5` dB) and **12 of 13 checks failed**. Adding the default clutter stack on top of SRTM 30 m surface-model elevation swung mean bias from under-prediction to strong positive over-prediction at both frequencies (`-1.53` to `+13.02` dB pooled at 915.95 MHz; `-5.96` to `+13.61` dB pooled at 5850.00 MHz). Per the pre-registered fail rule, the gates, Table 2 fallbacks, combination rule, spacing, and endpoint handling were not modified, and the default clutter stack ships with these measured results documented verbatim.
+
+### Environment and provenance
+
+- **Run date:** 2026-12-15
+- **Branch:** `feat/rf-ofcom-clutter-benchmark` (base commit `0b605a6`)
+- **Hardware:** Apple M1 Pro, 8 CPUs, 16 GiB RAM (`arm64`), macOS 15.8.3
+- **Runtime:** Python 3.14.6, NumPy 2.5.2, SciPy 1.18.0, Pandas 3.0.3, `itur` 0.4.0, pytest 9.1.1
+- **Clutter tile cache (gitignored):** `benchmarks/rf_p1812/.cache/clutter/` holding 5 ESA WorldCover 2020 tiles (`N51E000`, `N51W003`, `N51W006`, `N57W003`, `N57W006`), 5 matching ETH Global Canopy Height 2020 tiles, and 2 GHSL `GHS_BUILT_H_ANBH` 2018 100 m tiles (`R4_C18`, `R4_C19`).
+- **Live download fix discovered during run:** `GHSLDataConfig._get_product_info` originally built `GHS_BUILT_H_ANBH_GLOBE_R2023A/`, which returned HTTP 404 from JRC; JRC publishes both `GHS_BUILT_H_ANBH` and `GHS_BUILT_H_AGBH` under `GHS_BUILT_H_GLOBE_R2023A/`. Fixing that folder mapping in `gigaspatial/handlers/ghsl.py` resolved the 404 without changing any sampling or clutter rules.
+
+### Step 2a baseline reproduction (`--clutter none` via `PathProfileBuilder`)
+
+Routing `--clutter none` through `PathProfileBuilder` with explicit zero clutter arrays (`clutter_source="none_explicit_zeros"`, `spacing_m=30.0`, `interpolate_voids=True`, `max_void_gap=10`) reproduced the Step 2a SRTM 30 m scorecard to 0.00 dB across all 6 datasets (`0` skipped profiles, `0` P.1812 missing-clutter warnings, `SRTMManager` cache `hits = 8,090`, `misses = 7`):
+
+- **915.95 MHz (`itur`):** pooled `8.33` dB RMSE / `-1.53` dB bias (Boston `8.15` / `-2.11`, Merthyr Tydfil `9.41` / `-2.73`, Scar Hill `7.29` / `+0.26`).
+- **5850.00 MHz (`itur`):** pooled `15.17` dB RMSE / `-5.96` dB bias (Boston `16.97` / `-12.29`, Merthyr Tydfil `17.00` / `-5.22`, Scar Hill `10.62` / `-0.36`).
+
+### Side-by-side scorecard: no-clutter (`R = 0`) vs default clutter
+
+Evaluated on identical SRTM 30 m profiles (`1,000`/site, `3,000` pooled per frequency, `seed = 0`, `R[0] = R[-1] = 0`, `zone = 4`, `dct = dcr = 500` km, `time_pct = 50%`, `location_pct = 50%`, `pol = V`).
+
+| Scope | Freq (MHz) | DN mode | N | `R = 0` bias (dB) | `R = 0` RMSE (dB) | `R = 0` MAE (dB) | `R = 0` p90 `\|err\|` (dB) | Clutter bias (dB) | Clutter RMSE (dB) | Clutter MAE (dB) | Clutter p90 `\|err\|` (dB) | Delta RMSE (dB) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Boston | 915.95 | `itur` | 1,000 | -2.11 | 8.15 | 6.42 | 13.83 | +14.75 | 15.89 | 14.79 | 22.71 | +7.74 |
+| Boston | 915.95 | `climate_zone_fallback` | 1,000 | -2.26 | 8.17 | 6.43 | 13.81 | +14.68 | 15.84 | 14.73 | 22.68 | +7.66 |
+| Merthyr Tydfil | 915.95 | `itur` | 1,000 | -2.73 | 9.41 | 7.46 | 14.99 | +11.57 | 13.86 | 11.86 | 20.97 | +4.45 |
+| Merthyr Tydfil | 915.95 | `climate_zone_fallback` | 1,000 | -2.73 | 9.41 | 7.46 | 15.00 | +11.57 | 13.86 | 11.85 | 20.97 | +4.45 |
+| Scar Hill | 915.95 | `itur` | 1,000 | +0.26 | 7.29 | 5.70 | 11.60 | +12.74 | 15.48 | 12.97 | 24.51 | +8.19 |
+| Scar Hill | 915.95 | `climate_zone_fallback` | 1,000 | +0.25 | 7.29 | 5.70 | 11.60 | +12.73 | 15.48 | 12.97 | 24.51 | +8.19 |
+| **Pooled** | **915.95** | **`itur`** | **3,000** | **-1.53** | **8.33** | **6.52** | **13.45** | **+13.02** | **15.11** | **13.21** | **22.59** | **+6.78** |
+| **Pooled** | **915.95** | **`climate_zone_fallback`** | **3,000** | **-1.58** | **8.34** | **6.53** | **13.45** | **+12.99** | **15.08** | **13.18** | **22.59** | **+6.75** |
+| Boston | 5850.00 | `itur` | 1,000 | -12.29 | 16.97 | 13.85 | 28.43 | +13.66 | 15.82 | 13.87 | 22.92 | -1.15 |
+| Boston | 5850.00 | `climate_zone_fallback` | 1,000 | -12.44 | 17.03 | 13.90 | 28.57 | +13.61 | 15.79 | 13.84 | 22.92 | -1.24 |
+| Merthyr Tydfil | 5850.00 | `itur` | 1,000 | -5.22 | 17.00 | 12.47 | 31.29 | +12.88 | 15.12 | 13.13 | 22.23 | -1.89 |
+| Merthyr Tydfil | 5850.00 | `climate_zone_fallback` | 1,000 | -5.22 | 17.00 | 12.47 | 31.29 | +12.87 | 15.11 | 13.13 | 22.23 | -1.89 |
+| Scar Hill | 5850.00 | `itur` | 1,000 | -0.36 | 10.62 | 7.99 | 16.78 | +14.28 | 16.60 | 14.56 | 23.03 | +5.98 |
+| Scar Hill | 5850.00 | `climate_zone_fallback` | 1,000 | -0.37 | 10.62 | 7.99 | 16.78 | +14.28 | 16.59 | 14.55 | 23.02 | +5.97 |
+| **Pooled** | **5850.00** | **`itur`** | **3,000** | **-5.96** | **15.17** | **11.43** | **26.66** | **+13.61** | **15.86** | **13.85** | **22.74** | **+0.69** |
+| **Pooled** | **5850.00** | **`climate_zone_fallback`** | **3,000** | **-6.01** | **15.19** | **11.45** | **26.71** | **+13.59** | **15.84** | **13.84** | **22.73** | **+0.66** |
+
+### Pre-registered confirmatory gates (`itur` DN mode)
+
+| Gate | Check | Measured (dB) | Threshold | Status |
+|---|---|---|---|---|
+| `5850_pooled_rmse` | 5850.00 MHz pooled RMSE | 15.86 | `<= 13.5` dB | **FAIL** |
+| `5850_pooled_bias` | 5850.00 MHz pooled mean bias | +13.61 | `in [-4.0, +4.0]` dB | **FAIL** |
+| `5850_site_rmse_boston` | 5850.00 MHz Boston RMSE | 15.82 | `<= 15.5` dB | **FAIL** |
+| `5850_site_bias_boston` | 5850.00 MHz Boston mean bias | +13.66 | `in [-7.5, +5.0]` dB | **FAIL** |
+| `5850_site_rmse_merthyr_tydfil` | 5850.00 MHz Merthyr Tydfil RMSE | 15.12 | `<= 15.5` dB | **PASS** |
+| `5850_site_bias_merthyr_tydfil` | 5850.00 MHz Merthyr Tydfil mean bias | +12.88 | `in [-7.5, +5.0]` dB | **FAIL** |
+| `5850_site_rmse_scar_hill` | 5850.00 MHz Scar Hill RMSE | 16.60 | `<= 15.5` dB | **FAIL** |
+| `5850_site_bias_scar_hill` | 5850.00 MHz Scar Hill mean bias | +14.28 | `in [-7.5, +5.0]` dB | **FAIL** |
+| `915_pooled_rmse` | 915.95 MHz pooled RMSE | 15.11 | `<= 9.5` dB | **FAIL** |
+| `915_pooled_bias` | 915.95 MHz pooled mean bias | +13.02 | `in [-4.0, +4.0]` dB | **FAIL** |
+| `915_site_rmse_boston` | 915.95 MHz Boston RMSE | 15.89 | `<= 11.0` dB | **FAIL** |
+| `915_site_rmse_merthyr_tydfil` | 915.95 MHz Merthyr Tydfil RMSE | 13.86 | `<= 11.0` dB | **FAIL** |
+| `915_site_rmse_scar_hill` | 915.95 MHz Scar Hill RMSE | 15.48 | `<= 11.0` dB | **FAIL** |
+
+### 5850.00 MHz land-cover stratification (default clutter, `itur`)
+
+Paths are classified over interior samples `1 .. n-2`: `open_uncluttered` when every interior sample has `R = 0`, `built_up_dominant` when total interior clutter height on WorldCover class `50` exceeds all non-built-up classes, and `vegetated_dominant` otherwise.
+
+| Scope | Stratum | N | `R = 0` bias (dB) | `R = 0` RMSE (dB) | Clutter bias (dB) | Clutter RMSE (dB) | Clutter MAE (dB) | Mean delta `Lb` (dB) |
+|---|---|---|---|---|---|---|---|---|
+| Pooled | `vegetated_dominant` | 3,000 | -5.96 | 15.17 | +13.61 | 15.86 | 13.85 | +19.56 |
+| Pooled | `built_up_dominant` | 0 | - | - | - | - | - | - |
+| Pooled | `open_uncluttered` | 0 | - | - | - | - | - | - |
+| Boston | `vegetated_dominant` | 1,000 | -12.29 | 16.97 | +13.66 | 15.82 | 13.87 | +25.95 |
+| Merthyr Tydfil | `vegetated_dominant` | 1,000 | -5.22 | 17.00 | +12.88 | 15.12 | 13.13 | +18.10 |
+| Scar Hill | `vegetated_dominant` | 1,000 | -0.36 | 10.62 | +14.28 | 16.60 | 14.56 | +14.64 |
+
+Every sampled rural UK path landed in `vegetated_dominant` (`0` in `built_up_dominant`, `0` in `open_uncluttered`) because ETH Global Canopy Height 2020 returns non-zero meter values across nearly all rural WorldCover grassland (`30`) and cropland (`40`) pixels, swamping both zero-clutter open paths and sparse rural built-up pixels.
+
+### Pre-registered reporting-only diagnostics
+
+All three diagnostics below were pre-registered as reporting-only and were not used to pick or tune a configuration.
+
+#### Near-terminal clutter stratification (`R[1]`/`R[n-2]` vs interior-only, `itur`)
+
+| Scope | Freq (MHz) | Stratum | N | `R = 0` bias (dB) | Clutter bias (dB) | Clutter RMSE (dB) | Mean delta `Lb` (dB) |
+|---|---|---|---|---|---|---|---|
+| Pooled | 915.95 | `near_terminal` (`R[1] > 0` or `R[n-2] > 0`) | 3,000 | -1.53 | +13.02 | 15.11 | +14.55 |
+| Pooled | 915.95 | `interior_only` / `uncluttered` | 0 / 0 | - | - | - | - |
+| Pooled | 915.95 | `r1_nonzero` (`R[1] > 0`) | 3,000 | -1.53 | +13.02 | 15.11 | +14.55 |
+| Pooled | 915.95 | `rn2_nonzero` (`R[n-2] > 0`) | 2,966 | -1.56 | +13.04 | 15.13 | +14.60 |
+| Pooled | 5850.00 | `near_terminal` (`R[1] > 0` or `R[n-2] > 0`) | 3,000 | -5.96 | +13.61 | 15.86 | +19.56 |
+| Pooled | 5850.00 | `interior_only` / `uncluttered` | 0 / 0 | - | - | - | - |
+| Pooled | 5850.00 | `r1_nonzero` (`R[1] > 0`) | 3,000 | -5.96 | +13.61 | 15.86 | +19.56 |
+| Pooled | 5850.00 | `rn2_nonzero` (`R[n-2] > 0`) | 2,947 | -5.91 | +13.70 | 15.92 | +19.61 |
+| Boston | 915.95 | `rn2_nonzero` | 971 | -2.18 | +14.86 | 15.96 | +17.03 |
+| Boston | 5850.00 | `rn2_nonzero` | 953 | -12.36 | +13.94 | 16.00 | +26.30 |
+| Merthyr Tydfil | 915.95 | `rn2_nonzero` | 998 | -2.73 | +11.57 | 13.87 | +14.30 |
+| Merthyr Tydfil | 5850.00 | `rn2_nonzero` | 999 | -5.24 | +12.87 | 15.11 | +18.11 |
+| Scar Hill | 915.95 | `rn2_nonzero` | 997 | +0.22 | +12.74 | 15.49 | +12.52 |
+| Scar Hill | 5850.00 | `rn2_nonzero` | 995 | -0.41 | +14.30 | 16.62 | +14.71 |
+
+#### WorldCover 2020 Table-2-only arm (reporting-only, `itur`)
+
+Maps ESA WorldCover 2020 classes directly to fixed ITU-R P.1812 Table 2 heights (`10`/`95` -> `15.0` m, `50` -> `10.0` m, all other classes -> `0.0` m), without ETH Canopy Height or GHSL `ANBH`.
+
+| Scope | Freq (MHz) | N | Mean bias (dB) | RMSE (dB) | MAE (dB) | p90 `\|err\|` (dB) |
+|---|---|---|---|---|---|---|
+| Boston | 915.95 | 1,000 | +9.11 | 11.68 | 9.78 | 18.32 |
+| Merthyr Tydfil | 915.95 | 1,000 | +8.76 | 11.92 | 9.66 | 19.11 |
+| Scar Hill | 915.95 | 1,000 | +6.91 | 10.59 | 8.23 | 17.02 |
+| **Pooled** | **915.95** | **3,000** | **+8.26** | **11.41** | **9.22** | **18.33** |
+| Boston | 5850.00 | 1,000 | +5.98 | 10.55 | 8.66 | 15.72 |
+| Merthyr Tydfil | 5850.00 | 1,000 | +8.90 | 12.57 | 10.30 | 19.94 |
+| Scar Hill | 5850.00 | 1,000 | +6.34 | 10.69 | 8.70 | 16.68 |
+| **Pooled** | **5850.00** | **3,000** | **+7.07** | **11.31** | **9.22** | **17.98** |
+
+#### 15 m grid-offset arm (reporting-only, endpoints fixed, `itur`)
+
+Shifts interior sample positions `1 .. n-2` by `+15.0` m along the path while holding TX (`0`) and RX (`n-1`) fixed, moving `R[n-2]` from ~30 m to ~15 m from the 1.5 m RX.
+
+| Scope | Freq (MHz) | N | Mean bias (dB) | RMSE (dB) | MAE (dB) | p90 `\|err\|` (dB) |
+|---|---|---|---|---|---|---|
+| Boston | 915.95 | 1,000 | +16.77 | 17.88 | 16.77 | 25.24 |
+| Merthyr Tydfil | 915.95 | 1,000 | +14.68 | 16.77 | 14.82 | 24.52 |
+| Scar Hill | 915.95 | 1,000 | +16.42 | 18.76 | 16.46 | 29.27 |
+| **Pooled** | **915.95** | **3,000** | **+15.95** | **17.82** | **16.02** | **26.03** |
+| Boston | 5850.00 | 1,000 | +16.13 | 18.18 | 16.26 | 26.55 |
+| Merthyr Tydfil | 5850.00 | 1,000 | +16.08 | 17.92 | 16.15 | 25.38 |
+| Scar Hill | 5850.00 | 1,000 | +18.17 | 20.16 | 18.31 | 27.80 |
+| **Pooled** | **5850.00** | **3,000** | **+16.80** | **18.78** | **16.91** | **26.36** |
+
+### Diagnostic findings and physical interpretation
+
+1. **Near-terminal `R[n-2]` diffraction at 1.5 m RX height:** Under ITU-R P.1812-8 Section 3.2.1 (`g[0] = h[0]`, `g[-1] = h[-1]`, `g[1:-1] = h[1:-1] + R[1:-1]`), 98.9% of 915.95 MHz paths (`2,966/3,000`) and 98.2% of 5850.00 MHz paths (`2,947/3,000`) had non-zero clutter at `R[n-2]` ~30 m from the 1.5 m vehicle-roof receiver, and 100% (`3,000/3,000`) had non-zero clutter at `R[1]`. Shifting interior samples `+15` m toward RX (placing `R[n-2]` ~15 m from the 1.5 m RX) increased pooled positive bias by another `+2.93` dB at 915.95 MHz (`+13.02` to `+15.95` dB) and `+3.19` dB at 5850.00 MHz (`+13.61` to `+16.80` dB), directly confirming the near-terminal diffraction angle sensitivity documented in ADR 0016.
+2. **SRTM partial-DSM double-counting:** Even in the WorldCover 2020 Table-2-only arm (where grassland `30` and cropland `40` have `R = 0`), pooled bias remained positive (`+8.26` dB at 915.95 MHz, `+7.07` dB at 5850.00 MHz) because SRTM 30 m is a C-band radar surface model whose elevations already embed partial tree and building heights across both interior points `h[1:-1]` and terminal heights `hts`/`hrs`. Adding representative clutter `R` on top of SRTM surface-model `h` partially double-counts obstructions.
+3. **ETH Canopy Height over open rural land cover:** Comparing Table-2-only against the default stack isolates the incremental effect of ETH Canopy Height (plus GHSL `ANBH`): ETH adds `+4.76` dB of positive bias at 915.95 MHz (`+8.26` to `+13.02` dB) and `+6.54` dB at 5850.00 MHz (`+7.07` to `+13.61` dB). Because ETH outputs small non-zero canopy heights over rural cropland and grassland pixels that WorldCover classes as open (`30`/`40`), every sampled path receives near-terminal clutter at a 1.5 m RX. Elevated mast-to-mast links (e.g., 15 to 30 m antennas) clear low-lying near-terminal clutter much more readily than a 1.5 m vehicle antenna.
+4. **ITU-R P.1812-8 Section 3.3 coastal caveat for Boston:** The benchmark leaves `zone=None` (all-inland `zone = 4`, `dct_km = dcr_km = 500.0` km). Boston sits next to The Wash coast, so coastal and over-sea propagation effects under Section 3.3 are not modeled here.
+
+### Published literature context
+
+The studies below evaluated earlier P.1812 revisions on UK Ofcom measurements with different clutter sources, elevation models, site selections, and sampling schemes. Their numbers are **not directly comparable** to GigaSpatial's SRTM + global clutter P.1812-8 run over three rural sites, and GigaSpatial does not claim to outperform them.
+
+| Study | P.1812 version | Geospatial inputs and scope | Published RMSE (dB) |
+|---|---|---|---|
+| Dempsey, Ethier, and Yanikomeroglu (`arXiv:2411.17752`, *IEEE AWPL* 2025, Table III) | P.1812-6 | 2D obstruction maps across 6 UK Ofcom cities | 8.8 to 13.4 (11.3 mean; 11.4 Boston, 13.4 Merthyr Tydfil) |
+| Florea, Chateauvert, and Ethier (`arXiv:2501.11708`) | P.1812-7 | Rural low-RX UK Ofcom sites across 1 m to 100 m resolutions | 11.3 to 12.2 (GFCH); 13.9 to 15.3 (HAG) |
+

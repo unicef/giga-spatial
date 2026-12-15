@@ -163,30 +163,37 @@ On one Apple M1 Pro CPU core, evaluating every distance ring along 360 radials o
 
 ### UK Ofcom field accuracy
 
-The accuracy benchmark tested inland defaults with no added clutter (clutter height 0 m, 17 m TX, 1.5 m RX, vertical polarization) over NASA SRTM 30 m surface-model elevation used as `h` at three rural UK sites (Boston, Merthyr Tydfil, and Scar Hill) at 915.95 MHz and 5850.00 MHz, drawing deterministic 10-bin distance-stratified subsamples of 1,000 valid measurements per site (3,000 pooled per frequency).
+The benchmark evaluates P.1812-8 (`zone = 4` inland defaults, `dct = dcr = 500` km, 17 m TX, 1.5 m vehicle-roof RX, vertical polarization, `itur` `DN`) over NASA SRTM 30 m surface-model elevation used as `h` at three rural UK sites (Boston, Merthyr Tydfil, and Scar Hill) at 915.95 MHz and 5850.00 MHz, drawing deterministic 10-bin distance-stratified subsamples of 1,000 valid measurements per site (3,000 pooled per frequency, `seed = 0`).
+
+Two configurations were evaluated on identical profiles through `PathProfileBuilder`: uncluttered SRTM (`--clutter none`, explicit `R = 0`) and the fixed Phase 2b default clutter stack (`--clutter default`: ESA WorldCover 2020 + ETH Global Canopy Height 2020 + GHSL `GHS_BUILT_H_ANBH` 2018 at 100 m, zeroed at endpoints `0` and `-1`).
 
 ![UK Ofcom uncluttered SRTM 30 m surface-model benchmark showing RMSE and mean bias by site and frequency](../assets/rf-link-analysis/ofcom-benchmark-light.svg#only-light)
 ![UK Ofcom uncluttered SRTM 30 m surface-model benchmark showing RMSE and mean bias by site and frequency](../assets/rf-link-analysis/ofcom-benchmark-dark.svg#only-dark)
 
-| Location (terrain) | Frequency (MHz) | Mean bias (dB) | RMSE (dB) | MAE (dB) |
-| --- | --- | --- | --- | --- |
-| Boston (flat) | 915.95 | -2.11 | 8.15 | 6.42 |
-| Merthyr Tydfil (hilly) | 915.95 | -2.73 | 9.41 | 7.46 |
-| Scar Hill (rural/hilly) | 915.95 | +0.26 | 7.29 | 5.70 |
-| **Pooled (N = 3,000)** | **915.95** | **-1.53** | **8.33** | **6.52** |
-| Boston (flat) | 5850.00 | -12.29 | 16.97 | 13.85 |
-| Merthyr Tydfil (hilly) | 5850.00 | -5.22 | 17.00 | 12.47 |
-| Scar Hill (rural/hilly) | 5850.00 | -0.36 | 10.62 | 7.99 |
-| **Pooled (N = 3,000)** | **5850.00** | **-5.96** | **15.17** | **11.43** |
+| Location (terrain) | Frequency (MHz) | `R = 0` bias (dB) | `R = 0` RMSE (dB) | `R = 0` MAE (dB) | Default clutter bias (dB) | Default clutter RMSE (dB) | Default clutter MAE (dB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Boston (flat) | 915.95 | -2.11 | 8.15 | 6.42 | +14.75 | 15.89 | 14.79 |
+| Merthyr Tydfil (hilly) | 915.95 | -2.73 | 9.41 | 7.46 | +11.57 | 13.86 | 11.86 |
+| Scar Hill (rural/hilly) | 915.95 | +0.26 | 7.29 | 5.70 | +12.74 | 15.48 | 12.97 |
+| **Pooled (N = 3,000)** | **915.95** | **-1.53** | **8.33** | **6.52** | **+13.02** | **15.11** | **13.21** |
+| Boston (flat) | 5850.00 | -12.29 | 16.97 | 13.85 | +13.66 | 15.82 | 13.87 |
+| Merthyr Tydfil (hilly) | 5850.00 | -5.22 | 17.00 | 12.47 | +12.88 | 15.12 | 13.13 |
+| Scar Hill (rural/hilly) | 5850.00 | -0.36 | 10.62 | 7.99 | +14.28 | 16.60 | 14.56 |
+| **Pooled (N = 3,000)** | **5850.00** | **-5.96** | **15.17** | **11.43** | **+13.61** | **15.86** | **13.85** |
 
-All SRTM 30 m rows above use `itur` `DN`. Switching from 90 m to 30 m SRTM reduces pooled RMSE by 0.38 dB at 915.95 MHz and 1.02 dB at 5850.00 MHz, while `itur` `DN` and the temperate 40.0 N-units/km fallback agree within 0.052 dB RMSE across all six 30 m datasets; see [benchmarks/rf_p1812/results.md](https://github.com/unicef/giga-spatial/blob/main/benchmarks/rf_p1812/results.md) for the full 90 m and fallback tables.
+Under the pre-registered Phase 2b confirmatory gates for the default clutter stack (5850.00 MHz pooled RMSE `<= 13.5` dB and bias in `[-4.0, +4.0]` dB, per-site RMSE `<= 15.5` dB and bias in `[-7.5, +5.0]` dB; 915.95 MHz pooled RMSE `<= 9.5` dB, per-site RMSE `<= 11.0` dB, pooled bias in `[-4.0, +4.0]` dB), **1 of 13 checks passed** (Merthyr Tydfil 5850.00 MHz RMSE `15.12 <= 15.5` dB) and **12 failed** because adding global clutter on top of SRTM 30 m over-predicted loss by `+13.02` dB at 915.95 MHz and `+13.61` dB at 5850.00 MHz. Pre-registered reporting-only diagnostics (not used to tune the stack) explain why:
 
-Published P.1812 evaluations on Ofcom measurements give helpful context, though the numbers are **not directly comparable** because the P.1812 revisions, clutter inputs, site sets, and sampling differ from our uncluttered SRTM surface-model P.1812-8 run over three rural sites:
+- **Near-terminal `R[n-2]` diffraction at 1.5 m RX:** 98.9% of 915.95 MHz paths (`2,966/3,000`) and 98.2% of 5850.00 MHz paths (`2,947/3,000`) had non-zero clutter at `R[n-2]` (~30 m from the 1.5 m RX), and 100% had non-zero clutter at `R[1]`. Shifting interior sample positions `+15` m toward RX (holding endpoints fixed, so `R[n-2]` sits ~15 m from the 1.5 m RX) pushed pooled bias further up to `+15.95` dB (`17.82` dB RMSE) at 915.95 MHz and `+16.80` dB (`18.78` dB RMSE) at 5850.00 MHz.
+- **SRTM partial-DSM double-counting and ETH over open rural classes:** In the reporting-only WorldCover 2020 Table-2-only arm (no ETH or GHSL, so grassland `30` and cropland `40` are `0.0` m), pooled bias stayed positive (`+8.26` dB / `11.41` dB RMSE at 915.95 MHz; `+7.07` dB / `11.31` dB RMSE at 5850.00 MHz), reflecting SRTM's partial surface height plus near-terminal `R[n-2]` diffraction. Adding ETH Canopy Height over rural grassland and cropland added a further `+4.76` dB bias at 915.95 MHz and `+6.54` dB at 5850.00 MHz and placed all 3,000 sampled 5850.00 MHz paths in the `vegetated_dominant` stratum.
+
+All SRTM 30 m rows above use `itur` `DN`. Switching from 90 m to 30 m SRTM (`R = 0`) reduces pooled RMSE by 0.38 dB at 915.95 MHz and 1.02 dB at 5850.00 MHz, while `itur` `DN` and the temperate 40.0 N-units/km fallback agree within 0.052 dB RMSE across all six 30 m `R = 0` datasets and within 0.05 dB RMSE across the default clutter datasets; see [benchmarks/rf_p1812/results.md](https://github.com/unicef/giga-spatial/blob/main/benchmarks/rf_p1812/results.md) for the full tables, all 13 gate verdicts, and diagnostic breakdowns.
+
+Published P.1812 evaluations on Ofcom measurements give helpful context, though the numbers are **not directly comparable** because the P.1812 revisions, clutter inputs, elevation models, site sets, and sampling differ from GigaSpatial's SRTM P.1812-8 runs over three rural sites, and GigaSpatial does not claim to outperform them:
 
 | Study | P.1812 version | Geospatial inputs and scope | Published RMSE (dB) |
 | --- | --- | --- | --- |
-| Dempsey, Ethier, and Yanikomeroglu ([arXiv:2411.17752](https://arxiv.org/abs/2411.17752), *IEEE Antennas and Wireless Propagation Letters*, 2025) | P.1812-6 | 2D obstruction height maps across six UK Ofcom cities | 8.8 to 13.4 (11.3 mean; 11.4 Boston, 13.4 Merthyr Tydfil) |
-| Florea et al. ([arXiv:2501.11708](https://arxiv.org/abs/2501.11708)) | P.1812-7 | Global Forest Canopy Height or Height Above Ground clutter across rural Low-Rx UK Ofcom sites (1 m to 100 m resolutions) | 11.3 to 12.2 (GFCH); 13.9 to 15.3 (HAG) |
+| Dempsey, Ethier, and Yanikomeroglu ([arXiv:2411.17752](https://arxiv.org/abs/2411.17752), *IEEE Antennas and Wireless Propagation Letters*, 2025, Table III) | P.1812-6 | 2D obstruction maps across 6 UK Ofcom cities | 8.8 to 13.4 (11.3 mean; 11.4 Boston, 13.4 Merthyr Tydfil) |
+| Florea, Chateauvert, and Ethier ([arXiv:2501.11708](https://arxiv.org/abs/2501.11708)) | P.1812-7 | Rural low-RX UK Ofcom sites across 1 m to 100 m resolutions | 11.3 to 12.2 (GFCH); 13.9 to 15.3 (HAG) |
 
 ## Known limitations
 
@@ -196,9 +203,11 @@ Both Phase 1 diffraction (`LinkBudgetAnalyzer` and `LOSAnalyzer`) and the unclut
 
 Because those above-ground obstacles are missing, predicted path loss tends to be lower (stronger predicted signal) than real measurements at higher frequencies and low receiver heights. In the UK Ofcom 30 m SRTM benchmark with a 1.5 m vehicle-roof receiver at 5850.00 MHz, pooled mean bias is -5.96 dB (15.17 dB RMSE), Merthyr Tydfil has -5.22 dB bias (17.00 dB RMSE), Scar Hill has -0.36 dB bias (10.62 dB RMSE), and flat Boston has -12.29 dB mean bias (16.97 dB RMSE), where 40.3% (403 of 1,000) of sampled links appear line-of-sight on uncluttered SRTM. Roadside hedgerows, trees, farm buildings, and embankments absent from SRTM are the likely cause of that extra attenuation. Elevated mast or rooftop antennas clear much of the near-ground clutter seen at 1.5 m, but you should still treat uncluttered predictions at 3 GHz and above as optimistic when paths cross vegetation or buildings.
 
-### SRTM partial-DSM double-counting
+### SRTM partial-DSM double-counting and near-terminal `R[n-2]` diffraction
 
-SRTM 30 m is a C-band radar surface model, not a bare-earth digital terrain model. Its elevations already retain partial canopy and building height across interior profile points `h[1:-1]` as well as at the transmitter and receiver endpoints used to derive `hts` and `hrs`. Adding ETH canopy height and GHSL `ANBH` on top of SRTM surface-model elevation used as `h` can therefore partially double-count obstructions along densely wooded or urban paths.
+SRTM 30 m is a C-band radar surface model, not a bare-earth digital terrain model. Its elevations already retain partial canopy and building height across interior profile points `h[1:-1]` as well as at the transmitter and receiver endpoints used to derive `hts` and `hrs`. Adding ETH canopy height and GHSL `ANBH` on top of SRTM surface-model elevation used as `h` partially double-counts obstructions, and placing non-zero clutter at the adjacent interior sample `R[n-2]` (~30 m from a low receiver per ITU-R P.1812-8 Section 3.2.1) creates steep near-terminal diffraction on 1.5 m vehicle-height links.
+
+In the confirmatory UK Ofcom run (1.5 m RX), this combination swung pooled mean bias to `+13.02` dB at 915.95 MHz (`15.11` dB RMSE) and `+13.61` dB at 5850.00 MHz (`15.86` dB RMSE), with 98.2% to 98.9% of paths carrying non-zero clutter at `R[n-2]`. Elevated mast-to-mast links (15 to 30 m antennas) clear low near-terminal canopy more easily than a 1.5 m vehicle antenna, and callers with local bare-earth LiDAR or building-height rasters can supply them directly via `RasterClutterSource` or a custom callable.
 
 ### Inland radio-climatic zone default (ITU-R P.1812-8 Section 3.3)
 

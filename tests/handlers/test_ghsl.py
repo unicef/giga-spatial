@@ -188,10 +188,10 @@ def test_compute_dataset_url_base_url_variations(
             100,
             CoordSystem.Mollweide,
             "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/"
-            "GHS_BUILT_H_AGBH_GLOBE_R2023A/GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
+            "GHS_BUILT_H_GLOBE_R2023A/GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
             "tiles/GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_54009_100_V1_0_R10_C22.zip",
             "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/"
-            "GHS_BUILT_H_AGBH_GLOBE_R2023A/GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
+            "GHS_BUILT_H_GLOBE_R2023A/GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
             "GHS_BUILT_H_AGBH_E2018_GLOBE_R2023A_54009_100_V1_0.zip",
         ),
         (
@@ -200,10 +200,10 @@ def test_compute_dataset_url_base_url_variations(
             100,
             CoordSystem.Mollweide,
             "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/"
-            "GHS_BUILT_H_ANBH_GLOBE_R2023A/GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
+            "GHS_BUILT_H_GLOBE_R2023A/GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
             "tiles/GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_54009_100_V1_0_R10_C22.zip",
             "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/"
-            "GHS_BUILT_H_ANBH_GLOBE_R2023A/GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
+            "GHS_BUILT_H_GLOBE_R2023A/GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_54009_100/V1-0/"
             "GHS_BUILT_H_ANBH_E2018_GLOBE_R2023A_54009_100_V1_0.zip",
         ),
         (
