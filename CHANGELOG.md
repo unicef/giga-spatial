@@ -84,6 +84,9 @@ All notable changes to this project will be documented in this file.
     -   Fixed `crop_to_source=True` returning uncropped tiles, with no warning, when a load produced several separate `TifProcessor`s (`merge_rasters=False`) in `GHSLDataHandler`, `GoogleOBTHandler` and `WPPopulationHandler`. Each processor in the list is now cropped to the source.
 
 -   **ITU-R P.453 `DN1` sign in k-factor derivation (`gigaspatial/processing/elevation/refractivity.py`)**
+-   **GHSL `GHS_BUILT_H` download folder (`gigaspatial/handlers/ghsl.py`)**
+    -   Mapped `GHS_BUILT_H_ANBH` and `GHS_BUILT_H_AGBH` to JRC's shared `GHS_BUILT_H_GLOBE_<release>` parent directory instead of `<product>_GLOBE_<release>`, fixing HTTP 404 errors when fetching live building-height tiles.
+
     -   Fixed the sign of the `DN1` refractivity gradient used to derive k-factors. With `itur` installed, `get_median_k_factor`, `get_clearance_k_factors` and `LOSAnalyzer(k_factors="itu-r-p453")` returned a median k of about 0.81 instead of about 1.315, which overstated Earth bulge and understated clearance. The bug was present since v0.9.7.
 
 -   **`LOSAnalyzer._knife_edge_loss` sign and Fresnel radius deduplication (`gigaspatial/processing/elevation/los_analyzer.py`)**

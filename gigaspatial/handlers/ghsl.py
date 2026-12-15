@@ -282,7 +282,12 @@ class GHSLDataConfig(BaseHandlerConfig):
             if self.coord_system == CoordSystem.Mollweide
             else ("3ss" if self.resolution == 100 else "30ss")
         )
-        product_folder = f"{self.product}_GLOBE_{self.release}"
+        folder_product = (
+            "GHS_BUILT_H"
+            if self.product in ("GHS_BUILT_H_AGBH", "GHS_BUILT_H_ANBH")
+            else self.product
+        )
+        product_folder = f"{folder_product}_GLOBE_{self.release}"
         product_name = f"{self.product}_E{self.year}_GLOBE_{self.release}_{self.coord_system.value}_{resolution_str}"
         product_version = 2 if self.product == "GHS_SMOD" else 1
 
