@@ -161,7 +161,60 @@ def test_elevation_fresnel_radius_lazy_export_and_not_top_level():
         "forbidden = ["
         "'gigaspatial.processing.elevation.los_analyzer', "
         "'gigaspatial.processing.elevation.srtm_manager', "
-        "'gigaspatial.processing.elevation.refractivity']; "
+        "'gigaspatial.processing.elevation.refractivity', "
+        "'gigaspatial.processing.elevation.viewshed']; "
+        "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == ""
+
+
+def test_elevation_viewshed_lazy_export_and_no_clutter_handlers():
+    import gigaspatial
+    import gigaspatial.processing.elevation as elevation
+
+    for symbol in ("ViewshedConfig", "ViewshedResult", "ViewshedAnalyzer"):
+        assert symbol in elevation.__all__
+        assert symbol not in gigaspatial.__all__
+        assert not hasattr(gigaspatial, symbol)
+
+    elev_dir = Path(elevation.__file__).parent
+    forbidden_fragments = (
+        "esa_worldcover",
+        "eth_canopy_height",
+        "ghsl",
+        "processing.rf",
+        "clutter",
+    )
+    for py_path in sorted(elev_dir.glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for frag in forbidden_fragments:
+                        assert frag not in alias.name, (
+                            f"{py_path.name} imports {alias.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                for frag in forbidden_fragments:
+                    assert frag not in module, (
+                        f"{py_path.name} imports from {module}"
+                    )
+
+    code = (
+        "import sys; before = set(sys.modules); "
+        "from gigaspatial.processing.elevation import "
+        "ViewshedConfig, ViewshedResult, ViewshedAnalyzer; "
+        "forbidden = ['itur', 'gigaspatial.processing.rf', "
+        "'gigaspatial.handlers.esa_worldcover', "
+        "'gigaspatial.handlers.eth_canopy_height', "
+        "'gigaspatial.handlers.ghsl']; "
         "print(','.join(m for m in forbidden if m in sys.modules and m not in before))"
     )
     result = subprocess.run(

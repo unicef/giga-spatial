@@ -17,6 +17,11 @@ __getattr__, __dir__, __all__ = attach(
             "get_median_k_factor",
             "get_clearance_k_factors",
         ],
+        "gigaspatial.processing.elevation.viewshed": [
+            "ViewshedConfig",
+            "ViewshedResult",
+            "ViewshedAnalyzer",
+        ],
     },
 )
 
@@ -32,4 +37,9 @@ if TYPE_CHECKING:
         get_worst_case_k_factor,
         get_median_k_factor,
         get_clearance_k_factors,
+    )
+    from gigaspatial.processing.elevation.viewshed import (
+        ViewshedConfig,
+        ViewshedResult,
+        ViewshedAnalyzer,
     )
