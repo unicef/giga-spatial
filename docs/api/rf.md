@@ -9,7 +9,7 @@ from gigaspatial.processing.rf import (
     CallableClutterSource,
     ClutterSample,
     ClutterSource,
-    DefaultClutterSource,
+    GlobalStackClutterSource,
     LinkBudgetAnalyzer,
     LinkBudgetConfig,
     LinkBudgetResult,
@@ -32,7 +32,7 @@ from gigaspatial.processing.rf import (
 - Clear-air `path_loss_db` equals `p1812_result.basic_transmission_loss_db + (gas_loss_db or 0.0)`. Because P.1812 combines diffraction, ducting, troposcatter, focusing, and location variability nonlinearly, `fspl_db + diffraction_loss_db + (gas_loss_db or 0.0) != path_loss_db`.
 - `LinkBudgetResult.p1812_result` holds the frozen `P1812Result` (`None` under `"itu_p526"`), P.530 multipath and rain outage accounting stay unchanged, and a `"clear"` verdict requires median diffraction `p1812_result.ld50_db <= 0.5` dB regardless of `p1812_time_pct`.
 - `analyze`, `analyze_pairs`, `analyze_point_sets`, and `as_bridge_filter` default to `spacing_m=30.0` under `"p1812"` when `num_points` is omitted (matching ITU-R P.1812-8 Section 3.2.1), while `"itu_p526"` keeps its `num_points=200` default.
-- Pass `clutter="default"` on `LinkBudgetAnalyzer` or `PathProfileBuilder` to use `DefaultClutterSource` (ESA WorldCover 2020, ETH Global Canopy Height 2020, and GHSL `GHS_BUILT_H_ANBH` 2018 at 100 m). You can also supply a custom `ClutterSource`, a `TifProcessor` or GeoTIFF path (continuous meters, or categorical codes with `class_heights`), or a callable `(lats, lons) -> clutter_heights_m`. Omitting clutter at `>= 3000.0` MHz emits one `UserWarning` per link evaluation (a GigaSpatial heuristic, not an ITU-R P.1812-8 rule) and sets `clutter_source="none"` and `clutter_skipped=True`. Passing `clutter="default"` suppresses that warning and records `clutter_skipped=False`, `clutter_source`, and `clutter_stack` in `metadata` alongside `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, `dcr_km`, and `dn_source`.
+- With SRTM (a surface model), the recommended setup is `clutter=None` (`R = 0`). Supply clutter only when `h` is bare-earth terrain (for example via an offline profile with a `clutter_height_m` column, a custom `ClutterSource`, a `TifProcessor` or GeoTIFF path with optional `class_heights`, a callable `(lats, lons) -> clutter_heights_m`, or the experimental `clutter="global_stack"` / `GlobalStackClutterSource`). Passing `clutter="default"` raises `ValueError`. Omitting clutter at `>= 3000.0` MHz emits one `UserWarning` per link evaluation (a GigaSpatial heuristic, not an ITU-R P.1812-8 rule) noting that clutter applies only to bare-earth `h` and that `R = 0` is recommended with SRTM, and sets `clutter_source="none"` and `clutter_skipped=True`. Passing an explicit zero `clutter_height_m` column silences that warning. When clutter is supplied, `metadata` records `clutter_skipped=False`, `clutter_source`, `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, `dcr_km`, `dn_source`, and (for `GlobalStackClutterSource`) `clutter_stack`.
 - `analyze_pairs` and `analyze_point_sets` accept `on_error="raise"` (default, keeping the existing schema and `"clear"`, `"marginal"`, `"blocked"` statuses) or `on_error="row"` (recording per-profile `ValueError`s as `status="error"` rows with an `error` column and `NaN` numeric metrics). `as_bridge_filter` raises `ValueError` if any candidate link fails or produces an error row.
 
 ::: gigaspatial.processing.rf.link_budget.LinkBudgetAnalyzer
@@ -127,7 +127,7 @@ Pure-NumPy ITU-R P.525 free-space path loss, P.526-15 diffraction, P.838 specifi
 
 ### Warnings
 
-- Calling `p1812_path_loss` with `frequency_mhz >= 3000.0` and `clutter_heights_m=None` emits a `UserWarning`. This 3 GHz threshold is a GigaSpatial heuristic based on Step 2a UK Ofcom uncluttered-SRTM validation, not an ITU-R P.1812-8 rule. Calls below `3000.0` MHz and calls passing any explicit `clutter_heights_m` array (including zeros) stay silent.
+- Calling `p1812_path_loss` with `frequency_mhz >= 3000.0` and `clutter_heights_m=None` emits a `UserWarning` (a GigaSpatial heuristic, not an ITU-R P.1812-8 rule) noting that clutter should be supplied only when `h` is bare-earth terrain and that `R = 0` is recommended with SRTM. Calls below `3000.0` MHz and calls passing any explicit `clutter_heights_m` array (including zeros) stay silent.
 - Calling `p1812_path_loss` with `distances_km[-1] < 0.25` km emits a `UserWarning` because Recommendation ITU-R P.1812-8 Table 1 sets 0.25 km as the lower path-length bound.
 
 ::: gigaspatial.processing.rf.p1812.p1812_path_loss
@@ -141,11 +141,15 @@ Pure-NumPy ITU-R P.525 free-space path loss, P.526-15 diffraction, P.838 specifi
 
 ## Path profile builder and clutter sources
 
-`PathProfileBuilder` composes `SRTMManager` with an optional `ClutterSource` inside `gigaspatial.processing.rf`, keeping `gigaspatial.processing.elevation` free of clutter handlers. SRTM 30 m is a C-band radar surface model, not bare-earth terrain; `PathProfileBuilder` leaves sampled SRTM surface-model elevation untouched in `elevation` (used as `h` in P.1812). Profiles default to `spacing_m=30.0` and `interpolate_voids=True` (`max_void_gap=10`), and warn if `spacing_m < 30.0` is requested with clutter (citing ITU-R P.1812-8 Section 3.2.1). `clutter_height_m` is set to `0.0` at endpoints `0` and `-1`, nullable `Int64` `land_cover_class` is attached at every sample for categorical sources, and `profile.attrs` records `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, `dcr_km`, and (for `DefaultClutterSource`) `clutter_stack`.
+`PathProfileBuilder` composes `SRTMManager` with an optional `ClutterSource` inside `gigaspatial.processing.rf`, keeping `gigaspatial.processing.elevation` free of clutter handlers. SRTM 30 m is a C-band radar surface model, not bare-earth terrain; `PathProfileBuilder` leaves sampled SRTM surface-model elevation untouched in `elevation` (used as `h` in P.1812). With SRTM, use `clutter=None` (`R = 0`). Profiles default to `spacing_m=30.0` and `interpolate_voids=True` (`max_void_gap=10`), and warn if `spacing_m < 30.0` is requested with clutter (citing ITU-R P.1812-8 Section 3.2.1). `clutter_height_m` is set to `0.0` at endpoints `0` and `-1`, nullable `Int64` `land_cover_class` is attached at every sample for categorical sources, and `profile.attrs` records `ignored_endpoint_clutter_m`, `zone_source`, `dct_km`, `dcr_km`, and (for `GlobalStackClutterSource`) `clutter_stack`.
 
-### Default global clutter stack
+### Experimental global clutter stack
 
-Passing `clutter="default"` to `PathProfileBuilder` or `LinkBudgetAnalyzer` constructs a `DefaultClutterSource` over three global, no-login, CC BY 4.0 handlers already in GigaSpatial:
+With SRTM, use `clutter=None` (`R = 0`), which is the recommended setup. Recommendation ITU-R P.1812-8 states: *"It is important to note that diffraction loss may be over-estimated if the terrain heights $h_i$ include natural or man-made structures on top of the terrain."* Following that guidance and [Py1812 #12](https://github.com/eeveetza/Py1812/issues/12), supply clutter only when `h` is bare-earth terrain (for example FABDEM), or use SRTM as terrain plus clutter with `R = 0`. GigaSpatial currently ships no permissively licensed bare-earth DEM.
+
+Passing `clutter="global_stack"` to `PathProfileBuilder` or `LinkBudgetAnalyzer` (or instantiating `GlobalStackClutterSource` directly) builds an experimental three-layer stack intended only for bare-earth `h`. Constructing `GlobalStackClutterSource` emits a `UserWarning` once per process noting that it is experimental, requires bare-earth `h`, and biased loss by about +13 dB on SRTM in the UK Ofcom benchmark. Passing `clutter="default"` raises `ValueError`.
+
+`GlobalStackClutterSource` combines three global, no-login, CC BY 4.0 handlers already in GigaSpatial:
 
 1. `ESAWorldCoverHandler(year=2020)` (10 m land cover, pinned to 2020 so it matches ETH Global Canopy Height's WorldCover 2020 mask).
 2. `ETHCanopyHeightHandler()` (10 m, 2020, `layer="height"`, `uint8` whole meters, `255` = nodata).
@@ -154,6 +158,7 @@ Passing `clutter="default"` to `PathProfileBuilder` or `LinkBudgetAnalyzer` cons
 ```python
 from gigaspatial.processing.rf import LinkBudgetAnalyzer, RadioConfig
 
+# Recommended setup with SRTM (a surface model): clutter=None (R = 0)
 radio = RadioConfig(
     frequency_mhz=5800.0,
     tx_power_dbm=23.0,
@@ -165,13 +170,15 @@ radio = RadioConfig(
 )
 analyzer = LinkBudgetAnalyzer(
     propagation_model="p1812",
-    clutter="default",
+    clutter=None,
 )
 result = analyzer.analyze(
-    51.75, -3.38, 51.78, -3.32, radio=radio, tx_height_m=17.0, rx_height_m=1.5
+    51.75, -3.38, 51.78, -3.32, radio=radio, tx_height_m=20.0, rx_height_m=15.0
 )
-print(result.metadata["clutter_stack"], result.metadata["clutter_skipped"])
+print(result.status, result.path_loss_db)
 ```
+
+For an offline bare-earth terrain profile `bare_earth_profile`, you can sample clutter with `GlobalStackClutterSource().sample(lats, lons)` or construct `LinkBudgetAnalyzer(propagation_model="p1812", clutter="global_stack")` and call `analyze_profile(bare_earth_profile, radio=radio, ...)`.
 
 #### Combination rule and ITU-R P.1812 Table 2 fallbacks
 
@@ -184,9 +191,10 @@ print(result.metadata["clutter_stack"], result.metadata["clutter_skipped"])
 
 #### Caveats
 
-- SRTM 30 m is a C-band radar surface model that already retains partial canopy and building height in both interior elevations `h[1:-1]` and terminal heights (`hts`/`hrs`). Adding ETH canopy height and GHSL `ANBH` on top of SRTM surface-model elevation used as `h` can partially double-count obstructions along densely wooded or built-up paths.
+- Do not pair `GlobalStackClutterSource` with SRTM. SRTM 30 m is a C-band radar surface model that already retains partial canopy and building height in both interior elevations `h[1:-1]` and terminal heights (`hts`/`hrs`). In the UK Ofcom benchmark on SRTM 30 m, adding `GlobalStackClutterSource` biased path loss by `+13.02` dB pooled at 915.95 MHz and `+13.61` dB pooled at 5850.00 MHz.
+- Profile sampling sensitivity (known limitation): in the UK Ofcom diagnostics with clutter enabled, shifting interior sample positions by `+15` m along the path while holding endpoints fixed moved pooled bias by about 3 dB (`+2.93` dB at 915.95 MHz and `+3.19` dB at 5850.00 MHz).
 - When `zone=None`, `PathProfileBuilder` and `LinkBudgetAnalyzer` assume all-inland terrain (`zone=4`, `dct_km = dcr_km = 500.0` km, `zone_source="default_inland"`). Under ITU-R P.1812-8 Section 3.3, that default omits coastal and over-sea ducting on coastal or maritime paths (such as Boston, UK); pass explicit `zone`, `dct_km`, and `dcr_km` where coastal effects matter.
-- The `>= 3000.0` MHz missing-clutter warning threshold is a GigaSpatial heuristic based on UK Ofcom uncluttered-SRTM benchmark results, not an ITU-R P.1812-8 rule. Passing `clutter="default"`, a custom clutter source, or an explicit array (including zeros) suppresses it.
+- The `>= 3000.0` MHz no-clutter warning threshold is a GigaSpatial heuristic, not an ITU-R P.1812-8 rule. Passing an explicit zero clutter array or `clutter_height_m` column silences it.
 
 #### Dataset attributions and DOIs
 
@@ -201,7 +209,7 @@ print(result.metadata["clutter_stack"], result.metadata["clutter_skipped"])
         - from_manager
         - build
 
-::: gigaspatial.processing.rf.clutter.DefaultClutterSource
+::: gigaspatial.processing.rf.clutter.GlobalStackClutterSource
     options:
       show_source: false
       members:

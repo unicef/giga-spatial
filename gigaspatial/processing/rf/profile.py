@@ -275,8 +275,9 @@ class PathProfileBuilder:
         max_void_gap : int, optional
             Override the maximum contiguous NaN void run length (default ``10``).
         clutter : ClutterInput, optional
-            Per-call clutter source override (``"default"`` for the WorldCover
-            2020 + ETH Canopy Height + GHSL ``GHS_BUILT_H_ANBH`` stack,
+            Per-call clutter source override (``"global_stack"`` for the
+            experimental WorldCover 2020 + ETH Canopy Height + GHSL
+            ``GHS_BUILT_H_ANBH`` stack for bare-earth ``h`` only,
             ``ClutterSource``, ``TifProcessor``, GeoTIFF path, callable, or
             ``None`` to disable clutter for this call; omit to use the
             builder's configured ``clutter_source``).

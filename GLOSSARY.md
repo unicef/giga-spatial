@@ -88,6 +88,10 @@ _Avoid_: surface obstacles, ground cover (in RF contexts)
 The single effective height in meters assigned to a point on an elevation profile to represent local clutter in a propagation model.
 _Avoid_: obstacle height, surface elevation, canopy height (when referring to the combined RF input)
 
+**Global clutter stack**:
+GigaSpatial's experimental three-layer clutter source (`GlobalStackClutterSource`, `clutter="global_stack"`) combining ESA WorldCover 2020, ETH Global Canopy Height 2020, and GHSL `GHS_BUILT_H_ANBH` 2018 with ITU-R P.1812 Table 2 fallbacks. Intended only for bare-earth terrain `h`, not on top of a surface model such as SRTM.
+_Avoid_: default clutter stack, default clutter
+
 **Line-of-sight analysis**:
 Geometric and Fresnel-zone clearance assessment along an elevation profile between two antennas under median and sub-refractive atmospheric conditions.
 _Avoid_: visibility check, viewshed

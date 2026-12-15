@@ -737,34 +737,40 @@ def test_clutter_cli_flags_cache_isolation_and_explicit_zero_none_mode(
     assert defaults.no_clutter_download is False
     assert defaults.skip_diagnostics is False
 
-    parsed_default = ofcom.parse_args(
+    parsed_global_stack = ofcom.parse_args(
         [
             "--clutter",
-            "default",
+            "global_stack",
             "--clutter-cache-dir",
             str(tmp_path / "clutter_cache"),
             "--no-clutter-download",
             "--skip-diagnostics",
         ]
     )
-    assert parsed_default.clutter == "default"
-    assert parsed_default.clutter_cache_dir == str(tmp_path / "clutter_cache")
-    assert parsed_default.no_clutter_download is True
-    assert parsed_default.skip_diagnostics is True
+    assert parsed_global_stack.clutter == "global_stack"
+    assert parsed_global_stack.clutter_cache_dir == str(tmp_path / "clutter_cache")
+    assert parsed_global_stack.no_clutter_download is True
+    assert parsed_global_stack.skip_diagnostics is True
 
-    # Default clutter source keeps all handler base_paths and data_stores inside cache_dir/clutter.
+    # Rejects legacy clutter_mode='default'.
+    with pytest.raises(ValueError, match="global_stack"):
+        ofcom.create_benchmark_clutter_source(
+            "default", cache_dir=tmp_path / ".cache", ensure_available=False  # type: ignore[arg-type]
+        )
+
+    # Global clutter source keeps all handler base_paths and data_stores inside cache_dir/clutter.
     cache_dir = tmp_path / ".cache"
-    default_src = ofcom.create_benchmark_clutter_source(
-        "default", cache_dir=cache_dir, ensure_available=False
+    global_src = ofcom.create_benchmark_clutter_source(
+        "global_stack", cache_dir=cache_dir, ensure_available=False
     )
     expected_root = (cache_dir / "clutter").resolve()
-    assert Path(default_src._get_worldcover_handler().config.base_path).resolve().is_relative_to(expected_root)
-    assert Path(default_src._get_eth_handler().config.base_path).resolve().is_relative_to(expected_root)
-    assert Path(default_src._get_ghsl_handler().config.base_path).resolve().is_relative_to(expected_root)
-    assert default_src._get_worldcover_handler().config.year == 2020
-    assert default_src._get_ghsl_handler().config.product == "GHS_BUILT_H_ANBH"
-    assert default_src._get_ghsl_handler().config.year == 2018
-    assert default_src._get_ghsl_handler().config.resolution == 100
+    assert Path(global_src._get_worldcover_handler().config.base_path).resolve().is_relative_to(expected_root)
+    assert Path(global_src._get_eth_handler().config.base_path).resolve().is_relative_to(expected_root)
+    assert Path(global_src._get_ghsl_handler().config.base_path).resolve().is_relative_to(expected_root)
+    assert global_src._get_worldcover_handler().config.year == 2020
+    assert global_src._get_ghsl_handler().config.product == "GHS_BUILT_H_ANBH"
+    assert global_src._get_ghsl_handler().config.year == 2018
+    assert global_src._get_ghsl_handler().config.resolution == 100
 
     # --clutter none routes explicit zero arrays through PathProfileBuilder and emits zero >=3 GHz warnings.
     _install_fake_itur(monkeypatch, dn1_value=-37.61)
@@ -923,8 +929,8 @@ def test_confirmatory_gates_enforce_exact_preregistered_thresholds(ofcom):
         _make_summary(ofcom, key="scarhill_5850", location="Scar Hill", freq=5850.0, rmse=11.0, bias=0.0),
     ]
     pooled_pass = [
-        ofcom.PooledEvaluationSummary("default_clutter", 915.95, "itur", 3000, -4.0, 9.5, 7.0, 14.0),
-        ofcom.PooledEvaluationSummary("default_clutter", 5850.0, "itur", 3000, 4.0, 13.5, 10.0, 20.0),
+        ofcom.PooledEvaluationSummary("global_stack", 915.95, "itur", 3000, -4.0, 9.5, 7.0, 14.0),
+        ofcom.PooledEvaluationSummary("global_stack", 5850.0, "itur", 3000, 4.0, 13.5, 10.0, 20.0),
     ]
     checks = ofcom.evaluate_confirmatory_gates(per_site_pass, pooled_pass, dn_mode="itur")
     assert len(checks) == 13
@@ -940,8 +946,8 @@ def test_confirmatory_gates_enforce_exact_preregistered_thresholds(ofcom):
         _make_summary(ofcom, key="scarhill_5850", location="Scar Hill", freq=5850.0, rmse=12.0, bias=1.0),
     ]
     pooled_fail = [
-        ofcom.PooledEvaluationSummary("default_clutter", 915.95, "itur", 3000, 4.01, 9.51, 7.0, 14.0),
-        ofcom.PooledEvaluationSummary("default_clutter", 5850.0, "itur", 3000, -4.01, 13.51, 10.0, 20.0),
+        ofcom.PooledEvaluationSummary("global_stack", 915.95, "itur", 3000, 4.01, 9.51, 7.0, 14.0),
+        ofcom.PooledEvaluationSummary("global_stack", 5850.0, "itur", 3000, -4.01, 13.51, 10.0, 20.0),
     ]
     fail_checks = ofcom.evaluate_confirmatory_gates(per_site_fail, pooled_fail, dn_mode="itur")
     by_id = {c.gate_id: c for c in fail_checks}
@@ -996,7 +1002,7 @@ class _StubClutterHandler:
 
 
 def test_table2_helper_and_15m_grid_offset_diagnostic(ofcom, tmp_path):
-    from gigaspatial.processing.rf.clutter import DefaultClutterSource
+    from gigaspatial.processing.rf.clutter import GlobalStackClutterSource
 
     # Synthetic 1x14 strip across lon -0.50 .. -0.36 at lat 52.50..52.60
     bounds = (-0.50, 52.50, -0.36, 52.60)
@@ -1008,12 +1014,12 @@ def test_table2_helper_and_15m_grid_offset_diagnostic(ofcom, tmp_path):
     eth_tif = _write_synthetic_geotiff(tmp_path / "eth.tif", np.tile(eth_row, (4, 1)), bounds=bounds, nodata=255)
     ghsl_tif = _write_synthetic_geotiff(tmp_path / "ghsl.tif", np.tile(ghsl_row, (4, 1)), bounds=bounds, nodata=-9999.0)
 
-    default_src = DefaultClutterSource(
+    global_src = GlobalStackClutterSource(
         worldcover_handler=_StubClutterHandler(wc_tif),
         eth_handler=_StubClutterHandler(eth_tif),
         ghsl_handler=_StubClutterHandler(ghsl_tif),
     )
-    table2_src = DefaultClutterSource(
+    table2_src = GlobalStackClutterSource(
         worldcover_handler=_StubClutterHandler(wc_tif),
         use_eth_canopy=False,
         use_ghsl_buildings=False,
@@ -1021,13 +1027,13 @@ def test_table2_helper_and_15m_grid_offset_diagnostic(ofcom, tmp_path):
 
     lons = np.arange(14, dtype=np.float64) * 0.01 - 0.495
     lats = np.full(14, 52.55, dtype=np.float64)
-    sample_default = default_src.sample(lats, lons)
+    sample_global = global_src.sample(lats, lons)
     sample_table2 = table2_src.sample(lats, lons)
     expected_t2 = sample_table2.clutter_heights_m.copy()
     expected_t2[0] = 0.0
     expected_t2[-1] = 0.0
 
-    derived_t2 = ofcom.table2_clutter_from_land_cover(sample_default.land_cover_class)
+    derived_t2 = ofcom.table2_clutter_from_land_cover(sample_global.land_cover_class)
     assert np.array_equal(derived_t2, expected_t2)
 
     # 15 m grid-offset shifts interior points by +15 m while holding TX and RX fixed.
@@ -1036,10 +1042,10 @@ def test_table2_helper_and_15m_grid_offset_diagnostic(ofcom, tmp_path):
     mgr = ofcom.create_srtm_manager(srtm_dir, resolution="30m")
 
     base_df = ofcom.extract_path_profile(
-        mgr, 52.55, -0.49, 52.55, -0.47, resolution="30m", allow_download=False, clutter_source=default_src
+        mgr, 52.55, -0.49, 52.55, -0.47, resolution="30m", allow_download=False, clutter_source=global_src
     )
     offset_df = ofcom.extract_grid_offset_profile(
-        mgr, 52.55, -0.49, 52.55, -0.47, resolution="30m", offset_m=15.0, allow_download=False, clutter_source=default_src
+        mgr, 52.55, -0.49, 52.55, -0.47, resolution="30m", offset_m=15.0, allow_download=False, clutter_source=global_src
     )
     assert len(offset_df) == len(base_df)
     assert offset_df["distance_km"].iloc[0] == pytest.approx(0.0)
@@ -1057,10 +1063,10 @@ def test_table2_helper_and_15m_grid_offset_diagnostic(ofcom, tmp_path):
     assert np.allclose(interior_shifts_m, 15.0, atol=0.05)
 
 
-def test_run_ofcom_benchmark_clutter_default_end_to_end_diagnostics_and_gates(
+def test_run_ofcom_benchmark_clutter_global_stack_end_to_end_diagnostics_and_gates(
     ofcom, tmp_path, monkeypatch
 ):
-    from gigaspatial.processing.rf.clutter import DefaultClutterSource
+    from gigaspatial.processing.rf.clutter import GlobalStackClutterSource
 
     _install_fake_itur(monkeypatch, dn1_value=-37.61)
 
@@ -1097,7 +1103,7 @@ def test_run_ofcom_benchmark_clutter_default_end_to_end_diagnostics_and_gates(
     eth_tif = _write_synthetic_geotiff(tmp_path / "eth.tif", eth, bounds=bounds, nodata=255)
     ghsl_tif = _write_synthetic_geotiff(tmp_path / "ghsl.tif", ghsl, bounds=bounds, nodata=-9999.0)
 
-    clutter_src = DefaultClutterSource(
+    clutter_src = GlobalStackClutterSource(
         worldcover_handler=_StubClutterHandler(wc_tif),
         eth_handler=_StubClutterHandler(eth_tif),
         ghsl_handler=_StubClutterHandler(ghsl_tif),
@@ -1148,19 +1154,19 @@ def test_run_ofcom_benchmark_clutter_default_end_to_end_diagnostics_and_gates(
         dn_modes=("itur",),
         allow_srtm_download=False,
         dataset_keys=("boston_915", "boston_5850"),
-        clutter_mode="default",
+        clutter_mode="global_stack",
         clutter_source=clutter_src,
         run_diagnostics=True,
     )
 
-    # Side-by-side baseline vs default clutter
+    # Side-by-side baseline vs global_stack clutter
     assert len(report.results) == 2
     assert len(report.baseline_results) == 2
     pooled_arms = {(p.arm, round(p.frequency_mhz, 2)) for p in report.pooled_results}
     assert ("no_clutter", 915.95) in pooled_arms
-    assert ("default_clutter", 915.95) in pooled_arms
+    assert ("global_stack", 915.95) in pooled_arms
     assert ("no_clutter", 5850.0) in pooled_arms
-    assert ("default_clutter", 5850.0) in pooled_arms
+    assert ("global_stack", 5850.0) in pooled_arms
 
     # Clutter changes predictions relative to no-clutter baseline.
     r5850_clut = next(r for r in report.results if r.dataset_key == "boston_5850")
@@ -1215,13 +1221,13 @@ def test_run_ofcom_benchmark_clutter_default_end_to_end_diagnostics_and_gates(
     assert "\u2014" not in md
 
     encoded = json.dumps(asdict(report), allow_nan=False)
-    assert "default_clutter" in encoded
+    assert "global_stack" in encoded
     assert "table2_only" in encoded
     assert "grid_offset_15m" in encoded
 
 
 def test_empty_stratum_json_and_table2_standalone_mode(ofcom, tmp_path, monkeypatch):
-    from gigaspatial.processing.rf.clutter import DefaultClutterSource
+    from gigaspatial.processing.rf.clutter import GlobalStackClutterSource
 
     _install_fake_itur(monkeypatch, dn1_value=-37.61)
     ofcom_dir, srtm_dir = _setup_minimal_boston_fixture(tmp_path)
@@ -1248,7 +1254,7 @@ def test_empty_stratum_json_and_table2_standalone_mode(ofcom, tmp_path, monkeypa
     eth_tif = _write_synthetic_geotiff(tmp_path / "eth_zero.tif", eth_zero, bounds=bounds, nodata=255)
     ghsl_tif = _write_synthetic_geotiff(tmp_path / "ghsl_zero.tif", ghsl_zero, bounds=bounds, nodata=-9999.0)
 
-    open_src = DefaultClutterSource(
+    open_src = GlobalStackClutterSource(
         worldcover_handler=_StubClutterHandler(wc_tif),
         eth_handler=_StubClutterHandler(eth_tif),
         ghsl_handler=_StubClutterHandler(ghsl_tif),
@@ -1262,7 +1268,7 @@ def test_empty_stratum_json_and_table2_standalone_mode(ofcom, tmp_path, monkeypa
         dn_modes=("itur",),
         allow_srtm_download=False,
         dataset_keys=("boston_5850",),
-        clutter_mode="default",
+        clutter_mode="global_stack",
         clutter_source=open_src,
         run_diagnostics=False,
     )
@@ -1276,7 +1282,7 @@ def test_empty_stratum_json_and_table2_standalone_mode(ofcom, tmp_path, monkeypa
     json.dumps(asdict(report), allow_nan=False)
 
     # Standalone table2 clutter mode runs cleanly with explicit zero/Table-2 source.
-    table2_src = DefaultClutterSource(
+    table2_src = GlobalStackClutterSource(
         worldcover_handler=_StubClutterHandler(wc_tif),
         use_eth_canopy=False,
         use_ghsl_buildings=False,

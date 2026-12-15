@@ -184,6 +184,8 @@ The confirmatory run evaluated the frozen Phase 2b default clutter stack (`ESAWo
 
 Under the pre-registered confirmatory gates, **1 of 13 checks passed** (Merthyr Tydfil 5850.00 MHz RMSE `15.12 <= 15.5` dB) and **12 of 13 checks failed**. Adding the default clutter stack on top of SRTM 30 m surface-model elevation swung mean bias from under-prediction to strong positive over-prediction at both frequencies (`-1.53` to `+13.02` dB pooled at 915.95 MHz; `-5.96` to `+13.61` dB pooled at 5850.00 MHz). Per the pre-registered fail rule, the gates, Table 2 fallbacks, combination rule, spacing, and endpoint handling were not modified, and the default clutter stack ships with these measured results documented verbatim.
 
+Note: After this run, `clutter="default"` (`DefaultClutterSource`) was renamed to `clutter="global_stack"` (`GlobalStackClutterSource`), and `--clutter default` became `--clutter global_stack`.
+
 ### Environment and provenance
 
 - **Run date:** 2026-12-15
