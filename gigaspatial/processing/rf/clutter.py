@@ -1,9 +1,11 @@
 """Representative clutter height sources for ITU-R P.1812-8 path profiles.
 
-Provides the abstract ``ClutterSource`` interface along with user-supplied
-implementations wrapping a GeoTIFF / ``TifProcessor`` (continuous height
-meters or categorical land-cover codes mapped via ``class_heights``) or a
-Python callable ``(lats, lons) -> clutter_heights_m``.
+Provides the abstract ``ClutterSource`` interface, the default global
+composite stack ``DefaultClutterSource`` (ESA WorldCover 2020 + ETH Global
+Canopy Height 2020 + GHSL ``GHS_BUILT_H_ANBH`` 2018 at 100 m with fixed
+ITU-R P.1812 Table 2 fallbacks), and user-supplied implementations wrapping a
+GeoTIFF / ``TifProcessor`` or a Python callable
+``(lats, lons) -> clutter_heights_m``.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterator, Optional, Union
 
 import numpy as np
@@ -21,7 +24,9 @@ import pandas as pd
 import rasterio
 from rasterio.crs import CRS
 from rasterio.warp import transform as warp_transform
+from shapely.geometry import MultiPoint, Point
 
+from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.processing.rf._validation import (
     validate_int_min,
     validate_non_negative_scalar,
@@ -29,6 +34,41 @@ from gigaspatial.processing.rf._validation import (
 from gigaspatial.processing.tif_processor import TifProcessor
 
 _WGS84_CRS = CRS.from_epsg(4326)
+
+_WORLDCOVER_NODATA: float = 0.0
+_WORLDCOVER_TREE_COVER: int = 10
+_WORLDCOVER_SHRUBLAND: int = 20
+_WORLDCOVER_GRASSLAND: int = 30
+_WORLDCOVER_CROPLAND: int = 40
+_WORLDCOVER_BUILT_UP: int = 50
+_WORLDCOVER_BARE: int = 60
+_WORLDCOVER_SNOW_ICE: int = 70
+_WORLDCOVER_WATER: int = 80
+_WORLDCOVER_WETLAND: int = 90
+_WORLDCOVER_MANGROVES: int = 95
+_WORLDCOVER_MOSS_LICHEN: int = 100
+
+_ETH_CANOPY_NODATA: float = 255.0
+_ZERO_CLUTTER_CLASSES: frozenset[int] = frozenset(
+    {_WORLDCOVER_SNOW_ICE, _WORLDCOVER_WATER}
+)
+
+# Fixed ITU-R P.1812 Table 2 fallback heights (m) by ESA WorldCover 2020 class.
+WORLDCOVER_TABLE2_HEIGHTS_M: Mapping[int, float] = MappingProxyType(
+    {
+        _WORLDCOVER_TREE_COVER: 15.0,
+        _WORLDCOVER_SHRUBLAND: 0.0,
+        _WORLDCOVER_GRASSLAND: 0.0,
+        _WORLDCOVER_CROPLAND: 0.0,
+        _WORLDCOVER_BUILT_UP: 10.0,
+        _WORLDCOVER_BARE: 0.0,
+        _WORLDCOVER_SNOW_ICE: 0.0,
+        _WORLDCOVER_WATER: 0.0,
+        _WORLDCOVER_WETLAND: 0.0,
+        _WORLDCOVER_MANGROVES: 15.0,
+        _WORLDCOVER_MOSS_LICHEN: 0.0,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -396,6 +436,389 @@ class CallableClutterSource(ClutterSource):
         )
 
 
+def _points_query_geometry(
+    lats: NDArray[np.float64], lons: NDArray[np.float64]
+) -> Union[Point, MultiPoint]:
+    if len(lats) == 1:
+        return Point(float(lons[0]), float(lats[0]))
+    return MultiPoint(list(zip(lons.tolist(), lats.tolist())))
+
+
+def _load_handler_processors(
+    handler: Any,
+    query_geom: Union[Point, MultiPoint],
+    *,
+    ensure_available: bool,
+    extra_kwargs: Optional[dict[str, Any]] = None,
+) -> list[TifProcessor]:
+    kwargs: dict[str, Any] = {
+        "crop_to_source": False,
+        "ensure_available": ensure_available,
+        "merge_rasters": False,
+    }
+    if extra_kwargs:
+        kwargs.update(extra_kwargs)
+    loaded = handler.load_data(query_geom, **kwargs)
+    if loaded is None:
+        return []
+    if isinstance(loaded, TifProcessor):
+        return [loaded]
+    return [proc for proc in loaded if proc is not None]
+
+
+def _sample_tif_processors(
+    processors: list[TifProcessor],
+    lats: NDArray[np.float64],
+    lons: NDArray[np.float64],
+    *,
+    extra_nodata: Optional[float] = None,
+) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
+    """Sample band 1 at WGS84 coordinates across one or more ``TifProcessor`` tiles."""
+    n = len(lats)
+    values = np.full(n, np.nan, dtype=np.float64)
+    valid = np.zeros(n, dtype=bool)
+    if n == 0 or not processors:
+        return values, valid
+
+    try:
+        for proc in processors:
+            remaining = np.flatnonzero(~valid)
+            if remaining.size == 0:
+                break
+            with proc.open_dataset() as src:
+                rem_lons = lons[remaining]
+                rem_lats = lats[remaining]
+                if src.crs is not None and src.crs != _WGS84_CRS:
+                    xs_list, ys_list = warp_transform(
+                        _WGS84_CRS, src.crs, rem_lons.tolist(), rem_lats.tolist()
+                    )
+                    xs = np.asarray(xs_list, dtype=np.float64)
+                    ys = np.asarray(ys_list, dtype=np.float64)
+                else:
+                    xs = rem_lons
+                    ys = rem_lats
+
+                left, bottom, right, top = src.bounds
+                in_bounds = (
+                    (xs >= left) & (xs <= right) & (ys >= bottom) & (ys <= top)
+                )
+                sub_indices = np.flatnonzero(in_bounds)
+                if sub_indices.size == 0:
+                    continue
+
+                coords = list(zip(xs[sub_indices].tolist(), ys[sub_indices].tolist()))
+                sampled = list(src.sample(coords, indexes=1, masked=True))
+
+            for local_pos, item in enumerate(sampled):
+                if bool(np.ma.is_masked(item)):
+                    continue
+                val = float(np.asarray(item.data).ravel()[0])
+                if not np.isfinite(val):
+                    continue
+                if extra_nodata is not None and val == extra_nodata:
+                    continue
+                target_idx = int(remaining[sub_indices[local_pos]])
+                values[target_idx] = val
+                valid[target_idx] = True
+    finally:
+        for proc in processors:
+            proc.cleanup()
+
+    return values, valid
+
+
+class DefaultClutterSource(ClutterSource):
+    """Default global composite clutter stack for ITU-R P.1812-8 profiles.
+
+    Combines three global, no-login, CC BY 4.0 datasets using GigaSpatial's
+    existing handlers:
+
+    1. ``ESAWorldCoverHandler(year=2020)`` (10 m land cover, pinned to 2020
+       to match ETH Global Canopy Height's WorldCover 2020 mask).
+    2. ``ETHCanopyHeightHandler()`` (10 m, 2020, ``layer="height"``, whole
+       meters in ``uint8`` with ``255`` as nodata).
+    3. ``GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)``
+       (100 m / 3 arc-second WGS84 average net building height in meters).
+
+    Combination rule and fixed ITU-R P.1812 Table 2 fallbacks:
+
+    - Permanent water (``80``) and snow/ice (``70``) always yield ``0.0`` m.
+    - Built-up (``50``) uses GHSL ``GHS_BUILT_H_ANBH`` when enabled and valid
+      ``> 0.0`` m, falling back to ``10.0`` m when GHSL is absent, nodata,
+      or ``0``.
+    - All other WorldCover classes use ETH canopy height when enabled and valid
+      (``!= 255``), falling back to Table 2 heights: tree cover (``10``) and
+      mangroves (``95``) map to ``15.0`` m; shrubland (``20``), grassland
+      (``30``), cropland (``40``), bare/sparse vegetation (``60``), herbaceous
+      wetland (``90``), moss and lichen (``100``), and nodata (``0``) map to
+      ``0.0`` m.
+
+    Handlers are instantiated lazily on first ``sample()`` call unless
+    pre-configured instances are passed explicitly.
+
+    Parameters
+    ----------
+    worldcover_handler : ESAWorldCoverHandler, optional
+        Pre-configured WorldCover handler. When omitted, instantiates
+        ``ESAWorldCoverHandler(year=2020)`` on first use.
+    eth_handler : ETHCanopyHeightHandler, optional
+        Pre-configured ETH canopy height handler. When omitted and
+        ``use_eth_canopy=True``, instantiates ``ETHCanopyHeightHandler()`` on
+        first use.
+    ghsl_handler : GHSLDataHandler, optional
+        Pre-configured GHSL handler. When omitted and
+        ``use_ghsl_buildings=True``, instantiates
+        ``GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)``
+        on first use.
+    use_eth_canopy : bool, default=True
+        Whether to sample ETH Global Canopy Height 2020 on non-built-up,
+        non-water, non-snow classes.
+    use_ghsl_buildings : bool, default=True
+        Whether to sample GHSL ``GHS_BUILT_H_ANBH`` on WorldCover built-up
+        (``50``) pixels.
+    data_store : DataStore, optional
+        Optional data store passed to lazily created handlers.
+    ensure_available : bool, default=True
+        Forwarded to each handler's ``load_data`` call.
+    name : str, optional
+        Optional provenance label overriding the default stack identifier.
+    """
+
+    def __init__(
+        self,
+        *,
+        worldcover_handler: Optional[Any] = None,
+        eth_handler: Optional[Any] = None,
+        ghsl_handler: Optional[Any] = None,
+        use_eth_canopy: bool = True,
+        use_ghsl_buildings: bool = True,
+        data_store: Optional[DataStore] = None,
+        ensure_available: bool = True,
+        name: Optional[str] = None,
+    ) -> None:
+        if not isinstance(use_eth_canopy, bool):
+            raise ValueError(
+                "use_eth_canopy must be a bool, "
+                f"got {type(use_eth_canopy).__name__}."
+            )
+        if not isinstance(use_ghsl_buildings, bool):
+            raise ValueError(
+                "use_ghsl_buildings must be a bool, "
+                f"got {type(use_ghsl_buildings).__name__}."
+            )
+        if not isinstance(ensure_available, bool):
+            raise ValueError(
+                "ensure_available must be a bool, "
+                f"got {type(ensure_available).__name__}."
+            )
+        if not use_eth_canopy and eth_handler is not None:
+            raise ValueError(
+                "Cannot supply eth_handler when use_eth_canopy=False."
+            )
+        if not use_ghsl_buildings and ghsl_handler is not None:
+            raise ValueError(
+                "Cannot supply ghsl_handler when use_ghsl_buildings=False."
+            )
+
+        self._worldcover_handler = worldcover_handler
+        self._eth_handler = eth_handler
+        self._ghsl_handler = ghsl_handler
+        self._use_eth_canopy = use_eth_canopy
+        self._use_ghsl_buildings = use_ghsl_buildings
+        self._data_store = data_store
+        self._ensure_available = ensure_available
+
+        datasets = ["esa_worldcover_2020"]
+        if self._use_eth_canopy:
+            datasets.append("eth_canopy_height_2020")
+        if self._use_ghsl_buildings:
+            datasets.append("ghsl_built_h_anbh_2018_100m")
+        self._clutter_stack: tuple[str, ...] = tuple(datasets)
+        self._name = name if name is not None else "+".join(self._clutter_stack)
+
+    @property
+    def clutter_stack(self) -> tuple[str, ...]:
+        """Ordered dataset identifiers active in this composite clutter stack."""
+        return self._clutter_stack
+
+    @property
+    def source_name(self) -> str:
+        return self._name
+
+    def _get_worldcover_handler(self) -> Any:
+        if self._worldcover_handler is None:
+            from gigaspatial.handlers.esa_worldcover import ESAWorldCoverHandler
+
+            if self._data_store is not None:
+                self._worldcover_handler = ESAWorldCoverHandler(
+                    year=2020, data_store=self._data_store
+                )
+            else:
+                self._worldcover_handler = ESAWorldCoverHandler(year=2020)
+        return self._worldcover_handler
+
+    def _get_eth_handler(self) -> Any:
+        if self._eth_handler is None:
+            from gigaspatial.handlers.eth_canopy_height import (
+                ETHCanopyHeightHandler,
+            )
+
+            if self._data_store is not None:
+                self._eth_handler = ETHCanopyHeightHandler(
+                    data_store=self._data_store
+                )
+            else:
+                self._eth_handler = ETHCanopyHeightHandler()
+        return self._eth_handler
+
+    def _get_ghsl_handler(self) -> Any:
+        if self._ghsl_handler is None:
+            from gigaspatial.handlers.ghsl import GHSLDataHandler
+
+            if self._data_store is not None:
+                self._ghsl_handler = GHSLDataHandler(
+                    product="GHS_BUILT_H_ANBH",
+                    year=2018,
+                    resolution=100,
+                    data_store=self._data_store,
+                )
+            else:
+                self._ghsl_handler = GHSLDataHandler(
+                    product="GHS_BUILT_H_ANBH",
+                    year=2018,
+                    resolution=100,
+                )
+        return self._ghsl_handler
+
+    def _sample_subset(
+        self,
+        handler: Any,
+        lat_arr: NDArray[np.float64],
+        lon_arr: NDArray[np.float64],
+        indices: list[int],
+        *,
+        strictly_positive: bool = False,
+        extra_nodata: Optional[float] = None,
+        load_kwargs: Optional[dict[str, Any]] = None,
+    ) -> dict[int, float]:
+        idx_arr = np.asarray(indices, dtype=np.intp)
+        sub_lats = lat_arr[idx_arr]
+        sub_lons = lon_arr[idx_arr]
+        processors = _load_handler_processors(
+            handler,
+            _points_query_geometry(sub_lats, sub_lons),
+            ensure_available=self._ensure_available,
+            extra_kwargs=load_kwargs,
+        )
+        vals, valid = _sample_tif_processors(
+            processors,
+            sub_lats,
+            sub_lons,
+            extra_nodata=extra_nodata,
+        )
+        results: dict[int, float] = {}
+        for pos, orig_idx in enumerate(indices):
+            if not valid[pos]:
+                continue
+            val = float(vals[pos])
+            if (val > 0.0) if strictly_positive else (val >= 0.0):
+                results[orig_idx] = val
+        return results
+
+    def sample(
+        self,
+        lats: NDArray[np.float64],
+        lons: NDArray[np.float64],
+    ) -> ClutterSample:
+        lat_arr, lon_arr = _validate_lat_lon_inputs(lats, lons)
+        n = len(lat_arr)
+        meta = {"clutter_stack": list(self._clutter_stack)}
+        if n == 0:
+            return ClutterSample(
+                clutter_heights_m=np.empty(0, dtype=np.float64),
+                land_cover_class=pd.array([], dtype="Int64"),
+                source_name=self.source_name,
+                metadata=meta,
+            )
+
+        wc_handler = self._get_worldcover_handler()
+        wc_geom = _points_query_geometry(lat_arr, lon_arr)
+        wc_processors = _load_handler_processors(
+            wc_handler,
+            wc_geom,
+            ensure_available=self._ensure_available,
+        )
+        wc_vals, wc_valid = _sample_tif_processors(
+            wc_processors,
+            lat_arr,
+            lon_arr,
+            extra_nodata=_WORLDCOVER_NODATA,
+        )
+
+        land_cover_codes: list[Optional[int]] = []
+        built_up_indices: list[int] = []
+        canopy_indices: list[int] = []
+        for idx in range(n):
+            if not wc_valid[idx]:
+                land_cover_codes.append(None)
+                continue
+            val = float(wc_vals[idx])
+            if not val.is_integer():
+                raise ValueError(
+                    f"WorldCover raster contains non-integer class code {val!r}."
+                )
+            code = int(val)
+            land_cover_codes.append(code)
+            if code == _WORLDCOVER_BUILT_UP:
+                built_up_indices.append(idx)
+            elif code not in _ZERO_CLUTTER_CLASSES:
+                canopy_indices.append(idx)
+
+        ghsl_by_idx: dict[int, float] = {}
+        if self._use_ghsl_buildings and built_up_indices:
+            ghsl_by_idx = self._sample_subset(
+                self._get_ghsl_handler(),
+                lat_arr,
+                lon_arr,
+                built_up_indices,
+                strictly_positive=True,
+            )
+
+        eth_by_idx: dict[int, float] = {}
+        if self._use_eth_canopy and canopy_indices:
+            eth_by_idx = self._sample_subset(
+                self._get_eth_handler(),
+                lat_arr,
+                lon_arr,
+                canopy_indices,
+                extra_nodata=_ETH_CANOPY_NODATA,
+                load_kwargs={"layer": "height"},
+            )
+
+        heights = np.zeros(n, dtype=np.float64)
+        for idx, code in enumerate(land_cover_codes):
+            if code is None or code in _ZERO_CLUTTER_CLASSES:
+                heights[idx] = 0.0
+            elif code == _WORLDCOVER_BUILT_UP:
+                heights[idx] = ghsl_by_idx.get(
+                    idx, WORLDCOVER_TABLE2_HEIGHTS_M[_WORLDCOVER_BUILT_UP]
+                )
+            elif idx in eth_by_idx:
+                heights[idx] = eth_by_idx[idx]
+            else:
+                heights[idx] = WORLDCOVER_TABLE2_HEIGHTS_M.get(code, 0.0)
+
+        heights = validate_clutter_heights(
+            heights, expected_len=n, name="clutter_heights_m"
+        )
+        return ClutterSample(
+            clutter_heights_m=heights,
+            land_cover_class=pd.array(land_cover_codes, dtype="Int64"),
+            source_name=self.source_name,
+            metadata=meta,
+        )
+
+
 ClutterInput = Union[
     None,
     ClutterSource,
@@ -430,10 +853,12 @@ def resolve_clutter_source(
         return RasterClutterSource(clutter, class_heights=class_heights)
     if isinstance(clutter, str):
         if clutter == "default":
-            raise NotImplementedError(
-                "clutter='default' (WorldCover 2020 + ETH + GHSL ANBH stack) "
-                "is not yet implemented."
-            )
+            if class_heights is not None:
+                raise ValueError(
+                    "Cannot pass class_heights together with clutter='default'; "
+                    "the default clutter stack uses fixed ITU-R P.1812 Table 2 fallbacks."
+                )
+            return DefaultClutterSource()
         return RasterClutterSource(clutter, class_heights=class_heights)
     if isinstance(clutter, Path):
         return RasterClutterSource(clutter, class_heights=class_heights)
@@ -444,7 +869,7 @@ def resolve_clutter_source(
             )
         return CallableClutterSource(clutter)
     raise TypeError(
-        "clutter must be None, a ClutterSource, a TifProcessor, a GeoTIFF "
-        f"path, or a callable (lats, lons) -> clutter_heights_m, got "
+        "clutter must be None, 'default', a ClutterSource, a TifProcessor, a "
+        f"GeoTIFF path, or a callable (lats, lons) -> clutter_heights_m, got "
         f"{type(clutter).__name__}."
     )

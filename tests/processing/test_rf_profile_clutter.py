@@ -21,6 +21,7 @@ from gigaspatial.processing.rf import (
     CallableClutterSource,
     ClutterSample,
     ClutterSource,
+    DefaultClutterSource,
     LinkBudgetAnalyzer,
     PathProfileBuilder,
     RadioConfig,
@@ -775,4 +776,404 @@ class TestLinkBudgetAnalyzerClutterAndSpacingWiring:
         assert res_none.metadata["clutter_skipped"] is True
         assert res_none.metadata["ignored_endpoint_clutter_m"] is None
         assert "clutter_height_m" not in res_none.los_result.profile.columns
+
+
+class _StubRasterHandler:
+    """Offline stand-in for ESAWorldCoverHandler / ETHCanopyHeightHandler / GHSLDataHandler."""
+
+    def __init__(self, tif_paths: list[Path] | Path | None) -> None:
+        if tif_paths is None:
+            self._paths: list[Path] = []
+        elif isinstance(tif_paths, Path):
+            self._paths = [tif_paths]
+        else:
+            self._paths = list(tif_paths)
+        self.calls: list[dict] = []
+
+    def load_data(
+        self,
+        source,
+        *,
+        crop_to_source: bool = False,
+        ensure_available: bool = True,
+        **kwargs,
+    ):
+        self.calls.append(
+            {
+                "source": source,
+                "crop_to_source": crop_to_source,
+                "ensure_available": ensure_available,
+                **kwargs,
+            }
+        )
+        if not self._paths:
+            return None
+        if len(self._paths) == 1:
+            return TifProcessor(self._paths[0])
+        return [TifProcessor(p) for p in self._paths]
+
+
+class TestDefaultClutterStack:
+    def test_combination_rule_and_table2_fallbacks_on_synthetic_rasters(self, tmp_path):
+        # 14 columns spanning lon 30.00..30.14 (each column 0.01 deg wide).
+        # Column centres sit at 30.005, 30.015, ..., 30.135.
+        wc_row = np.array(
+            [[80, 70, 50, 50, 50, 10, 10, 10, 95, 95, 20, 20, 30, 0]],
+            dtype=np.uint8,
+        )
+        eth_row = np.array(
+            [[18, 12, 22, 255, 255, 24, 0, 255, 19, 255, 4, 255, 2, 11]],
+            dtype=np.uint8,
+        )
+        ghsl_row = np.array(
+            [[14.0, 9.0, 18.5, 0.0, -9999.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0]],
+            dtype=np.float32,
+        )
+        bounds = (30.00, 36.00, 30.14, 36.10)
+        wc_tif = _write_geotiff(
+            tmp_path / "wc2020.tif", np.tile(wc_row, (4, 1)), bounds=bounds, nodata=0
+        )
+        eth_tif = _write_geotiff(
+            tmp_path / "eth2020.tif", np.tile(eth_row, (4, 1)), bounds=bounds, nodata=255
+        )
+        ghsl_tif = _write_geotiff(
+            tmp_path / "ghsl_anbh.tif",
+            np.tile(ghsl_row, (4, 1)),
+            bounds=bounds,
+            nodata=-9999.0,
+        )
+
+        wc_handler = _StubRasterHandler(wc_tif)
+        eth_handler = _StubRasterHandler(eth_tif)
+        ghsl_handler = _StubRasterHandler(ghsl_tif)
+
+        source = DefaultClutterSource(
+            worldcover_handler=wc_handler,
+            eth_handler=eth_handler,
+            ghsl_handler=ghsl_handler,
+        )
+        lons = np.arange(14, dtype=np.float64) * 0.01 + 30.005
+        lats = np.full(14, 36.05, dtype=np.float64)
+        sample = source.sample(lats, lons)
+
+        expected_heights = np.array(
+            [
+                0.0,   # 80 permanent water -> always 0.0 (ignores ETH 18 / GHSL 14)
+                0.0,   # 70 snow/ice -> always 0.0 (ignores ETH 12 / GHSL 9)
+                18.5,  # 50 built-up + GHSL 18.5 > 0 -> 18.5 (ignores ETH 22)
+                10.0,  # 50 built-up + GHSL 0.0 -> Table 2 fallback 10.0
+                10.0,  # 50 built-up + GHSL nodata -> Table 2 fallback 10.0
+                24.0,  # 10 tree cover + ETH 24 -> 24.0
+                0.0,   # 10 tree cover + ETH 0 (valid != 255) -> 0.0
+                15.0,  # 10 tree cover + ETH 255 -> Table 2 fallback 15.0
+                19.0,  # 95 mangroves + ETH 19 -> 19.0
+                15.0,  # 95 mangroves + ETH 255 -> Table 2 fallback 15.0
+                4.0,   # 20 shrubland + ETH 4 -> 4.0
+                0.0,   # 20 shrubland + ETH 255 -> Table 2 fallback 0.0
+                2.0,   # 30 grassland + ETH 2 -> 2.0
+                0.0,   # 0 nodata -> 0.0
+            ],
+            dtype=np.float64,
+        )
+        np.testing.assert_allclose(sample.clutter_heights_m, expected_heights)
+        assert sample.land_cover_class is not None
+        assert sample.land_cover_class.dtype == pd.Int64Dtype()
+        expected_lc = [80, 70, 50, 50, 50, 10, 10, 10, 95, 95, 20, 20, 30, pd.NA]
+        for actual, expected in zip(sample.land_cover_class.tolist(), expected_lc):
+            if pd.isna(expected):
+                assert pd.isna(actual)
+            else:
+                assert actual == expected
+
+        # ETH load_data explicitly requests layer="height" without cropping/merging.
+        assert eth_handler.calls[0]["layer"] == "height"
+        assert eth_handler.calls[0]["crop_to_source"] is False
+        assert eth_handler.calls[0]["merge_rasters"] is False
+        assert sample.metadata["clutter_stack"] == [
+            "esa_worldcover_2020",
+            "eth_canopy_height_2020",
+            "ghsl_built_h_anbh_2018_100m",
+        ]
+
+        # Remaining WorldCover open/rural classes (40, 60, 90, 100) fall back to 0.0 m
+        # when ETH and GHSL tiles are absent (load_data returns None).
+        rural_row = np.array([[40, 60, 90, 100, 50, 10, 95, 20]], dtype=np.uint8)
+        rural_tif = _write_geotiff(
+            tmp_path / "wc_rural.tif",
+            np.tile(rural_row, (4, 1)),
+            bounds=(30.00, 36.00, 30.08, 36.10),
+            nodata=0,
+        )
+        absent_source = DefaultClutterSource(
+            worldcover_handler=_StubRasterHandler(rural_tif),
+            eth_handler=_StubRasterHandler(None),
+            ghsl_handler=_StubRasterHandler(None),
+        )
+        rural_lons = np.arange(8, dtype=np.float64) * 0.01 + 30.005
+        rural_lats = np.full(8, 36.05, dtype=np.float64)
+        rural_sample = absent_source.sample(rural_lats, rural_lons)
+        np.testing.assert_allclose(
+            rural_sample.clutter_heights_m,
+            [0.0, 0.0, 0.0, 0.0, 10.0, 15.0, 15.0, 0.0],
+        )
+
+    def test_multi_tile_and_projected_ghsl_sampling(self, tmp_path):
+        # Two adjacent WorldCover tiles spanning 30.00..30.05 and 30.05..30.10.
+        wc_left = _write_geotiff(
+            tmp_path / "wc_left.tif",
+            np.full((4, 4), 10, dtype=np.uint8),
+            bounds=(30.00, 36.00, 30.05, 36.10),
+            nodata=0,
+        )
+        wc_right = _write_geotiff(
+            tmp_path / "wc_right.tif",
+            np.full((4, 4), 50, dtype=np.uint8),
+            bounds=(30.05, 36.00, 30.10, 36.10),
+            nodata=0,
+        )
+        # ETH without raster nodata tag still treats 255 as nodata -> 15.0 m fallback.
+        eth_left = _write_geotiff(
+            tmp_path / "eth_left.tif",
+            np.full((4, 4), 255, dtype=np.uint8),
+            bounds=(30.00, 36.00, 30.05, 36.10),
+            nodata=None,
+        )
+        # GHSL in projected CRS (EPSG:3857) covering the right tile.
+        bounds_3857 = transform_bounds(
+            CRS.from_epsg(4326), CRS.from_epsg(3857), 30.05, 36.00, 30.10, 36.10
+        )
+        ghsl_right = _write_geotiff(
+            tmp_path / "ghsl_3857.tif",
+            np.full((4, 4), 13.25, dtype=np.float32),
+            bounds=bounds_3857,
+            crs="EPSG:3857",
+            nodata=-9999.0,
+        )
+        source = DefaultClutterSource(
+            worldcover_handler=_StubRasterHandler([wc_left, wc_right]),
+            eth_handler=_StubRasterHandler([eth_left]),
+            ghsl_handler=_StubRasterHandler([ghsl_right]),
+        )
+        lats = np.array([36.05, 36.05, 36.05])
+        lons = np.array([30.02, 30.07, 30.15])  # left tile, right tile, out-of-bounds
+        sample = source.sample(lats, lons)
+        np.testing.assert_allclose(sample.clutter_heights_m, [15.0, 13.25, 0.0])
+        assert sample.land_cover_class[0] == 10
+        assert sample.land_cover_class[1] == 50
+        assert pd.isna(sample.land_cover_class[2])
+
+    def test_clutter_default_instantiates_exact_handlers_and_wires_builder_and_analyzer(
+        self, tmp_path, monkeypatch
+    ):
+        import gigaspatial.handlers.esa_worldcover as wc_mod
+        import gigaspatial.handlers.eth_canopy_height as eth_mod
+        import gigaspatial.handlers.ghsl as ghsl_mod
+
+        manager = _make_srtm_manager(tmp_path)
+        # 4 columns across lon 30.00..30.12:
+        # col 0 (TX endpoint, lon 30.02): 50 built-up, GHSL 14.0 m -> ignored tx=14.0
+        # col 1 (interior, lon 30.05):    10 tree cover, ETH 22 m -> 22.0 m
+        # col 2 (interior, lon 30.08):    80 permanent water, ETH 15 / GHSL 12 -> 0.0 m
+        # col 3 (RX endpoint, lon 30.10): 10 tree cover, ETH 255 -> fallback 15.0 m -> ignored rx=15.0
+        bounds = (30.00, 36.00, 30.12, 36.20)
+        wc_tif = _write_geotiff(
+            tmp_path / "wc_2020_link.tif",
+            np.tile(np.array([[50, 10, 80, 10]], dtype=np.uint8), (4, 1)),
+            bounds=bounds,
+            nodata=0,
+        )
+        eth_tif = _write_geotiff(
+            tmp_path / "eth_2020_link.tif",
+            np.tile(np.array([[255, 22, 15, 255]], dtype=np.uint8), (4, 1)),
+            bounds=bounds,
+            nodata=255,
+        )
+        ghsl_tif = _write_geotiff(
+            tmp_path / "ghsl_2018_link.tif",
+            np.tile(np.array([[14.0, 9.0, 12.0, 9.0]], dtype=np.float32), (4, 1)),
+            bounds=bounds,
+            nodata=-9999.0,
+        )
+
+        init_calls: dict[str, list[tuple[tuple, dict]]] = {
+            "wc": [],
+            "eth": [],
+            "ghsl": [],
+        }
+
+        def make_wc(*args, **kwargs):
+            init_calls["wc"].append((args, kwargs))
+            return _StubRasterHandler(wc_tif)
+
+        def make_eth(*args, **kwargs):
+            init_calls["eth"].append((args, kwargs))
+            return _StubRasterHandler(eth_tif)
+
+        def make_ghsl(*args, **kwargs):
+            init_calls["ghsl"].append((args, kwargs))
+            return _StubRasterHandler(ghsl_tif)
+
+        monkeypatch.setattr(wc_mod, "ESAWorldCoverHandler", make_wc)
+        monkeypatch.setattr(eth_mod, "ETHCanopyHeightHandler", make_eth)
+        monkeypatch.setattr(ghsl_mod, "GHSLDataHandler", make_ghsl)
+
+        # 1) PathProfileBuilder with clutter="default"
+        builder = PathProfileBuilder(manager, clutter="default")
+        assert isinstance(builder.clutter_source, DefaultClutterSource)
+        # Handlers are instantiated lazily (not during __init__).
+        assert init_calls == {"wc": [], "eth": [], "ghsl": []}
+
+        profile = builder.build(36.10, 30.02, 36.10, 30.10, num_points=9)
+        assert init_calls["wc"] == [((), {"year": 2020})]
+        assert init_calls["eth"] == [((), {})]
+        assert init_calls["ghsl"] == [
+            ((), {"product": "GHS_BUILT_H_ANBH", "year": 2018, "resolution": 100})
+        ]
+
+        # Endpoints 0 and -1 stay 0.0 m with ignored heights recorded, while
+        # land_cover_class keeps sampled WorldCover 2020 codes at every point.
+        assert profile["clutter_height_m"].iloc[0] == 0.0
+        assert profile["clutter_height_m"].iloc[-1] == 0.0
+        assert profile["land_cover_class"].dtype == pd.Int64Dtype()
+        assert profile["land_cover_class"].iloc[0] == 50
+        assert profile["land_cover_class"].iloc[-1] == 10
+        assert (profile["land_cover_class"] == 80).any()
+        assert profile.attrs["ignored_endpoint_clutter_m"] == {
+            "tx": pytest.approx(14.0),
+            "rx": pytest.approx(15.0),
+        }
+        assert profile.attrs["clutter_skipped"] is False
+        assert profile.attrs["clutter_stack"] == [
+            "esa_worldcover_2020",
+            "eth_canopy_height_2020",
+            "ghsl_built_h_anbh_2018_100m",
+        ]
+        assert "esa_worldcover_2020" in profile.attrs["clutter_source"]
+        assert "eth_canopy_height_2020" in profile.attrs["clutter_source"]
+        assert "ghsl_built_h_anbh_2018_100m" in profile.attrs["clutter_source"]
+
+        # 2) LinkBudgetAnalyzer with clutter="default" at 5800 MHz suppresses
+        #    the >= 3000 MHz missing-clutter warning and propagates metadata.
+        radio_5800 = _make_5800mhz_radio(frequency_mhz=5800.0)
+        analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+            clutter="default",
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = analyzer.analyze(
+                36.10,
+                30.02,
+                36.10,
+                30.10,
+                radio=radio_5800,
+                tx_height_m=15.0,
+                rx_height_m=5.0,
+            )
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+        assert res.metadata["clutter_skipped"] is False
+        assert res.metadata["clutter_stack"] == [
+            "esa_worldcover_2020",
+            "eth_canopy_height_2020",
+            "ghsl_built_h_anbh_2018_100m",
+        ]
+        assert res.metadata["clutter_source"] == (
+            "esa_worldcover_2020+eth_canopy_height_2020+ghsl_built_h_anbh_2018_100m"
+        )
+        assert res.metadata["ignored_endpoint_clutter_m"] == {
+            "tx": pytest.approx(14.0),
+            "rx": pytest.approx(15.0),
+        }
+        assert res.los_result.profile["clutter_height_m"].iloc[0] == 0.0
+        assert res.los_result.profile["clutter_height_m"].iloc[-1] == 0.0
+        assert res.los_result.profile["land_cover_class"].iloc[0] == 50
+        assert res.los_result.profile["land_cover_class"].iloc[-1] == 10
+
+        # 3) analyze_profile on a pre-built PathProfileBuilder profile propagates clutter_stack.
+        plain_analyzer = LinkBudgetAnalyzer.from_manager(
+            manager,
+            propagation_model="p1812",
+            include_gas=False,
+            include_rain=False,
+            geoclimatic_factor=1e-4,
+        )
+        with warnings.catch_warnings(record=True) as prebuilt_caught:
+            warnings.simplefilter("always")
+            res_prebuilt = plain_analyzer.analyze_profile(
+                profile, radio=radio_5800, tx_height_m=15.0, rx_height_m=5.0
+            )
+        assert [w for w in prebuilt_caught if issubclass(w.category, UserWarning)] == []
+        assert res_prebuilt.metadata["clutter_skipped"] is False
+        assert res_prebuilt.metadata["clutter_stack"] == [
+            "esa_worldcover_2020",
+            "eth_canopy_height_2020",
+            "ghsl_built_h_anbh_2018_100m",
+        ]
+
+        # 4) analyze_profile on an offline profile without clutter_height_m samples configured default stack.
+        offline_prof = manager.get_elevation_profile(
+            36.10, 30.02, 36.10, 30.10, num_points=9
+        )
+        with warnings.catch_warnings(record=True) as offline_caught:
+            warnings.simplefilter("always")
+            res_offline = analyzer.analyze_profile(
+                offline_prof, radio=radio_5800, tx_height_m=15.0, rx_height_m=5.0
+            )
+        assert [w for w in offline_caught if issubclass(w.category, UserWarning)] == []
+        assert res_offline.metadata["clutter_skipped"] is False
+        assert res_offline.metadata["clutter_stack"] == [
+            "esa_worldcover_2020",
+            "eth_canopy_height_2020",
+            "ghsl_built_h_anbh_2018_100m",
+        ]
+
+        # 5) Guard: class_heights cannot be combined with clutter="default".
+        with pytest.raises(ValueError, match="class_heights"):
+            PathProfileBuilder(manager, clutter="default", class_heights={10: 15.0})
+
+    def test_table2_only_mode_and_empty_coordinates_and_validation(self, tmp_path):
+        wc_tif = _write_geotiff(
+            tmp_path / "wc_t2.tif",
+            np.tile(np.array([[10, 50, 95, 20, 80]], dtype=np.uint8), (4, 1)),
+            bounds=(30.00, 36.00, 30.05, 36.10),
+            nodata=0,
+        )
+        t2_source = DefaultClutterSource(
+            worldcover_handler=_StubRasterHandler(wc_tif),
+            use_eth_canopy=False,
+            use_ghsl_buildings=False,
+        )
+        lons = np.arange(5, dtype=np.float64) * 0.01 + 30.005
+        lats = np.full(5, 36.05, dtype=np.float64)
+        sample = t2_source.sample(lats, lons)
+        np.testing.assert_allclose(
+            sample.clutter_heights_m, [15.0, 10.0, 15.0, 0.0, 0.0]
+        )
+        assert sample.source_name == "esa_worldcover_2020"
+        assert t2_source.clutter_stack == ("esa_worldcover_2020",)
+        assert sample.metadata["clutter_stack"] == ["esa_worldcover_2020"]
+
+        # Empty coordinate arrays return empty ClutterSample without calling handlers.
+        empty_handler = _StubRasterHandler(wc_tif)
+        empty_source = DefaultClutterSource(worldcover_handler=empty_handler)
+        empty_sample = empty_source.sample(np.array([]), np.array([]))
+        assert len(empty_sample.clutter_heights_m) == 0
+        assert len(empty_sample.land_cover_class) == 0
+        assert empty_handler.calls == []
+
+        # Conflicting disabled flags + explicit handlers fail fast.
+        with pytest.raises(ValueError, match="use_eth_canopy"):
+            DefaultClutterSource(
+                eth_handler=_StubRasterHandler(None), use_eth_canopy=False
+            )
+        with pytest.raises(ValueError, match="use_ghsl_buildings"):
+            DefaultClutterSource(
+                ghsl_handler=_StubRasterHandler(None), use_ghsl_buildings=False
+            )
+
+
 

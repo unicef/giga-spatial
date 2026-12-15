@@ -685,9 +685,11 @@ class LinkBudgetAnalyzer:
             with ``num_points``). Defaults to ``30.0`` m under
             ``propagation_model="p1812"`` when ``num_points`` is omitted.
         clutter : ClutterInput, optional
-            Optional per-call clutter source override (``ClutterSource``,
-            ``TifProcessor``, GeoTIFF path, callable, or ``None``). Omit to
-            use the clutter source configured on the analyzer.
+            Optional per-call clutter source override (``"default"`` for the
+            WorldCover 2020 + ETH Canopy Height + GHSL ``GHS_BUILT_H_ANBH``
+            stack, ``ClutterSource``, ``TifProcessor``, GeoTIFF path, callable,
+            or ``None``). Omit to use the clutter source configured on the
+            analyzer.
         class_heights : Mapping[int, float], optional
             Optional class-code-to-height mapping used when ``clutter`` is a
             per-call categorical raster input.
@@ -1214,6 +1216,7 @@ class LinkBudgetAnalyzer:
         sampled_clutter_heights: Optional[np.ndarray] = None
         sampled_clutter_source: Optional[str] = None
         sampled_ignored_endpoints: Optional[dict[str, float]] = None
+        sampled_clutter_meta: dict[str, Any] = {}
 
         if (
             self.config.propagation_model == "p1812"
@@ -1226,7 +1229,7 @@ class LinkBudgetAnalyzer:
                 sampled_clutter_heights,
                 sampled_clutter_source,
                 sampled_ignored_endpoints,
-                _,
+                sampled_clutter_meta,
             ) = attach_clutter_sample(working_profile, self.clutter_source)
 
         los_result = self.los_analyzer.analyze_profile(
@@ -1265,6 +1268,7 @@ class LinkBudgetAnalyzer:
         clutter_source: Optional[str] = None
         clutter_skipped: Optional[bool] = None
         ignored_endpoint_clutter_m: Optional[dict[str, float]] = None
+        clutter_stack: Optional[list[str]] = None
         zone_source: str = "default_inland"
         resolved_dct_km: float = 500.0
         resolved_dcr_km: float = 500.0
@@ -1276,6 +1280,9 @@ class LinkBudgetAnalyzer:
                 clutter_source = sampled_clutter_source or "custom"
                 clutter_skipped = False
                 ignored_endpoint_clutter_m = sampled_ignored_endpoints
+                raw_stack = sampled_clutter_meta.get("clutter_stack")
+                if isinstance(raw_stack, (list, tuple)):
+                    clutter_stack = list(raw_stack)
             elif "clutter_height_m" in profile.columns:
                 has_clutter = True
                 effective_clutter = validate_clutter_heights(
@@ -1293,6 +1300,9 @@ class LinkBudgetAnalyzer:
                 else:
                     clutter_source = "profile"
                 clutter_skipped = False
+                attr_stack = profile.attrs.get("clutter_stack")
+                if isinstance(attr_stack, (list, tuple)):
+                    clutter_stack = list(attr_stack)
                 attr_ignored = profile.attrs.get("ignored_endpoint_clutter_m")
                 if (
                     isinstance(attr_ignored, Mapping)
@@ -1484,6 +1494,8 @@ class LinkBudgetAnalyzer:
                     "ignored_endpoint_clutter_m": ignored_endpoint_clutter_m,
                 }
             )
+            if clutter_stack is not None:
+                metadata["clutter_stack"] = clutter_stack
             if enhanced_signal_mode:
                 metadata["p1812_time_pct_note"] = (
                     "p1812_time_pct < 50.0 models enhanced signal levels "

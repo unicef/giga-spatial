@@ -125,8 +125,8 @@ def test_rf_atmosphere_and_propagation_submodules_do_not_eagerly_import_itur():
         "multipath_outage_probability, resolve_gaseous_attenuation, resolve_rain_outage, "
         "RadioConfig, LinkBudgetConfig, LinkBudgetResult, LinkBudgetAnalyzer, "
         "P1812Result, p1812_path_loss, "
-        "ClutterSample, ClutterSource, RasterClutterSource, "
-        "CallableClutterSource, PathProfileBuilder; "
+        "ClutterSample, ClutterSource, DefaultClutterSource, "
+        "RasterClutterSource, CallableClutterSource, PathProfileBuilder; "
         "print('itur' in sys.modules and 'itur' not in before)"
     )
     result = subprocess.run(
