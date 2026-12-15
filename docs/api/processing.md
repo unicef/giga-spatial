@@ -5,7 +5,12 @@
 ```python
 from gigaspatial import TifProcessor, convert_to_geodataframe, aggregate_points_to_zones
 from gigaspatial.processing import get_centroids, annotate_with_admin_regions
-from gigaspatial.processing.elevation import LOSAnalyzer, LOSAnalyzerConfig, SRTMManager
+from gigaspatial.processing.elevation import (
+    LOSAnalyzer,
+    LOSAnalyzerConfig,
+    SRTMManager,
+    fresnel_radius,
+)
 ```
 
 ::: gigaspatial.processing.tif_processor.TifProcessor
@@ -58,6 +63,11 @@ from gigaspatial.processing.elevation import LOSAnalyzer, LOSAnalyzerConfig, SRT
         - analyze_profile
         - as_bridge_filter
         - calculate_radio_horizon_km
+        - fresnel_radius
+
+::: gigaspatial.processing.elevation.los_analyzer.fresnel_radius
+    options:
+      show_source: false
 
 ::: gigaspatial.processing.elevation.los_analyzer.LOSAnalyzerConfig
     options:

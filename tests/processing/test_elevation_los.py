@@ -397,6 +397,127 @@ def test_los_analyzer_fresnel_radius_uses_exact_wavelength_formula(
     )
 
 
+def test_public_fresnel_radius_values_parity_and_inputs(tmp_path):
+    from gigaspatial.processing.elevation import fresnel_radius
+
+    distances_km = np.linspace(0.0, 10.0, 51)
+
+    # Independent known values at 10 km, 3000 MHz (wavelength = 300.0 / 3000.0 = 0.1 m)
+    r1 = fresnel_radius(distances_km, total_distance_km=10.0, frequency_mhz=3000.0)
+    assert isinstance(r1, np.ndarray)
+    assert r1.shape == distances_km.shape
+    assert r1[0] == 0.0
+    assert r1[-1] == 0.0
+    assert r1[25] == pytest.approx(15.811388300841896, rel=1e-12)
+
+    r2 = fresnel_radius(
+        distances_km, total_distance_km=10.0, frequency_mhz=3000.0, zone_number=2
+    )
+    assert r2[25] == pytest.approx(22.360679774997898, rel=1e-12)
+
+    # Bit-exact parity across public function, LOSAnalyzer.fresnel_radius,
+    # compatibility wrapper _fresnel_radius, and analyze_profile outputs.
+    for freq_mhz in (915.95, 3000.0, 5800.0, 5850.0):
+        for zone_number in (1, 2):
+            pub = fresnel_radius(
+                distances_km,
+                total_distance_km=10.0,
+                frequency_mhz=freq_mhz,
+                zone_number=zone_number,
+            )
+            method = LOSAnalyzer.fresnel_radius(
+                distances_km,
+                total_distance_km=10.0,
+                frequency_mhz=freq_mhz,
+                zone_number=zone_number,
+            )
+            compat = LOSAnalyzer._fresnel_radius(
+                distances_km,
+                total_distance_km=10.0,
+                wavelength_m=300.0 / freq_mhz,
+                zone_number=zone_number,
+            )
+            np.testing.assert_array_equal(pub, method)
+            np.testing.assert_array_equal(pub, compat)
+
+    analyzer = LOSAnalyzer(srtm_directory=tmp_path, apply_earth_curvature=False)
+    profile = _make_flat_profile(total_distance_km=10.0, num_points=51)
+    result = analyzer.analyze_profile(
+        profile, tx_height_m=50.0, rx_height_m=50.0, frequency_mhz=5850.0
+    )
+    expected = fresnel_radius(
+        profile["distance_km"].to_numpy(),
+        total_distance_km=10.0,
+        frequency_mhz=5850.0,
+        zone_number=1,
+    )
+    np.testing.assert_array_equal(
+        result.profile["fresnel_radius_m"].to_numpy(), expected
+    )
+
+    # Accepts list, Series, scalar, and clamps minor endpoint float overshoot to 0.0.
+    from_list = fresnel_radius([0.0, 5.0, 10.0], 10.0, 3000.0)
+    from_series = fresnel_radius(pd.Series([0.0, 5.0, 10.0]), 10.0, 3000.0)
+    from_scalar = fresnel_radius(5.0, 10.0, 3000.0)
+    np.testing.assert_array_equal(from_list, from_series)
+    assert float(from_scalar) == float(from_list[1])
+
+    overshoot = fresnel_radius(np.array([-1e-12, 5.0, 10.0 + 1e-12]), 10.0, 3000.0)
+    assert overshoot[0] == 0.0
+    assert overshoot[-1] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"frequency_mhz": 0.0}, "frequency_mhz"),
+        ({"frequency_mhz": -900.0}, "frequency_mhz"),
+        ({"frequency_mhz": float("nan")}, "frequency_mhz"),
+        ({"frequency_mhz": float("inf")}, "frequency_mhz"),
+        ({"frequency_mhz": True}, "frequency_mhz"),
+        ({"total_distance_km": 0.0}, "total_distance_km"),
+        ({"total_distance_km": -10.0}, "total_distance_km"),
+        ({"total_distance_km": float("nan")}, "total_distance_km"),
+        ({"total_distance_km": float("inf")}, "total_distance_km"),
+        ({"total_distance_km": False}, "total_distance_km"),
+        ({"zone_number": 0}, "zone_number"),
+        ({"zone_number": -1}, "zone_number"),
+        ({"zone_number": 1.5}, "zone_number"),
+        ({"zone_number": 1.0}, "zone_number"),
+        ({"zone_number": True}, "zone_number"),
+        ({"distances_km": np.array([0.0, np.nan, 10.0])}, "distances_km"),
+        ({"distances_km": np.array([0.0, np.inf, 10.0])}, "distances_km"),
+        ({"distances_km": [True, False]}, "distances_km"),
+    ],
+)
+def test_fresnel_radius_strict_input_validation(kwargs, match):
+    from gigaspatial.processing.elevation import fresnel_radius
+
+    params = {
+        "distances_km": np.array([0.0, 5.0, 10.0]),
+        "total_distance_km": 10.0,
+        "frequency_mhz": 3000.0,
+        "zone_number": 1,
+    }
+    params.update(kwargs)
+
+    with pytest.raises(ValueError, match=match):
+        fresnel_radius(**params)
+    with pytest.raises(ValueError, match=match):
+        LOSAnalyzer.fresnel_radius(**params)
+
+
+def test_docs_scripts_do_not_call_private_fresnel_radius():
+    docs_scripts_dir = Path(__file__).resolve().parents[2] / "docs" / "scripts"
+    py_files = sorted(docs_scripts_dir.glob("*.py"))
+    assert py_files
+    for py_file in py_files:
+        text = py_file.read_text()
+        assert "_fresnel_radius" not in text, (
+            f"{py_file.name} references private _fresnel_radius"
+        )
+
+
 def test_los_as_bridge_filter_filters_clear_and_obstructed_candidates(tmp_path):
     store = LocalDataStore(base_path=tmp_path)
     elev = np.full((1201, 1201), 100, dtype=">i2")

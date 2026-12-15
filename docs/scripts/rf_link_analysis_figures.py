@@ -24,7 +24,7 @@ from matplotlib.patches import FancyBboxPatch  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from gigaspatial.processing.elevation.los_analyzer import LOSAnalyzer  # noqa: E402
+from gigaspatial.processing.elevation import fresnel_radius  # noqa: E402
 from gigaspatial.processing.rf import (  # noqa: E402
     LinkBudgetAnalyzer,
     LinkBudgetConfig,
@@ -383,12 +383,11 @@ def _plot_path_profile(
 
     total_km = float(d[-1])
 
-    # First Fresnel zone from LOSAnalyzer._fresnel_radius on a cosine-clustered grid
+    # First Fresnel zone from fresnel_radius on a cosine-clustered grid
     # so the zero-width endpoints pinch smoothly at TX and RX while remaining exact.
     d_fres = total_km * 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, 401)))
     los_fres = np.interp(d_fres, d, los)
-    wavelength_m = 300.0 / spec.radio.frequency_mhz
-    f1_fres = LOSAnalyzer._fresnel_radius(d_fres, total_km, wavelength_m, zone_number=1)
+    f1_fres = fresnel_radius(d_fres, total_km, spec.radio.frequency_mhz, zone_number=1)
     assert f1_fres[0] == 0.0 and f1_fres[-1] == 0.0
 
     # Fresnel zone ellipse around the sloped LOS line

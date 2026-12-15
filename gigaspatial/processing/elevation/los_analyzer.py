@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Union
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 import plotly.graph_objects as go
@@ -12,6 +13,125 @@ from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.handlers.nasa.srtm import NasaSRTMDownloader
 from gigaspatial.processing.elevation.srtm_manager import SRTMManager
+
+
+# ---------------------------------------------------------------------------
+# Fresnel zone geometry
+# ---------------------------------------------------------------------------
+
+
+def _validate_positive_float(value: Any, name: str) -> float:
+    """Validate that a scalar value is a finite strictly positive float."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(
+            f"{name} must be a finite positive number, got {value!r}."
+        )
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} must be a finite positive number, got {value!r}."
+        ) from exc
+    if not np.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(
+            f"{name} must be a finite positive number, got {value!r}."
+        )
+    return parsed
+
+
+def _compute_fresnel_radius(
+    distances_km: NDArray[np.float64],
+    total_distance_km: float,
+    wavelength_m: float,
+    zone_number: int = 1,
+) -> NDArray[np.float64]:
+    """Compute the nth Fresnel zone radius in meters from wavelength."""
+    d1 = distances_km * 1000.0
+    d2 = (total_distance_km - distances_km) * 1000.0
+
+    denominator = d1 + d2
+    safe_denom = np.where(denominator > 0, denominator, np.inf)
+
+    return np.asarray(
+        np.sqrt(zone_number * wavelength_m * np.maximum(d1 * d2, 0.0) / safe_denom),
+        dtype=np.float64,
+    )
+
+
+def fresnel_radius(
+    distances_km: ArrayLike,
+    total_distance_km: float,
+    frequency_mhz: float,
+    zone_number: int = 1,
+) -> NDArray[np.float64]:
+    """Compute the nth Fresnel zone radius at each point along a path.
+
+    Evaluates:
+
+        r_n(d) = sqrt(n * wavelength_m * d1 * d2 / (d1 + d2))
+
+    with ``wavelength_m = 300.0 / frequency_mhz``, where ``d1`` is the distance
+    from the transmitter (m) and ``d2`` is the distance to the receiver (m).
+
+    Parameters
+    ----------
+    distances_km : array-like
+        Cumulative distances from the transmitter in kilometers.
+    total_distance_km : float
+        Total path length in kilometers. Must be finite and strictly positive.
+    frequency_mhz : float
+        Carrier frequency in MHz. Must be finite and strictly positive.
+    zone_number : int, default=1
+        Fresnel zone number (1 is the first Fresnel zone). Must be an integer
+        greater than or equal to 1.
+
+    Returns
+    -------
+    np.ndarray
+        Fresnel zone radius in meters at each distance, with 0.0 at the
+        transmitter and receiver endpoints.
+
+    Raises
+    ------
+    ValueError
+        If ``frequency_mhz`` or ``total_distance_km`` is not finite and
+        strictly positive, if ``zone_number`` is not an integer >= 1, or if
+        ``distances_km`` contains non-finite or boolean values.
+    """
+    total_km = _validate_positive_float(total_distance_km, "total_distance_km")
+    freq_mhz = _validate_positive_float(frequency_mhz, "frequency_mhz")
+
+    if isinstance(zone_number, (bool, np.bool_)) or not isinstance(
+        zone_number, (int, np.integer)
+    ):
+        raise ValueError(
+            f"zone_number must be an integer >= 1, got {zone_number!r}."
+        )
+    zone = int(zone_number)
+    if zone < 1:
+        raise ValueError(
+            f"zone_number must be an integer >= 1, got {zone_number!r}."
+        )
+
+    raw_distances = np.asarray(distances_km)
+    if raw_distances.dtype == np.bool_:
+        raise ValueError("distances_km must contain numeric values, not booleans.")
+    try:
+        d_km = np.asarray(raw_distances, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"distances_km must contain numeric values, got {distances_km!r}."
+        ) from exc
+    if not np.all(np.isfinite(d_km)):
+        raise ValueError("distances_km must contain only finite values.")
+
+    wavelength_m = 300.0 / freq_mhz
+    return _compute_fresnel_radius(
+        distances_km=d_km,
+        total_distance_km=total_km,
+        wavelength_m=wavelength_m,
+        zone_number=zone,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -801,14 +921,15 @@ class LOSAnalyzer:
         is_visual_los = bool((clearance_median[1:-1] >= 0.0).all())
 
         # 7. Optional RF Fresnel Analysis
-        wavelength_m = 300.0 / frequency_mhz if frequency_mhz is not None else None
-        if wavelength_m is not None:
-            fresnel_radii = self._fresnel_radius(
+        wavelength_m: Optional[float] = None
+        if frequency_mhz is not None:
+            fresnel_radii = self.fresnel_radius(
                 distances_km=distances_km,
                 total_distance_km=total_distance_km,
-                wavelength_m=wavelength_m,
+                frequency_mhz=frequency_mhz,
                 zone_number=self.config.fresnel_zone_number,
             )
+            wavelength_m = 300.0 / float(frequency_mhz)
 
             profile["fresnel_radius_m"] = fresnel_radii
 
@@ -993,43 +1114,65 @@ class LOSAnalyzer:
         return (d * (D - d)) / (2.0 * k_factor * Re) * 1000.0
 
     @staticmethod
+    def fresnel_radius(
+        distances_km: ArrayLike,
+        total_distance_km: float,
+        frequency_mhz: float,
+        zone_number: int = 1,
+    ) -> NDArray[np.float64]:
+        """Compute the nth Fresnel zone radius at each point along a path.
+
+        Delegates to :func:`gigaspatial.processing.elevation.fresnel_radius`.
+
+        Parameters
+        ----------
+        distances_km : array-like
+            Cumulative distances from the transmitter in kilometers.
+        total_distance_km : float
+            Total path length in kilometers. Must be finite and strictly positive.
+        frequency_mhz : float
+            Carrier frequency in MHz. Must be finite and strictly positive.
+        zone_number : int, default=1
+            Fresnel zone number (1 is the first Fresnel zone). Must be an
+            integer greater than or equal to 1.
+
+        Returns
+        -------
+        np.ndarray
+            Fresnel zone radius in meters at each distance, with 0.0 at the
+            transmitter and receiver endpoints.
+
+        Raises
+        ------
+        ValueError
+            If ``frequency_mhz`` or ``total_distance_km`` is not finite and
+            strictly positive, if ``zone_number`` is not an integer >= 1, or if
+            ``distances_km`` contains non-finite or boolean values.
+        """
+        return fresnel_radius(
+            distances_km=distances_km,
+            total_distance_km=total_distance_km,
+            frequency_mhz=frequency_mhz,
+            zone_number=zone_number,
+        )
+
+    @staticmethod
     def _fresnel_radius(
         distances_km: np.ndarray,
         total_distance_km: float,
         wavelength_m: float,
         zone_number: int = 1,
     ) -> np.ndarray:
+        """Internal wavelength-based compatibility wrapper for Fresnel radius.
+
+        Use :meth:`fresnel_radius` or
+        :func:`gigaspatial.processing.elevation.fresnel_radius` in new code.
         """
-        Compute the nth Fresnel zone radius at each point along the path.
-
-            r_n(d) = sqrt(n * lambda * d1 * d2 / (d1 + d2))
-
-        where d1 = distance from TX (m), d2 = distance from RX (m).
-
-        Parameters
-        ----------
-        distances_km : np.ndarray
-            Cumulative distances from TX in km.
-        total_distance_km : float
-            Total path length in km.
-        wavelength_m : float
-            Carrier wavelength in meters.
-        zone_number : int
-            Fresnel zone number (1 = first zone).
-
-        Returns
-        -------
-        np.ndarray
-            Fresnel zone radius in meters. Zero at TX and RX endpoints.
-        """
-        d1 = distances_km * 1000.0
-        d2 = (total_distance_km - distances_km) * 1000.0
-
-        denominator = d1 + d2
-        safe_denom = np.where(denominator > 0, denominator, np.inf)
-
-        return np.sqrt(
-            zone_number * wavelength_m * np.maximum(d1 * d2, 0.0) / safe_denom
+        return _compute_fresnel_radius(
+            distances_km=np.asarray(distances_km, dtype=np.float64),
+            total_distance_km=float(total_distance_km),
+            wavelength_m=float(wavelength_m),
+            zone_number=int(zone_number),
         )
 
     @staticmethod

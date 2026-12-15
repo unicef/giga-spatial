@@ -9,6 +9,7 @@ __getattr__, __dir__, __all__ = attach(
             "LOSAnalyzerConfig",
             "LOSAnalyzer",
             "LOSResult",
+            "fresnel_radius",
         ],
         "gigaspatial.processing.elevation.srtm_manager": ["SRTMManager"],
         "gigaspatial.processing.elevation.refractivity": [
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
         LOSAnalyzerConfig,
         LOSAnalyzer,
         LOSResult,
+        fresnel_radius,
     )
     from gigaspatial.processing.elevation.srtm_manager import SRTMManager
     from gigaspatial.processing.elevation.refractivity import (

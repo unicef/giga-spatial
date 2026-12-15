@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   **Public `fresnel_radius` in `gigaspatial.processing.elevation` (`gigaspatial/processing/elevation/los_analyzer.py`, `gigaspatial/processing/elevation/__init__.py`, `docs/api/processing.md`)**
+    -   Exported `fresnel_radius(distances_km, total_distance_km, frequency_mhz, zone_number=1)` lazily from `gigaspatial.processing.elevation` (not from top-level `gigaspatial`) and added `LOSAnalyzer.fresnel_radius(...)`, keeping `wavelength_m = 300.0 / frequency_mhz` and `LOSAnalyzer._fresnel_radius` as an internal wrapper.
+    -   Added strict `ValueError` validation on `frequency_mhz`, `total_distance_km`, `zone_number`, and `distances_km`, and updated `docs/scripts/rf_link_analysis_figures.py` to call `fresnel_radius`.
+
 -   **Confirmatory UK Ofcom clutter benchmark (`benchmarks/rf_p1812/ofcom_accuracy.py`, `benchmarks/rf_p1812/results.md`, `benchmarks/rf_p1812/README.md`, `docs/concepts/rf-link-analysis.md`)**
     -   Added `--clutter none|default|table2` through `PathProfileBuilder` (tiles cached under `benchmarks/rf_p1812/.cache/clutter/`), side-by-side `R = 0` vs default clutter reporting, 5850.00 MHz land-cover stratification, reporting-only diagnostics (`R[1]`/`R[n-2]`, Table-2-only, 15 m grid offset), and automatic pre-registered gate checks.
     -   Recorded the measured scorecard (1 of 13 gates passed; `+13.02` dB / `+13.61` dB positive bias from SRTM partial-DSM double-counting, near-terminal `R[n-2]` diffraction at 1.5 m RX, and ETH canopy height over rural cropland/grassland) in `results.md` and `docs/concepts/rf-link-analysis.md`.
