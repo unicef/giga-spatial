@@ -685,10 +685,11 @@ class LinkBudgetAnalyzer:
             with ``num_points``). Defaults to ``30.0`` m under
             ``propagation_model="p1812"`` when ``num_points`` is omitted.
         clutter : ClutterInput, optional
-            Optional per-call clutter source override (``"default"`` for the
-            WorldCover 2020 + ETH Canopy Height + GHSL ``GHS_BUILT_H_ANBH``
-            stack, ``ClutterSource``, ``TifProcessor``, GeoTIFF path, callable,
-            or ``None``). Omit to use the clutter source configured on the
+            Optional per-call clutter source override (``"global_stack"`` for
+            the experimental WorldCover 2020 + ETH Canopy Height + GHSL
+            ``GHS_BUILT_H_ANBH`` stack for bare-earth ``h`` only,
+            ``ClutterSource``, ``TifProcessor``, GeoTIFF path, callable, or
+            ``None``). Omit to use the clutter source configured on the
             analyzer.
         class_heights : Mapping[int, float], optional
             Optional class-code-to-height mapping used when ``clutter`` is a
@@ -1360,12 +1361,11 @@ class LinkBudgetAnalyzer:
                 warnings.warn(
                     f"LinkBudgetAnalyzer running propagation_model='p1812' "
                     f"at {radio.frequency_mhz:g} MHz without clutter "
-                    "(profile lacks 'clutter_height_m'). Omitting clutter at "
-                    ">= 3000 MHz under-predicts path loss on SRTM surface-model "
-                    "elevation profiles used as h (a GigaSpatial heuristic, not "
-                    "an ITU-R P.1812-8 rule). Supply a 'clutter_height_m' "
-                    "column (including zeros) or a clutter source to silence "
-                    "this warning.",
+                    "(a GigaSpatial heuristic at >= 3000 MHz, not an ITU-R "
+                    "P.1812-8 rule). Supply clutter only when h is bare-earth "
+                    "terrain; with SRTM (a surface model), R = 0 is the "
+                    "recommended input. Pass an explicit zero 'clutter_height_m' "
+                    "column to silence this warning.",
                     UserWarning,
                     stacklevel=2,
                 )

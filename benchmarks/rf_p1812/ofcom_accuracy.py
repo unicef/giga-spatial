@@ -44,14 +44,14 @@ from gigaspatial.processing.rf.clutter import (  # noqa: E402
     WORLDCOVER_TABLE2_HEIGHTS_M,
     CallableClutterSource,
     ClutterSource,
-    DefaultClutterSource,
+    GlobalStackClutterSource,
 )
 from gigaspatial.processing.rf.p1812 import p1812_path_loss  # noqa: E402
 from gigaspatial.processing.rf.profile import PathProfileBuilder  # noqa: E402
 
 SRTMResolution = Literal["30m", "90m"]
 DNMode = Literal["itur", "climate_zone_fallback"]
-ClutterMode = Literal["none", "default", "table2"]
+ClutterMode = Literal["none", "global_stack", "table2"]
 
 _EARTH_RADIUS_KM: float = 6371.0
 MIN_DISTANCE_KM: float = 0.25
@@ -1136,9 +1136,9 @@ def create_benchmark_clutter_source(
     """Create a benchmark ``ClutterSource`` with all tiles kept under the gitignored cache."""
     if clutter_mode == "none":
         return CallableClutterSource(_zero_clutter_heights, name="none_explicit_zeros")
-    if clutter_mode not in ("default", "table2"):
+    if clutter_mode not in ("global_stack", "table2"):
         raise ValueError(
-            f"clutter_mode must be 'none', 'default', or 'table2', got {clutter_mode!r}."
+            f"clutter_mode must be 'none', 'global_stack', or 'table2', got {clutter_mode!r}."
         )
 
     clutter_root = (
@@ -1154,7 +1154,7 @@ def create_benchmark_clutter_source(
         data_store=LocalDataStore(base_path=wc_dir),
     )
     if clutter_mode == "table2":
-        return DefaultClutterSource(
+        return GlobalStackClutterSource(
             worldcover_handler=wc_handler,
             use_eth_canopy=False,
             use_ghsl_buildings=False,
@@ -1176,7 +1176,7 @@ def create_benchmark_clutter_source(
         base_path=ghsl_dir,
         data_store=LocalDataStore(base_path=ghsl_dir),
     )
-    return DefaultClutterSource(
+    return GlobalStackClutterSource(
         worldcover_handler=wc_handler,
         eth_handler=eth_handler,
         ghsl_handler=ghsl_handler,
@@ -1837,9 +1837,9 @@ def run_ofcom_benchmark(
     """Execute the UK Ofcom rural accuracy benchmark over SRTM with a single reused SRTMManager."""
     if resolution not in RESOLUTION_SPACING_M:
         raise ValueError(f"resolution must be '30m' or '90m', got {resolution!r}.")
-    if clutter_mode not in ("none", "default", "table2"):
+    if clutter_mode not in ("none", "global_stack", "table2"):
         raise ValueError(
-            f"clutter_mode must be 'none', 'default', or 'table2', got {clutter_mode!r}."
+            f"clutter_mode must be 'none', 'global_stack', or 'table2', got {clutter_mode!r}."
         )
 
     specs = _select_dataset_specs(dataset_keys)
@@ -1882,9 +1882,9 @@ def run_ofcom_benchmark(
     arm_label = (
         "no_clutter"
         if clutter_mode == "none"
-        else ("default_clutter" if clutter_mode == "default" else "table2_only")
+        else ("global_stack" if clutter_mode == "global_stack" else "table2_only")
     )
-    is_confirmatory = clutter_mode == "default"
+    is_confirmatory = clutter_mode == "global_stack"
     do_diagnostics = (
         is_confirmatory if run_diagnostics is None else (bool(run_diagnostics) and is_confirmatory)
     )
@@ -2679,8 +2679,8 @@ def format_markdown_report(report: OfcomBenchmarkReport) -> str:
     clutter_mode = params.get("clutter_mode", "none")
 
     title = (
-        "## UK Ofcom Rural Accuracy Benchmark (Confirmatory Clutter Stack, ITU-R P.1812-8)"
-        if clutter_mode == "default"
+        "## UK Ofcom Rural Accuracy Benchmark (Confirmatory Global Clutter Stack, ITU-R P.1812-8)"
+        if clutter_mode == "global_stack"
         else "## UK Ofcom Rural Accuracy Benchmark (SRTM Surface-Model P.1812-8)"
     )
 
@@ -2746,7 +2746,7 @@ def format_markdown_report(report: OfcomBenchmarkReport) -> str:
             {(round(p.frequency_mhz, 2), p.dn_mode) for p in report.pooled_results}
         ):
             pb = pooled_by_arm.get(("no_clutter", freq_r, dn_mode))
-            pc = pooled_by_arm.get(("default_clutter", freq_r, dn_mode))
+            pc = pooled_by_arm.get(("global_stack", freq_r, dn_mode))
             if pc is None:
                 continue
             side_rows.append(
@@ -2769,7 +2769,7 @@ def format_markdown_report(report: OfcomBenchmarkReport) -> str:
         sections.extend(
             [
                 "",
-                "### Side-by-Side Scorecard: No-Clutter (R=0) vs Default Clutter",
+                "### Side-by-Side Scorecard: No-Clutter (R=0) vs Global Clutter Stack",
                 "",
                 _format_table(
                     [
@@ -2922,7 +2922,7 @@ def format_markdown_report(report: OfcomBenchmarkReport) -> str:
         sections.extend(
             [
                 "",
-                "### 5850.00 MHz Land-Cover Stratification (Default Clutter)",
+                "### 5850.00 MHz Land-Cover Stratification (Global Clutter Stack)",
                 "",
                 _format_table(
                     [
@@ -3099,11 +3099,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--clutter",
-        choices=("none", "default", "table2"),
+        choices=("none", "global_stack", "table2"),
         default="none",
         help=(
             "Clutter stack to evaluate through PathProfileBuilder: 'none' passes "
-            "explicit zero clutter arrays, 'default' evaluates WorldCover 2020 + "
+            "explicit zero clutter arrays, 'global_stack' evaluates WorldCover 2020 + "
             "ETH Canopy Height + GHSL ANBH alongside the R=0 baseline and reporting-only "
             "diagnostics, and 'table2' evaluates WorldCover 2020 Table-2-only heights "
             "(default: none)."

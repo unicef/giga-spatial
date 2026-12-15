@@ -42,7 +42,7 @@ __getattr__, __dir__, __all__ = attach(
         "gigaspatial.processing.rf.clutter": [
             "ClutterSample",
             "ClutterSource",
-            "DefaultClutterSource",
+            "GlobalStackClutterSource",
             "RasterClutterSource",
             "CallableClutterSource",
         ],
@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from gigaspatial.processing.rf.clutter import (
         ClutterSample,
         ClutterSource,
-        DefaultClutterSource,
+        GlobalStackClutterSource,
         RasterClutterSource,
         CallableClutterSource,
     )

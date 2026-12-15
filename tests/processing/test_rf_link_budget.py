@@ -482,7 +482,12 @@ class TestP1812AnalyzeProfile:
                 )
             user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
             assert len(user_warnings) == 1
-            assert "clutter" in str(user_warnings[0].message).lower()
+            msg = str(user_warnings[0].message)
+            assert "clutter" in msg.lower()
+            assert "under-predict" not in msg.lower()
+            assert "bare-earth" in msg.lower()
+            assert "srtm" in msg.lower()
+            assert "R = 0" in msg
             assert res.metadata["clutter_source"] == "none"
             assert res.metadata["clutter_skipped"] is True
 

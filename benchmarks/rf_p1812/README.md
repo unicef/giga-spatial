@@ -15,7 +15,7 @@ PYTHONPATH=. python benchmarks/rf_p1812/speed.py --full-30m
 
 # Gate 3: UK Ofcom rural accuracy benchmark over SRTM 30 m (default) and 90 m
 PYTHONPATH=. python benchmarks/rf_p1812/ofcom_accuracy.py --ofcom-dir benchmarks/rf_p1812/.cache/ofcom --resolution 30m --clutter none
-PYTHONPATH=. python benchmarks/rf_p1812/ofcom_accuracy.py --ofcom-dir benchmarks/rf_p1812/.cache/ofcom --resolution 30m --clutter default
+PYTHONPATH=. python benchmarks/rf_p1812/ofcom_accuracy.py --ofcom-dir benchmarks/rf_p1812/.cache/ofcom --resolution 30m --clutter global_stack
 PYTHONPATH=. python benchmarks/rf_p1812/ofcom_accuracy.py --ofcom-dir benchmarks/rf_p1812/.cache/ofcom --resolution 90m --clutter none
 ```
 
@@ -28,7 +28,7 @@ Requires Python >= 3.11 with core dependencies from `pyproject.toml` (NumPy, Sci
 | Script | What it measures | Inputs |
 |---|---|---|
 | `speed.py` | 1-core pure-NumPy single-profile latency (167 and 500 samples) and every-ring 360-radial x 15 km workloads at 90 m (`<= 60 s` Go gate) and 30 m (`--full-30m` optional) | 100% synthetic offline profiles |
-| `ofcom_accuracy.py` | SRTM surface-model (`h`) P.1812-8 accuracy against UK Ofcom sub-6 GHz drive-test measurements (`--clutter none`, `--clutter default`, `--clutter table2`) through `PathProfileBuilder`, with side-by-side baseline comparison, stratification, reporting-only diagnostics, and pre-registered confirmatory gate checks | UK Ofcom Open Data CSVs + SRTM `.hgt.zip` tiles + optional clutter GeoTIFFs |
+| `ofcom_accuracy.py` | SRTM surface-model (`h`) P.1812-8 accuracy against UK Ofcom sub-6 GHz drive-test measurements (`--clutter none`, `--clutter global_stack`, `--clutter table2`) through `PathProfileBuilder`, with side-by-side baseline comparison, stratification, reporting-only diagnostics, and pre-registered confirmatory gate checks | UK Ofcom Open Data CSVs + SRTM `.hgt.zip` tiles + optional clutter GeoTIFFs |
 
 ## UK Ofcom Open Data acquisition
 
@@ -77,7 +77,7 @@ Elevation profiles are extracted through a single reused `SRTMManager` instance 
 ## Clutter modes, diagnostics, and clutter cache
 
 - `--clutter none` (default): Routes profiles through `PathProfileBuilder` with explicit zero clutter arrays (`R = 0`), reproducing the Step 2a baseline without triggering the `>= 3000` MHz missing-clutter warning.
-- `--clutter default`: Evaluates the fixed Phase 2b default clutter stack (`ESAWorldCoverHandler(year=2020)` + `ETHCanopyHeightHandler()` + `GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)`) side-by-side against `R = 0`, checks the pre-registered confirmatory gates automatically, reports 5850.00 MHz land-cover stratification (`vegetated_dominant`, `built_up_dominant`, `open_uncluttered`), and runs the pre-registered reporting-only diagnostics (`R[1]`/`R[n-2]` vs interior-only stratification, WorldCover 2020 Table-2-only arm, and 15 m grid-offset run). Pass `--skip-diagnostics` to omit the Table-2-only and 15 m grid-offset arms.
+- `--clutter global_stack`: Evaluates the experimental global clutter stack (`ESAWorldCoverHandler(year=2020)` + `ETHCanopyHeightHandler()` + `GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)`) side-by-side against `R = 0`, checks the pre-registered confirmatory gates automatically, reports 5850.00 MHz land-cover stratification (`vegetated_dominant`, `built_up_dominant`, `open_uncluttered`), and runs the pre-registered reporting-only diagnostics (`R[1]`/`R[n-2]` vs interior-only stratification, WorldCover 2020 Table-2-only arm, and 15 m grid-offset run). Pass `--skip-diagnostics` to omit the Table-2-only and 15 m grid-offset arms.
 - `--clutter table2`: Evaluates ESA WorldCover 2020 mapped strictly with fixed ITU-R P.1812 Table 2 heights (`10`/`95` -> 15 m, `50` -> 10 m, other classes -> 0 m).
 - `--clutter-cache-dir <path>` and `--no-clutter-download`: Clutter tiles default to `benchmarks/rf_p1812/.cache/clutter/{esa_worldcover,eth_canopy_height,ghsl}/`. Once cached, pass `--no-clutter-download` alongside `--no-srtm-download` for offline reruns.
 

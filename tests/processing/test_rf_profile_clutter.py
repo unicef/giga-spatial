@@ -21,7 +21,7 @@ from gigaspatial.processing.rf import (
     CallableClutterSource,
     ClutterSample,
     ClutterSource,
-    DefaultClutterSource,
+    GlobalStackClutterSource,
     LinkBudgetAnalyzer,
     PathProfileBuilder,
     RadioConfig,
@@ -813,7 +813,7 @@ class _StubRasterHandler:
         return [TifProcessor(p) for p in self._paths]
 
 
-class TestDefaultClutterStack:
+class TestGlobalStackClutterSource:
     def test_combination_rule_and_table2_fallbacks_on_synthetic_rasters(self, tmp_path):
         # 14 columns spanning lon 30.00..30.14 (each column 0.01 deg wide).
         # Column centres sit at 30.005, 30.015, ..., 30.135.
@@ -847,7 +847,7 @@ class TestDefaultClutterStack:
         eth_handler = _StubRasterHandler(eth_tif)
         ghsl_handler = _StubRasterHandler(ghsl_tif)
 
-        source = DefaultClutterSource(
+        source = GlobalStackClutterSource(
             worldcover_handler=wc_handler,
             eth_handler=eth_handler,
             ghsl_handler=ghsl_handler,
@@ -904,7 +904,7 @@ class TestDefaultClutterStack:
             bounds=(30.00, 36.00, 30.08, 36.10),
             nodata=0,
         )
-        absent_source = DefaultClutterSource(
+        absent_source = GlobalStackClutterSource(
             worldcover_handler=_StubRasterHandler(rural_tif),
             eth_handler=_StubRasterHandler(None),
             ghsl_handler=_StubRasterHandler(None),
@@ -949,7 +949,7 @@ class TestDefaultClutterStack:
             crs="EPSG:3857",
             nodata=-9999.0,
         )
-        source = DefaultClutterSource(
+        source = GlobalStackClutterSource(
             worldcover_handler=_StubRasterHandler([wc_left, wc_right]),
             eth_handler=_StubRasterHandler([eth_left]),
             ghsl_handler=_StubRasterHandler([ghsl_right]),
@@ -962,7 +962,7 @@ class TestDefaultClutterStack:
         assert sample.land_cover_class[1] == 50
         assert pd.isna(sample.land_cover_class[2])
 
-    def test_clutter_default_instantiates_exact_handlers_and_wires_builder_and_analyzer(
+    def test_clutter_global_stack_instantiates_exact_handlers_and_wires_builder_and_analyzer(
         self, tmp_path, monkeypatch
     ):
         import gigaspatial.handlers.esa_worldcover as wc_mod
@@ -1017,9 +1017,9 @@ class TestDefaultClutterStack:
         monkeypatch.setattr(eth_mod, "ETHCanopyHeightHandler", make_eth)
         monkeypatch.setattr(ghsl_mod, "GHSLDataHandler", make_ghsl)
 
-        # 1) PathProfileBuilder with clutter="default"
-        builder = PathProfileBuilder(manager, clutter="default")
-        assert isinstance(builder.clutter_source, DefaultClutterSource)
+        # 1) PathProfileBuilder with clutter="global_stack"
+        builder = PathProfileBuilder(manager, clutter="global_stack")
+        assert isinstance(builder.clutter_source, GlobalStackClutterSource)
         # Handlers are instantiated lazily (not during __init__).
         assert init_calls == {"wc": [], "eth": [], "ghsl": []}
 
@@ -1052,7 +1052,7 @@ class TestDefaultClutterStack:
         assert "eth_canopy_height_2020" in profile.attrs["clutter_source"]
         assert "ghsl_built_h_anbh_2018_100m" in profile.attrs["clutter_source"]
 
-        # 2) LinkBudgetAnalyzer with clutter="default" at 5800 MHz suppresses
+        # 2) LinkBudgetAnalyzer with clutter="global_stack" at 5800 MHz suppresses
         #    the >= 3000 MHz missing-clutter warning and propagates metadata.
         radio_5800 = _make_5800mhz_radio(frequency_mhz=5800.0)
         analyzer = LinkBudgetAnalyzer.from_manager(
@@ -1061,7 +1061,7 @@ class TestDefaultClutterStack:
             include_gas=False,
             include_rain=False,
             geoclimatic_factor=1e-4,
-            clutter="default",
+            clutter="global_stack",
         )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -1131,9 +1131,9 @@ class TestDefaultClutterStack:
             "ghsl_built_h_anbh_2018_100m",
         ]
 
-        # 5) Guard: class_heights cannot be combined with clutter="default".
+        # 5) Guard: class_heights cannot be combined with clutter="global_stack".
         with pytest.raises(ValueError, match="class_heights"):
-            PathProfileBuilder(manager, clutter="default", class_heights={10: 15.0})
+            PathProfileBuilder(manager, clutter="global_stack", class_heights={10: 15.0})
 
     def test_table2_only_mode_and_empty_coordinates_and_validation(self, tmp_path):
         wc_tif = _write_geotiff(
@@ -1142,7 +1142,7 @@ class TestDefaultClutterStack:
             bounds=(30.00, 36.00, 30.05, 36.10),
             nodata=0,
         )
-        t2_source = DefaultClutterSource(
+        t2_source = GlobalStackClutterSource(
             worldcover_handler=_StubRasterHandler(wc_tif),
             use_eth_canopy=False,
             use_ghsl_buildings=False,
@@ -1159,7 +1159,7 @@ class TestDefaultClutterStack:
 
         # Empty coordinate arrays return empty ClutterSample without calling handlers.
         empty_handler = _StubRasterHandler(wc_tif)
-        empty_source = DefaultClutterSource(worldcover_handler=empty_handler)
+        empty_source = GlobalStackClutterSource(worldcover_handler=empty_handler)
         empty_sample = empty_source.sample(np.array([]), np.array([]))
         assert len(empty_sample.clutter_heights_m) == 0
         assert len(empty_sample.land_cover_class) == 0
@@ -1167,13 +1167,69 @@ class TestDefaultClutterStack:
 
         # Conflicting disabled flags + explicit handlers fail fast.
         with pytest.raises(ValueError, match="use_eth_canopy"):
-            DefaultClutterSource(
+            GlobalStackClutterSource(
                 eth_handler=_StubRasterHandler(None), use_eth_canopy=False
             )
         with pytest.raises(ValueError, match="use_ghsl_buildings"):
-            DefaultClutterSource(
+            GlobalStackClutterSource(
                 ghsl_handler=_StubRasterHandler(None), use_ghsl_buildings=False
             )
+
+    def test_clutter_default_raises_value_error_and_no_alias_exists(self, tmp_path):
+        import gigaspatial.processing.rf as rf
+        import gigaspatial.processing.rf.clutter as clutter_mod
+
+        assert "GlobalStackClutterSource" in rf.__all__
+        assert "DefaultClutterSource" not in rf.__all__
+        assert not hasattr(rf, "DefaultClutterSource")
+        assert not hasattr(clutter_mod, "DefaultClutterSource")
+
+        manager = _make_srtm_manager(tmp_path)
+        with pytest.raises(ValueError, match="global_stack"):
+            PathProfileBuilder(manager, clutter="default")
+        with pytest.raises(ValueError, match="global_stack"):
+            LinkBudgetAnalyzer.from_manager(
+                manager, propagation_model="p1812", clutter="default"
+            )
+        with pytest.raises(ValueError, match="global_stack"):
+            clutter_mod.resolve_clutter_source("default")
+
+    def test_global_stack_emits_experimental_warning_once_per_process(
+        self, tmp_path, monkeypatch
+    ):
+        import gigaspatial.processing.rf.clutter as clutter_mod
+
+        monkeypatch.setattr(clutter_mod, "_GLOBAL_STACK_WARNING_EMITTED", False)
+
+        # Invalid arguments raise ValueError without consuming the once-per-process warning.
+        with warnings.catch_warnings(record=True) as err_caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="use_eth_canopy"):
+                GlobalStackClutterSource(
+                    eth_handler=_StubRasterHandler(None), use_eth_canopy=False
+                )
+        assert [w for w in err_caught if issubclass(w.category, UserWarning)] == []
+
+        # First valid construction emits exactly one UserWarning.
+        with warnings.catch_warnings(record=True) as first_caught:
+            warnings.simplefilter("always")
+            GlobalStackClutterSource()
+        first_user = [w for w in first_caught if issubclass(w.category, UserWarning)]
+        assert len(first_user) == 1
+        msg = str(first_user[0].message)
+        assert "experimental" in msg.lower()
+        assert "bare-earth" in msg.lower()
+        assert "+13 dB" in msg
+        assert "srtm" in msg.lower()
+        assert "benchmarks/rf_p1812/results.md" in msg
+
+        # Second construction (directly or via clutter="global_stack") stays silent.
+        manager = _make_srtm_manager(tmp_path)
+        with warnings.catch_warnings(record=True) as second_caught:
+            warnings.simplefilter("always")
+            GlobalStackClutterSource()
+            PathProfileBuilder(manager, clutter="global_stack")
+        assert [w for w in second_caught if issubclass(w.category, UserWarning)] == []
 
 
 

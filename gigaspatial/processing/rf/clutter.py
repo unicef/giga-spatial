@@ -1,11 +1,11 @@
 """Representative clutter height sources for ITU-R P.1812-8 path profiles.
 
-Provides the abstract ``ClutterSource`` interface, the default global
-composite stack ``DefaultClutterSource`` (ESA WorldCover 2020 + ETH Global
+Provides the abstract ``ClutterSource`` interface, the experimental global
+composite stack ``GlobalStackClutterSource`` (ESA WorldCover 2020 + ETH Global
 Canopy Height 2020 + GHSL ``GHS_BUILT_H_ANBH`` 2018 at 100 m with fixed
-ITU-R P.1812 Table 2 fallbacks), and user-supplied implementations wrapping a
-GeoTIFF / ``TifProcessor`` or a Python callable
-``(lats, lons) -> clutter_heights_m``.
+ITU-R P.1812 Table 2 fallbacks, for bare-earth terrain ``h`` only), and
+user-supplied implementations wrapping a GeoTIFF / ``TifProcessor`` or a Python
+callable ``(lats, lons) -> clutter_heights_m``.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Iterator, Optional, Union
+import warnings
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -527,8 +528,36 @@ def _sample_tif_processors(
     return values, valid
 
 
-class DefaultClutterSource(ClutterSource):
-    """Default global composite clutter stack for ITU-R P.1812-8 profiles.
+_GLOBAL_STACK_WARNING_EMITTED: bool = False
+_GLOBAL_STACK_WARNING_MESSAGE: str = (
+    "GlobalStackClutterSource is experimental and must be paired with "
+    "bare-earth terrain h. On SRTM (a surface model), it biased P.1812 "
+    "path loss by about +13 dB in the UK Ofcom benchmark "
+    "(https://github.com/unicef/giga-spatial/blob/main/benchmarks/rf_p1812/results.md). "
+    "With SRTM, use R = 0 (clutter=None) instead."
+)
+
+
+def _warn_global_stack_once(*, stacklevel: int = 3) -> None:
+    """Emit the experimental global clutter stack warning once per process."""
+    global _GLOBAL_STACK_WARNING_EMITTED
+    if not _GLOBAL_STACK_WARNING_EMITTED:
+        _GLOBAL_STACK_WARNING_EMITTED = True
+        warnings.warn(
+            _GLOBAL_STACK_WARNING_MESSAGE,
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+
+
+class GlobalStackClutterSource(ClutterSource):
+    """Experimental global composite clutter stack for ITU-R P.1812-8 profiles.
+
+    Intended only for bare-earth terrain ``h``. Do not pair with SRTM (a
+    surface model that already embeds partial canopy and building height); in
+    the UK Ofcom benchmark on SRTM 30 m, this stack biased P.1812 path loss by
+    about +13 dB at both 915.95 MHz and 5850.00 MHz. Constructing this class
+    emits a ``UserWarning`` once per process.
 
     Combines three global, no-login, CC BY 4.0 datasets using GigaSpatial's
     existing handlers:
@@ -635,6 +664,7 @@ class DefaultClutterSource(ClutterSource):
             datasets.append("ghsl_built_h_anbh_2018_100m")
         self._clutter_stack: tuple[str, ...] = tuple(datasets)
         self._name = name if name is not None else "+".join(self._clutter_stack)
+        _warn_global_stack_once(stacklevel=3)
 
     @property
     def clutter_stack(self) -> tuple[str, ...]:
@@ -853,12 +883,18 @@ def resolve_clutter_source(
         return RasterClutterSource(clutter, class_heights=class_heights)
     if isinstance(clutter, str):
         if clutter == "default":
+            raise ValueError(
+                "clutter='default' is not supported; use clutter='global_stack' "
+                "for the experimental WorldCover + ETH + GHSL stack (with "
+                "bare-earth h), or clutter=None with SRTM."
+            )
+        if clutter == "global_stack":
             if class_heights is not None:
                 raise ValueError(
-                    "Cannot pass class_heights together with clutter='default'; "
-                    "the default clutter stack uses fixed ITU-R P.1812 Table 2 fallbacks."
+                    "Cannot pass class_heights together with clutter='global_stack'; "
+                    "the global clutter stack uses fixed ITU-R P.1812 Table 2 fallbacks."
                 )
-            return DefaultClutterSource()
+            return GlobalStackClutterSource()
         return RasterClutterSource(clutter, class_heights=class_heights)
     if isinstance(clutter, Path):
         return RasterClutterSource(clutter, class_heights=class_heights)
@@ -869,7 +905,7 @@ def resolve_clutter_source(
             )
         return CallableClutterSource(clutter)
     raise TypeError(
-        "clutter must be None, 'default', a ClutterSource, a TifProcessor, a "
+        "clutter must be None, 'global_stack', a ClutterSource, a TifProcessor, a "
         f"GeoTIFF path, or a callable (lats, lons) -> clutter_heights_m, got "
         f"{type(clutter).__name__}."
     )

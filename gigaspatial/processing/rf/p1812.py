@@ -1368,11 +1368,12 @@ def p1812_path_loss(
     -----
     UserWarning
         Emitted when ``frequency_mhz >= 3000.0`` and
-        ``clutter_heights_m is None`` (a GigaSpatial heuristic reflecting
-        uncluttered-terrain under-prediction above 3 GHz, not an ITU-R P.1812-8
-        rule; silenced by passing any explicit ``clutter_heights_m`` array
-        including zeros), and when ``distances_km[-1] < 0.25`` km (below ITU-R
-        P.1812-8 Table 1's lower path-length bound).
+        ``clutter_heights_m is None`` (a GigaSpatial heuristic, not an ITU-R
+        P.1812-8 rule, noting that clutter should be supplied only with
+        bare-earth ``h`` and that ``R = 0`` is recommended with SRTM; silenced
+        by passing any explicit ``clutter_heights_m`` array including zeros),
+        and when ``distances_km[-1] < 0.25`` km (below ITU-R P.1812-8 Table 1's
+        lower path-length bound).
     """
     inp = _validate_inputs(
         distances_km=distances_km,
@@ -1403,10 +1404,11 @@ def p1812_path_loss(
     if inp.frequency_mhz >= _CLUTTER_WARNING_FREQUENCY_MHZ and not inp.clutter_provided:
         warnings.warn(
             f"p1812_path_loss called at {inp.frequency_mhz:g} MHz without "
-            "clutter_heights_m. Omitting clutter at >= 3000 MHz under-predicts "
-            "path loss on uncluttered elevation profiles (a GigaSpatial heuristic, "
-            "not an ITU-R P.1812-8 rule). Pass an explicit clutter_heights_m array "
-            "(including zeros) to silence this warning.",
+            "clutter_heights_m (a GigaSpatial heuristic at >= 3000 MHz, not an "
+            "ITU-R P.1812-8 rule). Supply clutter_heights_m only when h is "
+            "bare-earth terrain; with SRTM (a surface model), R = 0 is the "
+            "recommended input. Pass an explicit clutter_heights_m array "
+            "(for example np.zeros_like(elevations_m)) to silence this warning.",
             UserWarning,
             stacklevel=2,
         )

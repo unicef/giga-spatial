@@ -573,11 +573,16 @@ class TestP1812Warnings:
     @pytest.mark.parametrize("frequency_mhz", [3000.0, 3500.0, 5850.0, 6000.0])
     def test_missing_clutter_at_or_above_3ghz_emits_user_warning(self, frequency_mhz):
         d, h = _flat_profile(distance_km=5.0, n=51, elev_m=50.0)
-        with pytest.warns(UserWarning, match="clutter_heights_m"):
+        with pytest.warns(UserWarning, match="clutter_heights_m") as record:
             res = p1812_path_loss(
                 d, h, 20.0, 1.5, frequency_mhz, 52.98, -0.02, 53.02, 0.0,
                 dn=40.0, n0=325.0,
             )
+        msg = str(record[0].message)
+        assert "under-predict" not in msg.lower()
+        assert "bare-earth" in msg.lower()
+        assert "srtm" in msg.lower()
+        assert "R = 0" in msg
         assert np.isfinite(res.basic_transmission_loss_db)
 
     @pytest.mark.parametrize("frequency_mhz", [30.0, 915.95, 2400.0, 2999.99])
