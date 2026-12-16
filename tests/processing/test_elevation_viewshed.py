@@ -1107,13 +1107,24 @@ def test_plot_visible_layer_heatmap_and_observer(tmp_path):
     assert "15.0 m" in hover
 
     title = fig.layout.title.text
+    assert "visible" in title.lower() and "clearance" not in title.lower()
     assert "geometric" in title.lower()
     assert "1.2 km" in title
     assert "stride" not in title.lower()
 
+    # Axes follow the grid extent (81 cells x 30 m = +/-1.215 km) plus a margin.
+    for axis in (fig.layout.xaxis, fig.layout.yaxis):
+        lo, hi = axis.range
+        assert axis.autorange is False
+        assert -1.215 - 0.1 < lo < -1.215
+        assert 1.215 < hi < 1.215 + 0.1
+    assert fig.layout.legend.y < 0
+    assert fig.layout.legend.yanchor == "top"
 
-def test_plot_clearance_layer_diverging_centred_on_zero(tmp_path):
+
+def test_plot_clearance_layer_clipped_symmetric_scale_breaks_at_zero(tmp_path):
     result = _ridge_viewshed(tmp_path, frequency_mhz=5800.0)
+    clearance_before = result.clearance_m.copy()
 
     fig = result.plot(layer="clearance")
     heatmap = _trace(fig, "Viewshed")
@@ -1121,13 +1132,41 @@ def test_plot_clearance_layer_diverging_centred_on_zero(tmp_path):
     expected = result.clearance_m.astype(np.float64)[::-1]
     np.testing.assert_array_equal(np.isnan(z), np.isnan(expected))
     np.testing.assert_allclose(z[~np.isnan(z)], expected[~np.isnan(expected)])
-    assert heatmap.zmid == 0
     assert np.isnan(z).any()
     assert (z[~np.isnan(z)] < 0).any() and (z[~np.isnan(z)] > 0).any()
 
+    finite_abs = np.abs(result.clearance_m[np.isfinite(result.clearance_m)])
+    limit = float(np.percentile(finite_abs, 95))
+    assert heatmap.zmin == pytest.approx(-limit)
+    assert heatmap.zmax == pytest.approx(limit)
+    assert float(finite_abs.max()) > limit
+    assert "clipped" in heatmap.colorbar.title.text
+    at_zero = [c[1] for c in heatmap.colorscale if c[0] == 0.5]
+    assert len(at_zero) == 2 and at_zero[0] != at_zero[1]
+    np.testing.assert_array_equal(result.clearance_m, clearance_before)
+
     title = fig.layout.title.text
+    assert "clearance" in title.lower() and "visible" not in title.lower()
     assert "Fresnel" in title and "5800 MHz" in title
     assert "1.2 km" in title
+
+
+def test_plot_clearance_scale_not_marked_clipped_when_range_fits(tmp_path):
+    result = _ridge_viewshed(tmp_path)
+    clearance = np.where(np.isfinite(result.clearance_m), 5.0, np.nan).astype(
+        np.float32
+    )
+    flat = ViewshedResult(
+        visible=result.visible,
+        clearance_m=clearance,
+        transform=result.transform,
+        crs=result.crs,
+        bounds=result.bounds,
+        metadata=result.metadata,
+    )
+    heatmap = _trace(flat.plot(layer="clearance"), "Viewshed")
+    assert (heatmap.zmin, heatmap.zmax) == (pytest.approx(-5.0), pytest.approx(5.0))
+    assert "clipped" not in heatmap.colorbar.title.text
 
 
 def test_plot_targets_follow_sample_points(tmp_path, monkeypatch):
@@ -1160,16 +1199,25 @@ def test_plot_targets_follow_sample_points(tmp_path, monkeypatch):
 
     visible = _trace(fig, "Targets: visible")
     obstructed = _trace(fig, "Targets: obstructed")
-    outside = _trace(fig, "Targets: outside viewshed")
-    assert visible.marker.color != obstructed.marker.color
-    assert outside.marker.color not in (visible.marker.color, obstructed.marker.color)
+    # clinic_far is 5 km east, beyond the +/-1.2 km axes: counted, not drawn.
+    outside = _trace(fig, "Targets: outside viewshed (1 not shown)")
+    assert [v for v in outside.x if v is not None] == []
 
     assert list(visible.x) == pytest.approx([-0.6], abs=1e-6)
     assert list(obstructed.x) == pytest.approx([0.66], abs=1e-6)
-    assert list(outside.x) == pytest.approx([5.0], abs=1e-6)
     assert f"{sampled.loc[0, 'clearance_m']:.2f} m" in visible.hovertext[0]
     assert f"{sampled.loc[1, 'clearance_m']:.2f} m" in obstructed.hovertext[0]
-    assert "out of bounds" in outside.hovertext[0]
+    assert fig.layout.xaxis.range[1] < 1.5
+
+    heatmap_colors = {c[1].lower() for c in _trace(fig, "Viewshed").colorscale}
+    groups = (visible, obstructed, outside)
+    fills = [t.marker.color.lower() for t in groups]
+    symbols = [t.marker.symbol for t in groups]
+    assert len(set(fills)) == 3 and len(set(symbols)) == 3
+    assert not set(fills) & heatmap_colors
+    for t in groups:
+        assert t.marker.line.width >= 2
+        assert t.marker.line.color.lower() not in heatmap_colors
 
     # Plain DataFrame targets with custom column names go through the same path.
     clinics_df = pd.DataFrame(
@@ -1181,7 +1229,29 @@ def test_plot_targets_follow_sample_points(tmp_path, monkeypatch):
     fig_df = result.plot(targets=clinics_df, lat_col="y", lon_col="x")
     assert len(calls) == 2
     assert list(_trace(fig_df, "Targets: visible").x) == pytest.approx([-0.6], abs=1e-6)
-    assert not [t for t in fig_df.data if t.name == "Targets: outside viewshed"]
+    assert not [t for t in fig_df.data if t.name.startswith("Targets: outside")]
+
+
+def test_plot_unevaluated_target_inside_grid_is_grey(tmp_path):
+    result = _ridge_viewshed(tmp_path)
+    to_wgs = Transformer.from_crs(result.crs, CRS.from_epsg(4326), always_xy=True)
+    # (1.1, 1.1) km is inside the +/-1.215 km grid but 1.56 km from the tower,
+    # beyond radius_km=1.2, so its clearance is NaN.
+    c_lon, c_lat = to_wgs.transform(1100.0, 1100.0)
+    clinics = pd.DataFrame({"latitude": [c_lat], "longitude": [c_lon]})
+    sampled = result.sample_points(clinics)
+    assert bool(sampled.loc[0, "in_bounds"]) is True
+    assert math.isnan(float(sampled.loc[0, "clearance_m"]))
+
+    fig = result.plot(targets=clinics)
+    outside = _trace(fig, "Targets: outside viewshed")
+    assert list(outside.x) == pytest.approx([1.1], abs=1e-6)
+    assert list(outside.y) == pytest.approx([1.1], abs=1e-6)
+    assert "not evaluated" in outside.hovertext[0]
+    assert "out of bounds" not in outside.hovertext[0]
+    rgb = [int(outside.marker.color[i : i + 2], 16) for i in (1, 3, 5)]
+    assert max(rgb) - min(rgb) <= 8, "neutral marker should be grey"
+    assert not [t for t in fig.data if t.name in ("Targets: visible", "Targets: obstructed")]
 
 
 def test_plot_decimates_for_display_only(tmp_path):

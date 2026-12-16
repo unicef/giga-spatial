@@ -46,8 +46,23 @@ DEFAULT_MAX_CELLS: int = 4_500_000
 
 _VISIBLE_COLOR: str = "#00d2d3"
 _OBSTRUCTED_COLOR: str = "#ff6b6b"
-_NEUTRAL_COLOR: str = "#8395a7"
 _OBSERVER_COLOR: str = "#feca57"
+# (fill, outline, symbol); must contrast with both heatmap colour scales.
+_TARGET_MARKERS: dict[str, tuple[str, str, str]] = {
+    "visible": ("#ffffff", "#000000", "circle"),
+    "obstructed": ("#000000", "#ffffff", "x"),
+    "outside": ("#bdbdbd", "#000000", "square"),
+}
+_AXIS_MARGIN: float = 0.03
+_CLEARANCE_COLOR_PERCENTILE: float = 95.0
+# RdBu ends with a hard break at 0 m instead of a white midpoint, so the sign
+# of small clearances stays visible when deep obstructions set the range.
+_CLEARANCE_COLORSCALE: list[list[Any]] = [
+    [0.0, "#67001f"],
+    [0.5, "#f4a582"],
+    [0.5, "#92c5de"],
+    [1.0, "#053061"],
+]
 
 ClutterInput = Union[
     NDArray[np.floating],
@@ -573,19 +588,24 @@ class ViewshedResult:
         """Draw the viewshed as an interactive Plotly heatmap around the observer.
 
         Axes are east and north offsets in km from the observer (at ``0, 0``)
-        on the local metric grid, with equal aspect ratio. Cells outside
-        ``radius_km`` or over DEM nodata are transparent.
+        on the local metric grid, with equal aspect ratio and ranges fixed to
+        the grid extent plus a small margin. Cells outside ``radius_km`` or
+        over DEM nodata are transparent.
 
         Parameters
         ----------
         layer : {"visible", "clearance"}, default="visible"
             ``"visible"`` draws the boolean visibility mask in two colours.
             ``"clearance"`` draws ``clearance_m`` with a diverging colour scale
-            centred on 0 m.
+            that breaks from red to blue at 0 m, limited to the 95th
+            percentile of absolute finite clearance; the colour bar says when
+            values are clipped.
         targets : geopandas.GeoDataFrame or pandas.DataFrame, optional
             Candidate towers or clinics to overlay. Sampled with
-            :meth:`sample_points` and coloured by ``visible``. Targets outside
-            the grid, or inside it but not evaluated, are drawn in grey.
+            :meth:`sample_points` and coloured by ``visible``. Targets inside
+            the grid but not evaluated, or outside the grid but within the
+            axis margin, are drawn in grey. Targets beyond the plotted axes
+            are not drawn; the legend gives their count.
         lat_col : str, default="latitude"
             Latitude column name for plain ``DataFrame`` targets.
         lon_col : str, default="longitude"
@@ -666,10 +686,16 @@ class ViewshedResult:
             )
         else:
             z = clearance
+            limit, clipped = self._clearance_color_limit()
+            colorbar_title = "Clearance (m)"
+            if clipped:
+                limit_label = f"{limit:,.0f}" if limit >= 10.0 else f"{limit:.2g}"
+                colorbar_title += f"<br>clipped at ±{limit_label} m"
             layer_style = dict(
-                colorscale="RdBu",
-                zmid=0,
-                colorbar=dict(title="Clearance (m)"),
+                colorscale=_CLEARANCE_COLORSCALE,
+                zmin=-limit,
+                zmax=limit,
+                colorbar=dict(title=colorbar_title),
                 hovertemplate=hover_xy + "Clearance %{z:.1f} m<extra></extra>",
             )
         heatmap = go.Heatmap(
@@ -685,12 +711,19 @@ class ViewshedResult:
         mode = "geometric line of sight" if freq is None else f"Fresnel at {freq:g} MHz"
         radius_km = meta.get("radius_km")
         extent = "full grid" if radius_km is None else f"radius {radius_km:g} km"
-        title = f"Viewshed: {mode}, {extent}"
+        title = f"Viewshed, {layer} layer: {mode}, {extent}"
         if stride > 1:
             title += (
                 f"<br><sup>Display stride {stride} (1 of every {stride} rows "
                 "and columns drawn); result arrays unchanged</sup>"
             )
+
+        left, bottom, right, top = self.bounds
+        x_lo, x_hi = (left - obs_x) * unit_km, (right - obs_x) * unit_km
+        y_lo, y_hi = (bottom - obs_y) * unit_km, (top - obs_y) * unit_km
+        pad = _AXIS_MARGIN * max(x_hi - x_lo, y_hi - y_lo)
+        x_range = (x_lo - pad, x_hi + pad)
+        y_range = (y_lo - pad, y_hi + pad)
 
         fig = go.Figure(
             layout=go.Layout(
@@ -699,8 +732,9 @@ class ViewshedResult:
                 xaxis_title="East of observer (km)",
                 yaxis_title="North of observer (km)",
                 legend=dict(
-                    orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1
+                    orientation="h", yanchor="top", y=-0.15, xanchor="center", x=0.5
                 ),
+                margin=dict(b=120),
             )
         )
         fig.add_trace(heatmap)
@@ -733,11 +767,38 @@ class ViewshedResult:
             sampled = self.sample_points(targets, lat_col=lat_col, lon_col=lon_col)
             if len(sampled) > 0:
                 self._add_target_traces(
-                    fig, targets, sampled, lat_col, lon_col, obs_x, obs_y, unit_km
+                    fig,
+                    targets,
+                    sampled,
+                    lat_col,
+                    lon_col,
+                    obs_x,
+                    obs_y,
+                    unit_km,
+                    x_range,
+                    y_range,
                 )
 
-        fig.update_yaxes(scaleanchor="x", scaleratio=1)
+        fig.update_xaxes(range=x_range, autorange=False, constrain="domain")
+        fig.update_yaxes(
+            range=y_range,
+            autorange=False,
+            constrain="domain",
+            scaleanchor="x",
+            scaleratio=1,
+        )
         return fig
+
+    def _clearance_color_limit(self) -> tuple[float, bool]:
+        """Return a symmetric colour limit for ``clearance_m`` and whether it clips."""
+        finite_abs = np.abs(self.clearance_m[np.isfinite(self.clearance_m)])
+        if finite_abs.size == 0:
+            return 1.0, False
+        max_abs = float(finite_abs.max())
+        limit = float(np.percentile(finite_abs, _CLEARANCE_COLOR_PERCENTILE))
+        if limit <= 0.0:
+            limit = max_abs if max_abs > 0.0 else 1.0
+        return limit, max_abs > limit
 
     def _add_target_traces(
         self,
@@ -749,10 +810,18 @@ class ViewshedResult:
         obs_x: float,
         obs_y: float,
         unit_km: float,
+        x_range: tuple[float, float],
+        y_range: tuple[float, float],
     ) -> None:
         xs, ys = self._project_targets(targets, lat_col=lat_col, lon_col=lon_col)
         x_km = (xs - obs_x) * unit_km
         y_km = (ys - obs_y) * unit_km
+        on_axes = (
+            (x_km >= x_range[0])
+            & (x_km <= x_range[1])
+            & (y_km >= y_range[0])
+            & (y_km <= y_range[1])
+        )
         visible = sampled["visible"].to_numpy(dtype=bool)
         clearance = sampled["clearance_m"].to_numpy(dtype=np.float64)
         in_bounds = sampled["in_bounds"].to_numpy(dtype=bool)
@@ -773,25 +842,28 @@ class ViewshedResult:
             hover.append(f"Target {label}<br>{status}")
 
         groups = (
-            ("Targets: visible", evaluated & visible, _VISIBLE_COLOR),
-            ("Targets: obstructed", evaluated & ~visible, _OBSTRUCTED_COLOR),
-            ("Targets: outside viewshed", ~evaluated, _NEUTRAL_COLOR),
+            ("Targets: visible", evaluated & visible, _TARGET_MARKERS["visible"]),
+            ("Targets: obstructed", evaluated & ~visible, _TARGET_MARKERS["obstructed"]),
+            ("Targets: outside viewshed", ~evaluated, _TARGET_MARKERS["outside"]),
         )
-        for name, mask, color in groups:
-            idx = np.flatnonzero(mask & np.isfinite(x_km) & np.isfinite(y_km))
-            if idx.size == 0:
+        for name, mask, (fill, outline, symbol) in groups:
+            if not mask.any():
                 continue
+            idx = np.flatnonzero(mask & on_axes)
+            n_hidden = int(np.count_nonzero(mask & ~on_axes))
+            if n_hidden:
+                name += f" ({n_hidden} not shown)"
             fig.add_trace(
                 go.Scatter(
-                    x=x_km[idx],
-                    y=y_km[idx],
+                    x=x_km[idx] if idx.size else [None],
+                    y=y_km[idx] if idx.size else [None],
                     mode="markers",
                     name=name,
                     marker=dict(
-                        color=color,
-                        size=9,
-                        symbol="circle",
-                        line=dict(color="white", width=1),
+                        color=fill,
+                        size=12,
+                        symbol=symbol,
+                        line=dict(color=outline, width=2),
                     ),
                     hovertext=[hover[i] for i in idx],
                     hoverinfo="text",
