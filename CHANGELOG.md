@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   Added `ViewshedResult.plot()`, an interactive Plotly figure of a viewshed (`visible` or `clearance_m`) with optional target points.
+
 -   **Pure-NumPy single-observer viewshed and 1-core timing benchmark (`gigaspatial/processing/elevation/viewshed.py`, `gigaspatial/processing/elevation/__init__.py`, `benchmarks/elevation_viewshed/speed.py`, `docs/api/processing.md`)**
     -   Added `ViewshedConfig` (`extra="forbid"`, `max_cells=4_500_000`), frozen `ViewshedResult` (`visible`, `clearance_m`, `transform`, `crs`, `bounds`, `metadata`, `.to_tif()`, `.to_tif_processor()`, `.sample_points()`), and `ViewshedAnalyzer` (`__init__`, `from_manager`, `analyze`, `analyze_grid`), exported lazily from `gigaspatial.processing.elevation` with zero clutter handler imports.
     -   Implemented a pure-NumPy R2 geometric radial sweep (`n_radials >= perimeter cell count`) and Fresnel-zone polar sweep (reusing public `fresnel_radius`) over a local Azimuthal Equidistant metric grid with `k`-factor Earth curvature (`"fixed"` or `"itu-r-p453"`) and optional raster, array, or callable clutter inputs.

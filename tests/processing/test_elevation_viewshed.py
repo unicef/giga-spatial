@@ -11,6 +11,8 @@ import zipfile
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+import plotly.io as pio
 from pydantic import ValidationError
 from pyproj import Transformer
 import pytest
@@ -1035,4 +1037,264 @@ def test_sample_points_accuracy_against_los_analyzer_on_hilly_dem(tmp_path):
             assert bool(row_data.visible) == oracle_vis
         else:
             assert abs(float(row_data.clearance_m) - oracle_target_clr) < 0.5
+
+
+# ---------------------------------------------------------------------------
+# ViewshedResult.plot()
+# ---------------------------------------------------------------------------
+
+
+def _ridge_viewshed(tmp_path, frequency_mhz=None):
+    """81 x 81 flat grid with a ridge east of a tower at the grid centre."""
+    lat, lon = 36.5, 30.5
+    half_cells = 40
+    transform, crs, size = _aeqd_grid(lat, lon, half_cells, 30.0)
+    dem = np.full((size, size), 100.0, dtype=np.float64)
+    dem[half_cells - 5 : half_cells + 6, half_cells + 10 : half_cells + 13] = 135.0
+    analyzer = ViewshedAnalyzer(srtm_directory=tmp_path, apply_earth_curvature=False)
+    return analyzer.analyze_grid(
+        dem=dem,
+        transform=transform,
+        crs=crs,
+        observer_lat=lat,
+        observer_lon=lon,
+        tx_height_m=15.0,
+        rx_height_m=2.0,
+        radius_km=1.2,
+        frequency_mhz=frequency_mhz,
+    )
+
+
+def _trace(fig, name):
+    matches = [t for t in fig.data if t.name == name]
+    assert len(matches) == 1, f"expected one trace named {name!r}"
+    return matches[0]
+
+
+def test_plot_visible_layer_heatmap_and_observer(tmp_path):
+    result = _ridge_viewshed(tmp_path)
+
+    fig = result.plot()
+    assert isinstance(fig, go.Figure)
+    assert fig.layout.template == pio.templates["plotly_dark"]
+
+    heatmap = _trace(fig, "Viewshed")
+    assert isinstance(heatmap, go.Heatmap)
+    z = np.asarray(heatmap.z, dtype=np.float64)
+    assert z.shape == result.visible.shape
+    # Heatmap rows run south to north; result rows run north to south.
+    expected = np.where(
+        np.isfinite(result.clearance_m), result.visible.astype(np.float64), np.nan
+    )[::-1]
+    np.testing.assert_array_equal(np.isnan(z), np.isnan(expected))
+    np.testing.assert_array_equal(z[~np.isnan(z)], expected[~np.isnan(expected)])
+    assert set(np.unique(z[~np.isnan(z)])) == {0.0, 1.0}
+    assert (heatmap.zmin, heatmap.zmax) == (0, 1)
+
+    x = np.asarray(heatmap.x, dtype=np.float64)
+    y = np.asarray(heatmap.y, dtype=np.float64)
+    assert x[40] == pytest.approx(0.0, abs=1e-9)
+    assert y[40] == pytest.approx(0.0, abs=1e-9)
+    assert x[0] == pytest.approx(-1.2) and x[-1] == pytest.approx(1.2)
+    assert np.all(np.diff(y) > 0)
+    assert fig.layout.yaxis.scaleanchor == "x"
+    assert fig.layout.yaxis.scaleratio == 1
+
+    observer = _trace(fig, "Observer")
+    assert list(observer.x) == [0.0] and list(observer.y) == [0.0]
+    hover = observer.hovertext[0]
+    assert "36.5" in hover and "30.5" in hover
+    assert "15.0 m" in hover
+
+    title = fig.layout.title.text
+    assert "visible" in title.lower() and "clearance" not in title.lower()
+    assert "geometric" in title.lower()
+    assert "1.2 km" in title
+    assert "stride" not in title.lower()
+
+    # Axes follow the grid extent (81 cells x 30 m = +/-1.215 km) plus a margin.
+    for axis in (fig.layout.xaxis, fig.layout.yaxis):
+        lo, hi = axis.range
+        assert axis.autorange is False
+        assert -1.215 - 0.1 < lo < -1.215
+        assert 1.215 < hi < 1.215 + 0.1
+    assert fig.layout.legend.y < 0
+    assert fig.layout.legend.yanchor == "top"
+
+
+def test_plot_clearance_layer_clipped_symmetric_scale_breaks_at_zero(tmp_path):
+    result = _ridge_viewshed(tmp_path, frequency_mhz=5800.0)
+    clearance_before = result.clearance_m.copy()
+
+    fig = result.plot(layer="clearance")
+    heatmap = _trace(fig, "Viewshed")
+    z = np.asarray(heatmap.z, dtype=np.float64)
+    expected = result.clearance_m.astype(np.float64)[::-1]
+    np.testing.assert_array_equal(np.isnan(z), np.isnan(expected))
+    np.testing.assert_allclose(z[~np.isnan(z)], expected[~np.isnan(expected)])
+    assert np.isnan(z).any()
+    assert (z[~np.isnan(z)] < 0).any() and (z[~np.isnan(z)] > 0).any()
+
+    finite_abs = np.abs(result.clearance_m[np.isfinite(result.clearance_m)])
+    limit = float(np.percentile(finite_abs, 95))
+    assert heatmap.zmin == pytest.approx(-limit)
+    assert heatmap.zmax == pytest.approx(limit)
+    assert float(finite_abs.max()) > limit
+    assert "clipped" in heatmap.colorbar.title.text
+    at_zero = [c[1] for c in heatmap.colorscale if c[0] == 0.5]
+    assert len(at_zero) == 2 and at_zero[0] != at_zero[1]
+    np.testing.assert_array_equal(result.clearance_m, clearance_before)
+
+    title = fig.layout.title.text
+    assert "clearance" in title.lower() and "visible" not in title.lower()
+    assert "Fresnel" in title and "5800 MHz" in title
+    assert "1.2 km" in title
+
+
+def test_plot_clearance_scale_not_marked_clipped_when_range_fits(tmp_path):
+    result = _ridge_viewshed(tmp_path)
+    clearance = np.where(np.isfinite(result.clearance_m), 5.0, np.nan).astype(
+        np.float32
+    )
+    flat = ViewshedResult(
+        visible=result.visible,
+        clearance_m=clearance,
+        transform=result.transform,
+        crs=result.crs,
+        bounds=result.bounds,
+        metadata=result.metadata,
+    )
+    heatmap = _trace(flat.plot(layer="clearance"), "Viewshed")
+    assert (heatmap.zmin, heatmap.zmax) == (pytest.approx(-5.0), pytest.approx(5.0))
+    assert "clipped" not in heatmap.colorbar.title.text
+
+
+def test_plot_targets_follow_sample_points(tmp_path, monkeypatch):
+    result = _ridge_viewshed(tmp_path)
+    to_wgs = Transformer.from_crs(result.crs, CRS.from_epsg(4326), always_xy=True)
+    points = []
+    for x_m in (-600.0, 660.0, 5000.0):
+        t_lon, t_lat = to_wgs.transform(x_m, 0.0)
+        points.append(Point(t_lon, t_lat))
+    clinics = gpd.GeoDataFrame(
+        {"clinic_id": ["clinic_west", "clinic_east", "clinic_far"]},
+        geometry=points,
+        crs="EPSG:4326",
+    )
+
+    calls = []
+    original = ViewshedResult.sample_points
+
+    def spy(self, *args, **kwargs):
+        out = original(self, *args, **kwargs)
+        calls.append(out)
+        return out
+
+    monkeypatch.setattr(ViewshedResult, "sample_points", spy)
+    fig = result.plot(targets=clinics)
+    assert len(calls) == 1
+    sampled = calls[0]
+    assert list(sampled["visible"]) == [True, False, False]
+    assert list(sampled["in_bounds"]) == [True, True, False]
+
+    visible = _trace(fig, "Targets: visible")
+    obstructed = _trace(fig, "Targets: obstructed")
+    # clinic_far is 5 km east, beyond the +/-1.2 km axes: counted, not drawn.
+    outside = _trace(fig, "Targets: outside viewshed (1 not shown)")
+    assert [v for v in outside.x if v is not None] == []
+
+    assert list(visible.x) == pytest.approx([-0.6], abs=1e-6)
+    assert list(obstructed.x) == pytest.approx([0.66], abs=1e-6)
+    assert f"{sampled.loc[0, 'clearance_m']:.2f} m" in visible.hovertext[0]
+    assert f"{sampled.loc[1, 'clearance_m']:.2f} m" in obstructed.hovertext[0]
+    assert fig.layout.xaxis.range[1] < 1.5
+
+    heatmap_colors = {c[1].lower() for c in _trace(fig, "Viewshed").colorscale}
+    groups = (visible, obstructed, outside)
+    fills = [t.marker.color.lower() for t in groups]
+    symbols = [t.marker.symbol for t in groups]
+    assert len(set(fills)) == 3 and len(set(symbols)) == 3
+    assert not set(fills) & heatmap_colors
+    for t in groups:
+        assert t.marker.line.width >= 2
+        assert t.marker.line.color.lower() not in heatmap_colors
+
+    # Plain DataFrame targets with custom column names go through the same path.
+    clinics_df = pd.DataFrame(
+        {
+            "y": [p.y for p in points[:2]],
+            "x": [p.x for p in points[:2]],
+        }
+    )
+    fig_df = result.plot(targets=clinics_df, lat_col="y", lon_col="x")
+    assert len(calls) == 2
+    assert list(_trace(fig_df, "Targets: visible").x) == pytest.approx([-0.6], abs=1e-6)
+    assert not [t for t in fig_df.data if t.name.startswith("Targets: outside")]
+
+
+def test_plot_unevaluated_target_inside_grid_is_grey(tmp_path):
+    result = _ridge_viewshed(tmp_path)
+    to_wgs = Transformer.from_crs(result.crs, CRS.from_epsg(4326), always_xy=True)
+    # (1.1, 1.1) km is inside the +/-1.215 km grid but 1.56 km from the tower,
+    # beyond radius_km=1.2, so its clearance is NaN.
+    c_lon, c_lat = to_wgs.transform(1100.0, 1100.0)
+    clinics = pd.DataFrame({"latitude": [c_lat], "longitude": [c_lon]})
+    sampled = result.sample_points(clinics)
+    assert bool(sampled.loc[0, "in_bounds"]) is True
+    assert math.isnan(float(sampled.loc[0, "clearance_m"]))
+
+    fig = result.plot(targets=clinics)
+    outside = _trace(fig, "Targets: outside viewshed")
+    assert list(outside.x) == pytest.approx([1.1], abs=1e-6)
+    assert list(outside.y) == pytest.approx([1.1], abs=1e-6)
+    assert "not evaluated" in outside.hovertext[0]
+    assert "out of bounds" not in outside.hovertext[0]
+    rgb = [int(outside.marker.color[i : i + 2], 16) for i in (1, 3, 5)]
+    assert max(rgb) - min(rgb) <= 8, "neutral marker should be grey"
+    assert not [t for t in fig.data if t.name in ("Targets: visible", "Targets: obstructed")]
+
+
+def test_plot_decimates_for_display_only(tmp_path):
+    result = _ridge_viewshed(tmp_path)
+    visible_before = result.visible.copy()
+    clearance_before = result.clearance_m.copy()
+    visible_id = id(result.visible)
+    clearance_id = id(result.clearance_m)
+    assert result.visible.size == 81 * 81
+
+    for layer in ("visible", "clearance"):
+        fig = result.plot(layer=layer, max_pixels=1_000)
+        z = np.asarray(_trace(fig, "Viewshed").z, dtype=np.float64)
+        assert z.shape == (27, 27)
+        assert z.size <= 1_000
+        x = np.asarray(_trace(fig, "Viewshed").x, dtype=np.float64)
+        assert x[1] - x[0] == pytest.approx(3 * 0.03)
+        assert "stride 3" in fig.layout.title.text
+
+    assert id(result.visible) == visible_id
+    assert id(result.clearance_m) == clearance_id
+    np.testing.assert_array_equal(result.visible, visible_before)
+    np.testing.assert_array_equal(result.clearance_m, clearance_before)
+    assert result.visible.shape == (81, 81)
+
+    fig_exact = result.plot(max_pixels=81 * 81)
+    assert np.asarray(_trace(fig_exact, "Viewshed").z).shape == (81, 81)
+    assert "stride" not in fig_exact.layout.title.text.lower()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"layer": "both"},
+        {"layer": "elevation"},
+        {"max_pixels": 0},
+        {"max_pixels": -5},
+        {"max_pixels": True},
+        {"max_pixels": 10.5},
+    ],
+)
+def test_plot_rejects_invalid_arguments(tmp_path, kwargs):
+    result = _ridge_viewshed(tmp_path)
+    with pytest.raises(ValueError):
+        result.plot(**kwargs)
 
