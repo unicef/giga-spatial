@@ -126,6 +126,13 @@ viewshed.to_tif("tower_viewshed.tif")
 tif_processor = viewshed.to_tif_processor(layer="both")
 ```
 
+To look at the result, call `plot()`. It returns a Plotly figure with east and north offsets in km from the tower, and draws each clinic coloured by its `sample_points` visibility. Pass `layer="clearance"` to see clearance in meters instead. Grids above `max_pixels` (default `1_000_000`) are drawn with a stride, which the title states; the result arrays are not changed.
+
+```python
+fig = viewshed.plot(targets=clinics)
+fig.show()
+```
+
 ::: gigaspatial.processing.elevation.viewshed.ViewshedAnalyzer
     options:
       show_source: false
@@ -146,6 +153,7 @@ tif_processor = viewshed.to_tif_processor(layer="both")
         - to_tif
         - to_tif_processor
         - sample_points
+        - plot
 
 ::: gigaspatial.processing.elevation.srtm_manager.SRTMManager
     options:
