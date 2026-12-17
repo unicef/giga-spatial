@@ -15,6 +15,7 @@ import re
 
 from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.config import config
+from gigaspatial.processing.geodesy import EARTH_RADIUS_M, haversine
 
 LOGGER = config.get_logger("GigaSpatialProcessing")
 
@@ -568,27 +569,27 @@ def map_points_within_polygons(base_points_gdf, polygon_gdf):
     return result
 
 
-def calculate_distance(lat1, lon1, lat2, lon2, R=6371e3):
+def calculate_distance(lat1, lon1, lat2, lon2, R=EARTH_RADIUS_M):
     """
-    Calculate the Haversine distance between two points.
+    Calculate the great-circle distance between points on a spherical Earth.
+
+    Inputs are decimal degrees, as scalars or arrays. Pandas Series pair up by
+    position, not by index. The haversine term is clamped to 1, so points on
+    opposite sides of the Earth return half the circumference.
 
     Args:
         lat1: Latitude of point 1.
         lon1: Longitude of point 1.
         lat2: Latitude of point 2.
         lon2: Longitude of point 2.
-        R: Earth radius in meters.
+        R: Earth radius in meters. Defaults to 6,371,009 m, the radius osmnx
+            uses for road lengths, so distances match spatial network lengths.
+            Pass 6_371_000.0 for the values earlier releases returned.
 
     Returns:
         Distance in meters.
     """
-    lat1, lon1, lat2, lon2 = np.radians([lat1, lon1, lat2, lon2])
-    dlat = lat2 - lat1
-    dlon = lon2 - lon1
-    a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
-    c = 2 * np.arcsin(np.sqrt(a))
-    distance = R * c
-    return distance
+    return haversine(lat1, lon1, lat2, lon2, earth_radius_m=R)
 
 
 def aggregate_points_to_zones(

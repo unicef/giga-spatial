@@ -91,6 +91,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+-   **`calculate_distance` Earth radius and clamp (`gigaspatial/processing/geo.py`)**
+    -   Changed the default `R` of `calculate_distance` to 6,371,009 m (was 6,371,000 m), the radius osmnx uses for road lengths, so great-circle distances and spatial network lengths use the same Earth. Distances grow by about 0.14 m per 100 km. Pass `R=6_371_000.0` to get the old values. The name, arguments and import paths are unchanged.
+    -   Clamped the haversine term to 1 before the square root, so rounding near opposite sides of the Earth cannot produce NaN. We found no float64 input that produced NaN before; this is a guard, and those points return half the circumference as before.
+
 -   **Strict `LOSAnalyzerConfig` validation (`gigaspatial/processing/elevation/los_analyzer.py`)**
     -   **Breaking change:** configured `LOSAnalyzerConfig` with Pydantic `extra="forbid"` so unknown keyword arguments raise a validation error instead of silently falling back to default Earth curvature settings, and explicitly rejected the erroneous legacy docstring key `effective_earth_factor` with a clear error pointing to `k_factor_median`.
 

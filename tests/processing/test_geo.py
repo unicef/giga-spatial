@@ -1,8 +1,13 @@
+import math
+
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import pytest
 from shapely.geometry import Point, Polygon
 
+import gigaspatial
+import gigaspatial.processing
 from gigaspatial.processing import geo as geo_module
 from gigaspatial.processing.geo import (
     add_area_in_meters,
@@ -10,9 +15,11 @@ from gigaspatial.processing.geo import (
     aggregate_polygons_to_zones,
     annotate_with_admin_regions,
     buffer_geodataframe,
+    calculate_distance,
     estimate_utm_crs_with_fallback,
     map_points_within_polygons,
 )
+from gigaspatial.processing.geodesy import EARTH_RADIUS_M, haversine
 
 
 def _make_zones() -> gpd.GeoDataFrame:
@@ -634,6 +641,60 @@ def test_estimate_utm_crs_with_fallback_preserves_custom_fallback_crs(monkeypatc
     )
 
     assert estimate_utm_crs_with_fallback(oslo, fallback_crs="EPSG:32632") == "EPSG:32632"
+
+
+_LATS1 = np.array([-1.95, 59.91, 0.0, -33.9])
+_LONS1 = np.array([30.06, 10.75, 0.0, 18.42])
+_LATS2 = np.array([-1.94, 60.39, 0.0, 51.5])
+_LONS2 = np.array([30.20, 5.32, 1.0, -0.12])
+
+
+def _old_calculate_distance(lat1, lon1, lat2, lon2):
+    y1, y2 = math.radians(lat1), math.radians(lat2)
+    dy, dx = y2 - y1, math.radians(lon2 - lon1)
+    a = math.sin(dy / 2) ** 2 + math.cos(y1) * math.cos(y2) * math.sin(dx / 2) ** 2
+    return 2 * math.asin(math.sqrt(a)) * 6_371_000.0
+
+
+def test_calculate_distance_is_one_function_on_every_import_path():
+    assert gigaspatial.calculate_distance is calculate_distance
+    assert gigaspatial.processing.calculate_distance is calculate_distance
+
+
+def test_calculate_distance_default_matches_shared_haversine():
+    expected = haversine(_LATS1, _LONS1, _LATS2, _LONS2)
+    np.testing.assert_array_equal(calculate_distance(_LATS1, _LONS1, _LATS2, _LONS2), expected)
+    assert calculate_distance(0.0, 0.0, 1.0, 0.0) == pytest.approx(math.pi / 180 * EARTH_RADIUS_M)
+
+
+def test_calculate_distance_old_radius_reproduces_old_values():
+    old = [_old_calculate_distance(*args) for args in zip(_LATS1, _LONS1, _LATS2, _LONS2)]
+    assert calculate_distance(_LATS1, _LONS1, _LATS2, _LONS2, R=6_371_000.0) == pytest.approx(
+        old, rel=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        (10.0, 20.0, -10.0, -160.0),
+        # Unclamped, the haversine term rounds to 1 + 1 ulp for this pair.
+        (-11.126490091357503, -107.72179536040444, 11.126490091357503, 72.27820463959556),
+    ],
+)
+def test_calculate_distance_near_antipodes_is_half_the_circumference(points):
+    distance = calculate_distance(*points)
+    assert np.isfinite(distance)
+    assert distance == pytest.approx(math.pi * EARTH_RADIUS_M)
+
+
+def test_calculate_distance_pairs_series_by_position_not_index():
+    lat1 = pd.Series([0.0, 0.0], index=[10, 20])
+    lon1 = pd.Series([0.0, 0.0], index=[10, 20])
+    lat2 = pd.Series([1.0, 2.0], index=[20, 30])
+    lon2 = pd.Series([0.0, 0.0], index=[20, 30])
+    distances = calculate_distance(lat1, lon1, lat2, lon2)
+    assert distances == pytest.approx(np.array([1.0, 2.0]) * math.pi / 180 * EARTH_RADIUS_M)
 
 
 
