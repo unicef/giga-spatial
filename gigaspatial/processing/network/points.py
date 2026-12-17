@@ -10,7 +10,7 @@ from pyproj import CRS
 from scipy.spatial import cKDTree
 
 from gigaspatial.processing.geo import convert_to_geodataframe, detect_coordinate_columns
-from gigaspatial.processing.network.geodesy import WGS84, haversine, meters_to_chord, unit_vectors
+from gigaspatial.processing.geodesy import WGS84, haversine, meters_to_chord, unit_vectors
 
 RESERVED_NODE_COLUMNS = ("x", "y", "kind")
 RESERVED_POINT_SET_COLUMNS = (*RESERVED_NODE_COLUMNS, "bipartite")

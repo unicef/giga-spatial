@@ -12,9 +12,10 @@ from pyproj import CRS
 from scipy.spatial import cKDTree
 
 from gigaspatial.processing.geo import detect_coordinate_columns
+from gigaspatial.processing.geodesy import WGS84, haversine, meters_to_chord, unit_vectors
 from gigaspatial.processing.rf._validation import validate_non_negative_scalar
 
-WGS84_CRS: str = "EPSG:4326"
+WGS84_CRS: str = WGS84
 EARTH_RADIUS_KM: float = 6371.0
 
 REQUIRED_PAIR_COLUMNS: Tuple[str, ...] = (
@@ -165,30 +166,8 @@ def haversine_km(
     lat2: np.ndarray,
     lon2: np.ndarray,
 ) -> np.ndarray:
-    """Great-circle distance in kilometers between decimal-degree coordinate arrays."""
-    y1 = np.deg2rad(lat1)
-    y2 = np.deg2rad(lat2)
-    dy = y2 - y1
-    dx = np.deg2rad(lon2) - np.deg2rad(lon1)
-    h = np.sin(dy / 2.0) ** 2 + np.cos(y1) * np.cos(y2) * np.sin(dx / 2.0) ** 2
-    return 2.0 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(h, 0.0, 1.0)))
-
-
-def unit_vectors(lat_deg: np.ndarray, lon_deg: np.ndarray) -> np.ndarray:
-    """Convert decimal-degree coordinates to unit-sphere 3D Cartesian vectors."""
-    lat_rad = np.deg2rad(lat_deg)
-    lon_rad = np.deg2rad(lon_deg)
-    cos_lat = np.cos(lat_rad)
-    return np.column_stack(
-        (cos_lat * np.cos(lon_rad), cos_lat * np.sin(lon_rad), np.sin(lat_rad))
-    )
-
-
-def km_to_chord(distance_km: float) -> float:
-    """Unit-sphere chord length corresponding to a great-circle distance in km."""
-    if distance_km >= np.pi * EARTH_RADIUS_KM:
-        return 2.0
-    return float(2.0 * np.sin(distance_km / (2.0 * EARTH_RADIUS_KM)))
+    """Great-circle distance in kilometers on the 6,371 km ITU-R sphere."""
+    return haversine(lat1, lon1, lat2, lon2, earth_radius_m=6_371_000.0) / 1000.0
 
 
 def extract_point_set(
@@ -261,7 +240,7 @@ def discover_candidate_pairs(
 
     tree = cKDTree(unit_vectors(targets.lat, targets.lon))
     origin_xyz = unit_vectors(origins.lat, origins.lon)
-    chord = km_to_chord(max_distance_km)
+    chord = float(meters_to_chord(max_distance_km * 1000.0, earth_radius_m=6_371_000.0))
     full_sphere = max_distance_km >= np.pi * EARTH_RADIUS_KM
     query_radius = np.inf if full_sphere else chord * (1.0 + 1e-12) + 1e-15
 

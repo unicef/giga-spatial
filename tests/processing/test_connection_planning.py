@@ -10,8 +10,8 @@ from networkx.algorithms.approximation import steiner_tree
 from packaging.version import Version
 from scipy.sparse.csgraph import dijkstra
 
+from gigaspatial.processing.geodesy import haversine, line_lengths
 from gigaspatial.processing.network import ConnectionPlan, ConnectionPlanner, SpatialNetwork
-from gigaspatial.processing.network.geodesy import haversine, line_lengths
 from gigaspatial.processing.network.planning import BRIDGES_PER_COMPONENT, _bridge_candidates, _pair_weights, _Tree
 
 

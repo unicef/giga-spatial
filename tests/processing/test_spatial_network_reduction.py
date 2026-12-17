@@ -9,8 +9,8 @@ from networkx.algorithms.approximation import steiner_tree
 from packaging.version import Version
 from shapely.geometry import LineString
 
+from gigaspatial.processing.geodesy import line_lengths
 from gigaspatial.processing.network import SpatialNetwork
-from gigaspatial.processing.network.geodesy import line_lengths
 
 DATA = Path(__file__).resolve().parents[1] / "data" / "spatial_network"
 RAW = DATA / "kigali_raw"

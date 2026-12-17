@@ -13,16 +13,16 @@ import pandas as pd
 import shapely
 from pyproj import Transformer
 
+from gigaspatial.processing.geodesy import (
+    WGS84,
+    haversine,
+    line_lengths,
+)
 from gigaspatial.processing.network._arrays import as_positions, repeated_rows
 from gigaspatial.processing.network.algorithms import AlgorithmsMixin
 from gigaspatial.processing.network.editing import EditingMixin, _concat_tables
 from gigaspatial.processing.network.insertion import InsertionMixin
 from gigaspatial.processing.network.reduction import ReductionMixin
-from gigaspatial.processing.network.geodesy import (
-    WGS84,
-    haversine,
-    line_lengths,
-)
 from gigaspatial.processing.network.kinds import EDGE_KINDS, NODE_KINDS, as_kinds
 from gigaspatial.processing.network.points import (
     RESERVED_NODE_COLUMNS,

@@ -96,6 +96,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   **Spatial network searches beyond half the Earth's circumference (`gigaspatial/processing/geodesy.py`)**
+    -   Fixed `meters_to_chord` for distances of half the Earth's circumference (about 20,015 km) or more. The chord shrank back towards zero, or was NaN for `np.inf`, so `SpatialNetwork.from_points`, `SpatialNetwork.from_point_sets` and `SpatialNetwork.connect_points` with `connect="distance"` and a larger `max_distance` dropped the farthest targets. These distances, including `np.inf`, now give a chord of 2.0, so every target is found.
+
 -   **GHSL `GHS_BUILT_H` download folder (`gigaspatial/handlers/ghsl.py`)**
     -   Mapped `GHS_BUILT_H_ANBH` and `GHS_BUILT_H_AGBH` to JRC's shared `GHS_BUILT_H_GLOBE_<release>` parent directory instead of `<product>_GLOBE_<release>`, fixing HTTP 404 errors when fetching live building-height tiles.
 

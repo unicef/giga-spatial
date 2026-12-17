@@ -8,15 +8,15 @@ import pytest
 from pyproj import Transformer
 from shapely.geometry import LineString, Point, Polygon
 
-from gigaspatial.processing.network import SpatialNetwork
-from gigaspatial.processing.network.core import EDGE_KINDS, NODE_KINDS
-from gigaspatial.processing.network.geodesy import (
+from gigaspatial.processing.geodesy import (
     EARTH_RADIUS_M,
     chord_to_meters,
     haversine,
     line_lengths,
     meters_to_chord,
 )
+from gigaspatial.processing.network import SpatialNetwork
+from gigaspatial.processing.network.core import EDGE_KINDS, NODE_KINDS
 
 UTM_35S = "EPSG:32735"
 

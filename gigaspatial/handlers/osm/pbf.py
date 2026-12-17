@@ -28,9 +28,9 @@ import shapely
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.core.io.local_data_store import LocalDataStore
+from gigaspatial.processing.geodesy import haversine
 from gigaspatial.processing.network import SpatialNetwork
 from gigaspatial.processing.network.attributes import normalize_attributes
-from gigaspatial.processing.network.geodesy import haversine
 
 # osmnx 2.0.6 settings.useful_tags_way and useful_tags_node.
 USEFUL_TAGS_WAY = (
