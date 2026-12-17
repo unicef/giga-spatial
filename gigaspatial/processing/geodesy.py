@@ -4,9 +4,12 @@ Lengths default to the 6,371,009 m radius osmnx uses for road lengths. ITU-R
 code and the distances that feed it pass ``earth_radius_m=6_371_000.0``.
 """
 
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 import shapely
+from scipy.spatial import cKDTree
 
 EARTH_RADIUS_M = 6_371_009.0
 WGS84 = "EPSG:4326"
@@ -65,3 +68,64 @@ def meters_to_chord(meters, *, earth_radius_m: float = EARTH_RADIUS_M) -> np.nda
     """
     angle = np.asarray(meters, dtype=np.float64) / (2.0 * earth_radius_m)
     return 2.0 * np.sin(np.minimum(angle, np.pi / 2.0))
+
+
+def _finite_coordinates(lat, lon, label: str):
+    lat = np.asarray(lat, dtype=np.float64).reshape(-1)
+    lon = np.asarray(lon, dtype=np.float64).reshape(-1)
+    if lat.shape != lon.shape:
+        raise ValueError(
+            f"{label} latitude and longitude have different lengths ({lat.size} and {lon.size})"
+        )
+    bad = int((~(np.isfinite(lat) & np.isfinite(lon))).sum())
+    if bad:
+        raise ValueError(
+            f"{bad} of {lat.size} {label} rows have a non-finite latitude or longitude"
+        )
+    return lat, lon
+
+
+class GreatCircleIndex:
+    """Nearest points by great-circle distance, from a KD-tree on unit vectors.
+
+    Chord length rises with great-circle distance, so the nearest point by
+    chord is the nearest point on the sphere, near the poles and across the
+    antimeridian too. Coordinates are in decimal degrees.
+    """
+
+    def __init__(self, lat, lon, *, earth_radius_m: float = EARTH_RADIUS_M):
+        lat, lon = _finite_coordinates(lat, lon, "indexed")
+        self.earth_radius_m = earth_radius_m
+        self._size = lat.size
+        self._tree = cKDTree(unit_vectors(lat, lon)) if self._size else None
+
+    def query(self, lat, lon, k: int = 1, max_distance_m: Optional[float] = None):
+        """Distances in meters and indices of the ``k`` nearest indexed points, nearest first.
+
+        With ``k == 1`` both arrays have shape ``(n,)``; otherwise
+        ``(n, min(k, m))`` for ``n`` queries and ``m`` indexed points. A
+        neighbour farther than ``max_distance_m``, or missing because the index
+        is empty, has distance ``inf`` and index ``-1``.
+        """
+        if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or k < 1:
+            raise ValueError(f"k must be a positive integer, got {k!r}")
+        lat, lon = _finite_coordinates(lat, lon, "query")
+        width = min(int(k), self._size)
+        if width == 0:
+            distances = np.full((lat.size, 1), np.inf)
+            indices = np.full((lat.size, 1), -1, dtype=np.intp)
+        else:
+            bound = np.inf
+            if max_distance_m is not None:
+                chord = meters_to_chord(max_distance_m, earth_radius_m=self.earth_radius_m)
+                bound = np.nextafter(chord, np.inf)
+            chords, indices = self._tree.query(
+                unit_vectors(lat, lon), k=list(range(1, width + 1)), distance_upper_bound=bound
+            )
+            missing = indices == self._size
+            distances = chord_to_meters(chords, earth_radius_m=self.earth_radius_m)
+            distances[missing] = np.inf
+            indices = np.where(missing, -1, indices).astype(np.intp)
+        if k == 1:
+            return distances[:, 0], indices[:, 0]
+        return distances[:, :width], indices[:, :width]

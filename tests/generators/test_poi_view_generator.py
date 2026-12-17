@@ -1257,3 +1257,37 @@ def test_poi_google_and_ms_buildings_non_empty_and_overwrite_contract(tmp_path):
 
 
 
+
+
+def test_map_nearest_points_uses_great_circle_distance(tmp_path, great_circle_case):
+    from gigaspatial.processing.geodesy import haversine
+
+    case = great_circle_case
+    gen = PoiViewGenerator(
+        pd.DataFrame(
+            {"poi_id": ["arctic", "fiji"], "latitude": case.query_lat, "longitude": case.query_lon}
+        ),
+        data_store=LocalDataStore(base_path=tmp_path),
+    )
+    targets = pd.DataFrame(
+        {"tid": case.target_ids, "latitude": case.target_lat, "longitude": case.target_lon},
+        index=[10, 20, 30, 40],
+    )
+    view = gen.map_nearest_points(targets, id_column="tid").set_index("poi_id")
+
+    assert view.loc[["arctic", "fiji"], "nearest_id"].tolist() == case.nearest
+    nearest = targets.set_index("tid").loc[case.nearest]
+    expected = haversine(case.query_lat, case.query_lon, nearest.latitude, nearest.longitude)
+    np.testing.assert_allclose(
+        view.loc[["arctic", "fiji"], "nearest_distance"], expected, rtol=0, atol=1e-6
+    )
+
+    by_index = gen.map_nearest_points(targets, output_prefix="idx").set_index("poi_id")
+    assert by_index.loc[["arctic", "fiji"], "idx_id"].tolist() == [20, 40]
+
+
+def test_map_nearest_points_rejects_non_finite_target_coordinates(tmp_path):
+    gen = _make_pois(tmp_path)
+    targets = pd.DataFrame({"latitude": [0.0, np.nan, 1.0], "longitude": [0.0, 0.0, np.inf]})
+    with pytest.raises(ValueError, match="2 of 3"):
+        gen.map_nearest_points(targets)

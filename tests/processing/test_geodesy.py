@@ -9,6 +9,7 @@ from shapely.geometry import LineString
 from gigaspatial.processing.geodesy import (
     EARTH_RADIUS_M,
     WGS84,
+    GreatCircleIndex,
     chord_to_meters,
     haversine,
     line_lengths,
@@ -89,3 +90,124 @@ def test_cross_set_links_beyond_half_the_circumference_finds_every_target():
     )
     assert rows.tolist() == [0, 0, 0, 0]
     assert sorted(targets.tolist()) == [0, 1, 2, 3]
+
+
+def _ids(case, indices):
+    return [case.target_ids[i] for i in np.atleast_1d(indices)]
+
+
+def test_great_circle_index_k1_finds_the_nearest_target_on_the_sphere(great_circle_case):
+    case = great_circle_case
+    index = GreatCircleIndex(case.target_lat, case.target_lon)
+    distances, indices = index.query(case.query_lat, case.query_lon)
+    assert distances.shape == indices.shape == (2,)
+    assert _ids(case, indices) == case.nearest
+    expected = haversine(
+        case.query_lat, case.query_lon, case.target_lat[indices], case.target_lon[indices]
+    )
+    np.testing.assert_allclose(distances, expected, rtol=0, atol=1e-6)
+
+
+def test_great_circle_index_k_above_one_returns_rows_nearest_first(great_circle_case):
+    case = great_circle_case
+    index = GreatCircleIndex(case.target_lat, case.target_lon)
+    distances, indices = index.query(case.query_lat, case.query_lon, k=2)
+    assert distances.shape == indices.shape == (2, 2)
+    assert [_ids(case, row) for row in indices] == [list(o[:2]) for o in case.nearest_first]
+    assert (np.diff(distances, axis=1) > 0).all()
+
+
+@pytest.mark.parametrize("k", [4, 10])
+def test_great_circle_index_k_above_m_returns_every_target(great_circle_case, k):
+    case = great_circle_case
+    index = GreatCircleIndex(case.target_lat, case.target_lon)
+    distances, indices = index.query(case.query_lat, case.query_lon, k=k)
+    assert distances.shape == indices.shape == (2, 4)
+    assert [_ids(case, row) for row in indices] == [list(o) for o in case.nearest_first]
+
+
+def test_great_circle_index_single_target_with_k_above_one_stays_2d():
+    distances, indices = GreatCircleIndex([0.0], [0.0]).query([0.0, 1.0], [0.0, 0.0], k=3)
+    assert distances.shape == indices.shape == (2, 1)
+    assert indices.tolist() == [[0], [0]]
+
+
+def test_great_circle_index_max_distance_marks_missing_neighbours(great_circle_case):
+    case = great_circle_case
+    index = GreatCircleIndex(case.target_lat, case.target_lon)
+    distances, indices = index.query(case.query_lat, case.query_lon, max_distance_m=40_000.0)
+    assert indices.tolist() == [-1, case.target_ids.index("across")]
+    assert distances[0] == np.inf
+    assert np.isfinite(distances[1])
+
+    distances, indices = index.query(case.query_lat, case.query_lon, k=3, max_distance_m=50_000.0)
+    assert _ids(case, indices[0][:1]) == ["east"]
+    assert indices[0][1:].tolist() == [-1, -1]
+    assert _ids(case, indices[1][:2]) == ["across", "same_side"]
+    assert indices[1][2] == -1
+    assert (distances[indices == -1] == np.inf).all()
+
+
+def test_great_circle_index_max_distance_includes_a_neighbour_at_the_limit():
+    index = GreatCircleIndex([0.0], [0.0])
+    _, indices = index.query([0.0], [180.0], max_distance_m=math.pi * EARTH_RADIUS_M)
+    assert indices.tolist() == [0]
+
+
+def test_great_circle_index_empty_index():
+    index = GreatCircleIndex([], [])
+    distances, indices = index.query([0.0, 1.0], [0.0, 1.0])
+    assert distances.tolist() == [np.inf, np.inf]
+    assert indices.tolist() == [-1, -1]
+
+    distances, indices = index.query([0.0, 1.0], [0.0, 1.0], k=3)
+    assert distances.shape == indices.shape == (2, 0)
+
+
+def test_great_circle_index_empty_query():
+    index = GreatCircleIndex([0.0], [0.0])
+    distances, indices = index.query([], [])
+    assert distances.shape == indices.shape == (0,)
+    distances, indices = index.query([], [], k=2)
+    assert distances.shape == indices.shape == (0, 1)
+
+
+@pytest.mark.parametrize("k", [True, False, 0, -1, 1.0, 2.5, "1", None])
+def test_great_circle_index_rejects_bad_k(k):
+    with pytest.raises(ValueError, match="k"):
+        GreatCircleIndex([0.0], [0.0]).query([0.0], [0.0], k=k)
+
+
+def test_great_circle_index_accepts_numpy_integer_k():
+    _, indices = GreatCircleIndex([0.0, 1.0], [0.0, 0.0]).query([0.0], [0.0], k=np.int64(2))
+    assert indices.tolist() == [[0, 1]]
+
+
+def test_great_circle_index_earth_radius_override():
+    index = GreatCircleIndex([1.0], [0.0], earth_radius_m=ITU_RADIUS_M)
+    distances, _ = index.query([0.0], [0.0])
+    assert distances[0] == pytest.approx(math.pi / 180 * ITU_RADIUS_M, rel=1e-12)
+
+    _, indices = index.query([0.0], [0.0], max_distance_m=math.pi / 180 * ITU_RADIUS_M - 1.0)
+    assert indices.tolist() == [-1]
+
+
+@pytest.mark.parametrize(
+    "lat, lon, rows",
+    [
+        ([np.nan, 0.0, 1.0], [0.0, 0.0, 0.0], 1),
+        ([0.0, 0.0, 1.0], [0.0, np.inf, -np.inf], 2),
+        ([None, np.nan, 1.0], [0.0, np.nan, np.nan], 3),
+    ],
+)
+def test_great_circle_index_rejects_non_finite_targets(lat, lon, rows):
+    with pytest.raises(ValueError, match=f"{rows} of 3"):
+        GreatCircleIndex(lat, lon)
+
+
+def test_great_circle_index_rejects_non_finite_queries():
+    index = GreatCircleIndex([0.0], [0.0])
+    with pytest.raises(ValueError, match="2 of 3"):
+        index.query([0.0, np.nan, 1.0], [0.0, 0.0, np.inf])
+    with pytest.raises(ValueError, match="1 of 1"):
+        GreatCircleIndex([], []).query([np.nan], [0.0])

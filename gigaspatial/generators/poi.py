@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, List, Literal, Optional, Tuple, Union
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-from scipy.spatial import cKDTree
 
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
@@ -15,11 +14,11 @@ from gigaspatial.handlers.google_open_buildings import GoogleOpenBuildingsHandle
 from gigaspatial.handlers.microsoft_global_buildings import MSBuildingsHandler
 from gigaspatial.processing.buildings_engine import GoogleMSBuildingsEngine
 from gigaspatial.processing.geo import (
-    calculate_distance,
     convert_to_geodataframe,
     detect_coordinate_columns,
     get_centroids,
 )
+from gigaspatial.processing.geodesy import GreatCircleIndex
 from gigaspatial.processing.tif_processor import TifProcessor
 
 if TYPE_CHECKING:
@@ -208,6 +207,9 @@ class PoiViewGenerator(BaseViewGenerator):
     ) -> pd.DataFrame:
         """Enrich POIs with IDs and distances to their nearest neighbors and update ``self.view``.
 
+        The nearest target is the one with the smallest great-circle distance,
+        and the distance is in meters.
+
         Args:
             points_df: DataFrame containing the target points to search.
             id_column: Name of the column containing target point IDs.
@@ -223,6 +225,9 @@ class PoiViewGenerator(BaseViewGenerator):
 
         Returns:
             The updated POI view DataFrame.
+
+        Raises:
+            ValueError: If a target or a POI has a non-finite latitude or longitude.
         """
         id_out = f"{output_prefix}_id"
         dist_out = f"{output_prefix}_distance"
@@ -271,16 +276,9 @@ class PoiViewGenerator(BaseViewGenerator):
             )
 
         self.logger.info("Calculating nearest points for each POI")
-        tree = cKDTree(points_df[[lat_column, lon_column]])
+        index = GreatCircleIndex(points_df[lat_column], points_df[lon_column])
         points_df_poi = self.points_gdf
-        _, idx = tree.query(points_df_poi[["latitude", "longitude"]], k=1)
-        df_nearest = points_df.iloc[idx]
-        dist = calculate_distance(
-            lat1=points_df_poi.latitude,
-            lon1=points_df_poi.longitude,
-            lat2=df_nearest[lat_column],
-            lon2=df_nearest[lon_column],
-        )
+        dist, idx = index.query(points_df_poi["latitude"], points_df_poi["longitude"])
         if id_column is not None:
             nearest_ids = points_df.iloc[idx][id_column].values
         else:

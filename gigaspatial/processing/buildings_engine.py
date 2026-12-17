@@ -17,7 +17,8 @@ import shapely
 from pyproj import CRS
 
 from gigaspatial.config import config
-from gigaspatial.processing.geo import buffer_geodataframe, calculate_distance
+from gigaspatial.processing.geo import buffer_geodataframe
+from gigaspatial.processing.geodesy import GreatCircleIndex
 
 LOGGER = config.get_logger("GoogleMSBuildingsEngine")
 _BUILDINGS_CRS = CRS.from_epsg(4326)
@@ -256,7 +257,7 @@ class GoogleMSBuildingsEngine:
         logger=None,
     ) -> NearestBuildingsResult:
         """
-        Find the nearest building distance (meters) per POI using KD-Trees and numpy.
+        Find the great-circle distance in meters from each POI to its nearest building.
 
         Args:
             handler: The building data handler.
@@ -267,9 +268,12 @@ class GoogleMSBuildingsEngine:
 
         Returns:
             NearestBuildingsResult containing distances in meters.
-        """
-        from scipy.spatial import cKDTree
 
+        Raises:
+            ValueError: If a POI or a building centroid has a non-finite
+                latitude or longitude. A file whose centroids fail to load is
+                logged and skipped.
+        """
         logger = logger or LOGGER
         pois_aligned = cls._align_to_buildings_crs(pois_gdf, name="pois_gdf")
 
@@ -297,46 +301,36 @@ class GoogleMSBuildingsEngine:
                 # Load lightweight numpy centroids
                 centroid_data = handler.load_centroids(filepath)
                 b_coords = centroid_data.get("coords", np.array([]))
-
-                if len(b_coords) == 0:
-                    logger.debug(f"No buildings in {filepath.name}")
-                    continue
-
-                subset_pois = pois_aligned.loc[pois_aligned.poi_id.isin(poi_ids)]
-                if len(subset_pois) == 0:
-                    continue
-
-                poi_coords = np.vstack(
-                    (subset_pois.geometry.x, subset_pois.geometry.y)
-                ).T
-
-                # Feed directly into KDTree (Massive speedup over GeoPandas overhead)
-                tree = cKDTree(b_coords)
-                _, building_idxs = tree.query(poi_coords, k=1)
-
-                nearest_b_coords = b_coords[building_idxs]
-                distances_meters = calculate_distance(
-                    lat1=poi_coords[:, 1],
-                    lon1=poi_coords[:, 0],
-                    lat2=nearest_b_coords[:, 1],
-                    lon2=nearest_b_coords[:, 0],
-                )
-
-                poi_id_array = subset_pois.poi_id.values
-                if is_single_file:
-                    global_min_dists.loc[poi_id_array] = distances_meters
-                else:
-                    current_bests = global_min_dists.loc[poi_id_array].values
-                    improvement_mask = distances_meters < current_bests
-                    if improvement_mask.any():
-                        improved_poi_ids = poi_id_array[improvement_mask]
-                        improved_dists = distances_meters[improvement_mask]
-                        global_min_dists.loc[improved_poi_ids] = improved_dists
-
-                logger.info(
-                    f"Processed {filepath.name} - updated {len(poi_id_array)} POIs"
-                )
             except Exception as e:
                 logger.error(f"Failed to process {filepath.name}: {str(e)}")
+                continue
+
+            if len(b_coords) == 0:
+                logger.debug(f"No buildings in {filepath.name}")
+                continue
+
+            subset_pois = pois_aligned.loc[pois_aligned.poi_id.isin(poi_ids)]
+            if len(subset_pois) == 0:
+                continue
+
+            index = GreatCircleIndex(b_coords[:, 1], b_coords[:, 0])
+            distances_meters, _ = index.query(
+                subset_pois.geometry.y.values, subset_pois.geometry.x.values
+            )
+
+            poi_id_array = subset_pois.poi_id.values
+            if is_single_file:
+                global_min_dists.loc[poi_id_array] = distances_meters
+            else:
+                current_bests = global_min_dists.loc[poi_id_array].values
+                improvement_mask = distances_meters < current_bests
+                if improvement_mask.any():
+                    improved_poi_ids = poi_id_array[improvement_mask]
+                    improved_dists = distances_meters[improvement_mask]
+                    global_min_dists.loc[improved_poi_ids] = improved_dists
+
+            logger.info(
+                f"Processed {filepath.name} - updated {len(poi_id_array)} POIs"
+            )
 
         return NearestBuildingsResult(distances_m=global_min_dists)

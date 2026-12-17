@@ -100,7 +100,7 @@ Use these when you already have data in memory, whether loaded via a [handler](h
 - **`map_points`**: aggregates point data (counts or column statistics like `sum`, `mean`, `min`, `max`) into zones or POI buffers (`map_radius_meters` is required on `PoiViewGenerator`).
 - **`map_polygons`**: aggregates polygon data onto zones or POIs/buffers with `intersects`, `within`, or area-weighted `fractional` predicates (zonal and buffered POI calls default to `intersects`; bare POIs default to `at_point`).
 - **`map_rasters`**: samples one or more `TifProcessor` rasters, automatically reprojecting geometries to the raster CRS, merging multiple rasters when needed, and sampling at point coordinates or over polygons/buffers.
-- **`map_nearest_points`** (`PoiViewGenerator`): computes the nearest target point and distance for each POI, adding `{output_prefix}_id` and `{output_prefix}_distance`.
+- **`map_nearest_points`** (`PoiViewGenerator`): finds the target point with the smallest great-circle distance to each POI, adding `{output_prefix}_id` and `{output_prefix}_distance` (in meters). A target or POI with a missing or non-finite latitude or longitude raises `ValueError`.
 - **`map_zonal_stats`** (`PoiViewGenerator`): convenience entry point that routes `TifProcessor` inputs to `map_rasters`, point `GeoDataFrame` inputs to `map_points`, and polygon `GeoDataFrame` inputs to `map_polygons`.
 
 ### Built-in dataset methods
