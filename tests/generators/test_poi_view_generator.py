@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -1291,3 +1293,275 @@ def test_map_nearest_points_rejects_non_finite_target_coordinates(tmp_path):
     targets = pd.DataFrame({"latitude": [0.0, np.nan, 1.0], "longitude": [0.0, 0.0, np.inf]})
     with pytest.raises(ValueError, match="2 of 3"):
         gen.map_nearest_points(targets)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Bare-point raster sampling
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_poi_map_wp_pop_at_point_gives_nan_over_nodata_and_outside(
+    tmp_path, make_worldpop_handler, default_raster_data
+):
+    data = default_raster_data
+    data[2, 1] = -99999.0
+    handler = make_worldpop_handler(
+        country_rasters={
+            "RWA": [
+                (
+                    "https://data.worldpop.org/GIS/Population/rwa_nodata.tif",
+                    data,
+                    (0.0, 0.0, 0.04, 0.04),
+                )
+            ]
+        },
+    )
+    pois = gpd.GeoDataFrame(
+        {
+            "poi_id": ["valid", "nodata", "outside"],
+            "geometry": [Point(0.035, 0.035), Point(0.015, 0.015), Point(5.0, 5.0)],
+        },
+        crs="EPSG:4326",
+    )
+    gen = PoiViewGenerator(pois, data_store=LocalDataStore(base_path=tmp_path))
+
+    by_id = gen.map_wp_pop(country="RWA", handler=handler).set_index("poi_id")[
+        "population"
+    ]
+
+    assert by_id["valid"] == pytest.approx(4.0)
+    assert pd.isna(by_id["nodata"])
+    assert pd.isna(by_id["outside"])
+
+
+@pytest.fixture
+def created_processors(monkeypatch):
+    """Every TifProcessor built during the test, such as a merge result."""
+    from gigaspatial.processing.tif_processor import TifProcessor
+
+    created = []
+    orig_post_init = TifProcessor.__post_init__
+
+    def _tracking_post_init(self):
+        orig_post_init(self)
+        created.append(self)
+
+    monkeypatch.setattr(TifProcessor, "__post_init__", _tracking_post_init)
+    return created
+
+
+def _write_multiband(path, data, bounds, nodata=-99999.0):
+    import rasterio
+    from rasterio.transform import from_bounds
+
+    count, height, width = data.shape
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=count,
+        dtype=str(data.dtype),
+        crs="EPSG:4326",
+        transform=from_bounds(*bounds, width=width, height=height),
+        nodata=nodata,
+    ) as dst:
+        dst.write(data)
+    return path
+
+
+def _sampling_pois(tmp_path, points) -> PoiViewGenerator:
+    pois = gpd.GeoDataFrame(
+        {"poi_id": list(points), "geometry": [Point(*xy) for xy in points.values()]},
+        crs="EPSG:4326",
+    )
+    return PoiViewGenerator(pois, data_store=LocalDataStore(base_path=tmp_path))
+
+
+def test_poi_map_rasters_bare_points_read_first_tiles_without_merging(
+    tmp_path, write_raster, default_raster_data, created_processors
+):
+    from gigaspatial.processing.tif_processor import TifProcessor
+
+    store = LocalDataStore(base_path=tmp_path)
+    west = default_raster_data.copy()
+    west[2, 1] = -99999.0
+    west[0, 3] = -99999.0
+    east = np.full((4, 4), 100.0, dtype=np.float32)
+    east[0, 1] = -99999.0
+    # The overlap is x 0.03 to 0.04: west's column 3 and east's column 0.
+    tps = [
+        TifProcessor(
+            dataset_path=write_raster(tmp_path / "w.tif", data=west, bounds=(0.0, 0.0, 0.04, 0.04)),
+            data_store=store,
+        ),
+        TifProcessor(
+            dataset_path=write_raster(tmp_path / "e.tif", data=east, bounds=(0.03, 0.0, 0.07, 0.04)),
+            data_store=store,
+        ),
+    ]
+    created_processors.clear()
+    gen = _sampling_pois(
+        tmp_path,
+        {
+            "west": (0.005, 0.035),
+            "overlap_both_valid": (0.035, 0.015),
+            "overlap_west_nodata": (0.035, 0.035),
+            "east": (0.065, 0.005),
+            "nodata_everywhere": (0.015, 0.015),
+            "east_nodata": (0.045, 0.035),
+            "outside": (5.0, 5.0),
+        },
+    )
+
+    view = gen.map_rasters(tps, output_column="value").set_index("poi_id")["value"]
+
+    assert created_processors == []
+    assert view["west"] == pytest.approx(1.0)
+    assert view["overlap_both_valid"] == pytest.approx(12.0)
+    assert view["overlap_west_nodata"] == pytest.approx(100.0)
+    assert view["east"] == pytest.approx(100.0)
+    assert view[["nodata_everywhere", "east_nodata", "outside"]].isna().all()
+    for tp in tps:
+        assert Path(tp._temp_dir).exists()
+
+
+def test_poi_map_rasters_bare_points_read_tiles_in_different_crss(
+    tmp_path, write_raster, default_raster_data
+):
+    from rasterio.warp import transform_bounds
+    from gigaspatial.processing.tif_processor import TifProcessor
+
+    store = LocalDataStore(base_path=tmp_path)
+    east_3857 = transform_bounds("EPSG:4326", "EPSG:3857", 0.04, 0.0, 0.08, 0.04)
+    tps = [
+        TifProcessor(
+            dataset_path=write_raster(tmp_path / "w.tif", data=default_raster_data),
+            data_store=store,
+        ),
+        TifProcessor(
+            dataset_path=write_raster(
+                tmp_path / "e.tif",
+                data=np.full((4, 4), 100.0, dtype=np.float32),
+                bounds=east_3857,
+                crs="EPSG:3857",
+            ),
+            data_store=store,
+        ),
+    ]
+    gen = _sampling_pois(tmp_path, {"west": (0.015, 0.015), "east": (0.065, 0.015)})
+
+    view = gen.map_rasters(tps, output_column="value").set_index("poi_id")["value"]
+
+    assert view["west"] == pytest.approx(10.0)
+    assert view["east"] == pytest.approx(100.0)
+
+
+def _overlapping_tiles(tmp_path, write_raster, **first_settings):
+    """Two tiles over the same pixels: 1 to 16, then 50 except a shared nodata pixel."""
+    from gigaspatial.processing.tif_processor import TifProcessor
+
+    store = LocalDataStore(base_path=tmp_path)
+    low = np.arange(1, 17, dtype=np.float32).reshape(4, 4)
+    high = np.full((4, 4), 50.0, dtype=np.float32)
+    low[2, 1] = high[2, 1] = -99999.0
+    return [
+        TifProcessor(
+            dataset_path=write_raster(tmp_path / "low.tif", data=low),
+            data_store=store,
+            **first_settings,
+        ),
+        TifProcessor(
+            dataset_path=write_raster(tmp_path / "high.tif", data=high),
+            data_store=store,
+        ),
+    ]
+
+
+_OVERLAP_POINTS = {"valid": (0.035, 0.035), "nodata": (0.015, 0.015), "outside": (5.0, 5.0)}
+
+
+def test_poi_map_rasters_bare_points_merge_with_max_merge_method(
+    tmp_path, write_raster, created_processors
+):
+    tps = _overlapping_tiles(tmp_path, write_raster, merge_method="max")
+    created_processors.clear()
+    gen = _sampling_pois(tmp_path, _OVERLAP_POINTS)
+
+    view = gen.map_rasters(tps, output_column="value").set_index("poi_id")["value"]
+
+    assert len(created_processors) == 1
+    assert view["valid"] == pytest.approx(50.0)
+    assert view[["nodata", "outside"]].isna().all()
+
+
+def test_poi_map_rasters_bare_points_merge_with_non_nearest_resampling(
+    tmp_path, write_raster, created_processors
+):
+    from rasterio.warp import Resampling
+
+    tps = _overlapping_tiles(
+        tmp_path, write_raster, resampling_method=Resampling.bilinear
+    )
+    created_processors.clear()
+    gen = _sampling_pois(tmp_path, _OVERLAP_POINTS)
+
+    view = gen.map_rasters(tps, output_column="value").set_index("poi_id")["value"]
+
+    assert len(created_processors) == 1
+    assert view["valid"] == pytest.approx(4.0)
+    assert view[["nodata", "outside"]].isna().all()
+
+
+def test_poi_map_rasters_bare_points_masked_false_merges_and_returns_raw_values(
+    tmp_path, write_raster, created_processors
+):
+    tps = _overlapping_tiles(tmp_path, write_raster)
+    created_processors.clear()
+    gen = _sampling_pois(tmp_path, _OVERLAP_POINTS)
+
+    view = gen.map_rasters(tps, output_column="value", masked=False).set_index(
+        "poi_id"
+    )["value"]
+
+    assert len(created_processors) == 1
+    assert view["valid"] == pytest.approx(4.0)
+    assert view["nodata"] == pytest.approx(-99999.0)
+    assert view["outside"] == pytest.approx(-99999.0)
+
+
+def test_poi_map_rasters_bare_points_merge_multiband_tiles_and_read_band(
+    tmp_path, created_processors
+):
+    from gigaspatial.processing.tif_processor import TifProcessor
+
+    store = LocalDataStore(base_path=tmp_path)
+    band1 = np.arange(1, 17, dtype=np.float32).reshape(4, 4)
+    band1[2, 1] = -99999.0
+    west = np.stack([band1, np.where(band1 == -99999.0, band1, band1 * 10)])
+    east = np.stack([np.full((4, 4), 7.0), np.full((4, 4), 70.0)]).astype(np.float32)
+    tps = [
+        TifProcessor(
+            dataset_path=_write_multiband(tmp_path / "w.tif", west, (0.0, 0.0, 0.04, 0.04)),
+            data_store=store,
+            mode="multi",
+        ),
+        TifProcessor(
+            dataset_path=_write_multiband(tmp_path / "e.tif", east, (0.04, 0.0, 0.08, 0.04)),
+            data_store=store,
+            mode="multi",
+        ),
+    ]
+    created_processors.clear()
+    gen = _sampling_pois(
+        tmp_path,
+        {"west": (0.005, 0.035), "east": (0.065, 0.015), "nodata": (0.015, 0.015)},
+    )
+
+    view = gen.map_rasters(tps, output_column="b2", band=2).set_index("poi_id")["b2"]
+
+    assert len(created_processors) == 1
+    assert view["west"] == pytest.approx(10.0)
+    assert view["east"] == pytest.approx(70.0)
+    assert pd.isna(view["nodata"])

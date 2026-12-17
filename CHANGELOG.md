@@ -93,6 +93,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+-   `map_rasters` on bare points now raises `TypeError` when given keywords for rasterio's sampler, because sampling defaults to `masked=True`. Pass `masked=False` with them.
+
 -   `TifProcessor.sample_by_coordinates` returns shape `(0, count)` for an empty coordinate list in `multi` mode, where it returned shape `(0,)`.
 
 -   **`calculate_distance` Earth radius and clamp (`gigaspatial/processing/geo.py`)**
@@ -108,6 +110,8 @@ All notable changes to this project will be documented in this file.
     -   **Breaking change:** configured `LOSAnalyzerConfig` with Pydantic `extra="forbid"` so unknown keyword arguments raise a validation error instead of silently falling back to default Earth curvature settings, and explicitly rejected the erroneous legacy docstring key `effective_earth_factor` with a clear error pointing to `k_factor_median`.
 
 ### Fixed
+
+-   `map_rasters` on bare points (a `PoiViewGenerator` without `map_radius_meters`) now returns NaN for a point on nodata or outside the raster. Before, it wrote the raw nodata value into the view, such as WorldPop's `-99999`, or `0` outside a raster without declared nodata, which corrupted sums and means. This also covers `map_wp_pop`, the GHSL mappers and `map_zonal_stats` at points. Pass `masked=False` to get the raw values back. With several single-band rasters, `merge_method="first"`, nearest resampling, and no `target_crs` or `reprojection_resolution`, the points are read from each raster in list order instead of from a merged raster written to disk, so rasters in different CRSs no longer raise. Any other settings still merge first.
 
 -   A `TifProcessor` whose construction fails after its working file is set up, for example `mode="single"` on a two-band file, now deletes its temporary directory before raising. Before, the directory stayed on disk until the processor was garbage-collected.
 
