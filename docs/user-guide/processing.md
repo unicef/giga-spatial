@@ -24,7 +24,15 @@ print(raster.get_raster_info())
 pixels = raster.to_dataframe()
 ```
 
-`clip_to_geometry` cuts the raster to a Shapely geometry. `sample_by_coordinates` reads values at points. `to_geodataframe` returns the pixels as polygons.
+`clip_to_geometry` cuts the raster to a Shapely geometry. `to_geodataframe` returns the pixels as polygons.
+
+`sample_by_coordinates` reads values at (x, y) points given in the raster's CRS. Pass `crs="EPSG:4326"` to give longitude and latitude instead; the points are reprojected first. By default a point on nodata returns the raw nodata value and a point outside the raster returns the nodata value, or 0 if the file declares none. Pass `masked=True` to get `float64` values with NaN in both cases. Pass `band=2` to read one band as a 1D array, whatever the mode.
+
+```python
+values = raster.sample_by_coordinates(
+    [(30.06, -1.95), (29.74, -2.60)], crs="EPSG:4326", masked=True
+)
+```
 
 ## A table
 

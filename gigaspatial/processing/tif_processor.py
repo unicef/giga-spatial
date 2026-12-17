@@ -21,7 +21,9 @@ import rasterio
 from rasterio.crs import CRS
 from rasterio.mask import mask
 from rasterio.merge import merge
+from rasterio.transform import rowcol
 from rasterio.warp import calculate_default_transform, reproject, Resampling
+from rasterio.windows import Window
 from contextlib import ExitStack
 from functools import partial
 import copy
@@ -39,6 +41,11 @@ from gigaspatial.config import config
 # Global variables for multiprocessing workers
 src_handle = None
 memfile_handle = None
+
+_CHANNELS = {
+    "rgb": ["red", "green", "blue"],
+    "rgba": ["red", "green", "blue", "alpha"],
+}
 
 
 class _WorkingFile:
@@ -221,11 +228,16 @@ class TifProcessor:
         self.data_store = self.data_store or LocalDataStore()
         self.logger = config.get_logger(self.__class__.__name__)
         self._cache = {}
-        # A processor from `_derive` arrives with its derived file written.
-        if not hasattr(self, "_working_file"):
-            self._set_up_working_file()
-        self._load_metadata()
-        self._validate_mode_band_compatibility()
+        try:
+            # A processor from `_derive` arrives with its derived file written.
+            if not hasattr(self, "_working_file"):
+                self._set_up_working_file()
+            self._load_metadata()
+            self._validate_mode_band_compatibility()
+        except Exception:
+            if hasattr(self, "_working_file"):
+                self._working_file.cleanup()
+            raise
 
     def _set_up_working_file(self):
         """Open the stored file, merging or reprojecting it into a derived file if asked."""
@@ -771,7 +783,7 @@ class TifProcessor:
         return self._cache["count"]
 
     @property
-    def nodata(self) -> int:
+    def nodata(self) -> Optional[float]:
         """Get the value representing no data in the rasters"""
         return self._cache["nodata"]
 
@@ -1205,54 +1217,131 @@ class TifProcessor:
                 ).tocsr()
 
     def sample_by_coordinates(
-        self, coordinate_list: List[Tuple[float, float]], **kwargs
+        self,
+        coordinate_list: List[Tuple[float, float]],
+        *,
+        crs: Optional[Any] = None,
+        masked: bool = False,
+        band: Optional[int] = None,
+        **kwargs,
     ) -> Union[np.ndarray, dict]:
         """
         Extract raster values at specific point coordinates.
 
         Args:
-            coordinate_list: List of (longitude, latitude) tuples.
-            **kwargs: Additional arguments passed to rasterio.sample.
+            coordinate_list: (x, y) pairs in the raster's CRS, or in `crs` if
+                given.
+            crs: The CRS of `coordinate_list`, in any form rasterio accepts
+                (e.g. "EPSG:4326"). The points are reprojected to the
+                raster's CRS before sampling.
+            masked: If True, return float64 values that are NaN wherever the
+                dataset's mask marks the pixel (declared nodata, including
+                NaN nodata) or the point is outside the raster. In "rgba"
+                mode the red, green and blue values are also NaN where band
+                4 is 0. If False, nodata pixels return the raw nodata value
+                and points outside the raster return the nodata value, or 0
+                if there is none.
+            band: A 1-based band to read. The result is then an array of
+                shape (n,) in every mode.
+            **kwargs: Additional arguments passed to rasterio.sample in
+                "multi" mode without `masked` or `band`.
 
         Returns:
-            Numpy array of values (single-band) or dict of band values (RGB/RGBA).
+            In "single" mode, an array of shape (n,). In "multi" mode, an
+            array of shape (n, count). In "rgb" and "rgba" mode, a dict with
+            one entry per channel: a list, or a float64 array if `masked`.
+
+        Raises:
+            ValueError: If `crs` is given and the raster has no CRS, or if
+                `band` is not an integer from 1 to `count`.
+            TypeError: If `kwargs` are passed with `masked=True` or `band`.
         """
+        if band is not None and (
+            isinstance(band, bool)
+            or not isinstance(band, (int, np.integer))
+            or not 1 <= band <= self.count
+        ):
+            raise ValueError(
+                f"band must be an integer from 1 to {self.count}, got {band!r}"
+            )
+        if kwargs and (masked or band is not None):
+            raise TypeError(
+                f"Unexpected keyword arguments with masked=True or band: "
+                f"{sorted(kwargs)}"
+            )
+
         self.logger.info("Sampling raster values at the coordinates...")
+        coordinate_list = list(coordinate_list)
+        if crs is not None:
+            coordinate_list = self._to_raster_crs(coordinate_list, crs)
+
+        if masked:
+            values = self._sample_masked(coordinate_list)
+            if band is not None:
+                return values[:, band - 1]
+            if self.mode in _CHANNELS:
+                return {
+                    channel: values[:, i]
+                    for i, channel in enumerate(_CHANNELS[self.mode])
+                }
+            return values if self.mode == "multi" else values[:, 0]
 
         with self.open_dataset() as src:
-            if self.mode == "rgba":
-                if self.count != 4:
-                    raise ValueError("RGBA mode requires a 4-band TIF file")
-
-                rgba_values = {"red": [], "green": [], "blue": [], "alpha": []}
-
-                for band_idx, color in enumerate(["red", "green", "blue", "alpha"], 1):
-                    rgba_values[color] = [
-                        vals[0]
-                        for vals in src.sample(coordinate_list, indexes=band_idx)
-                    ]
-
-                return rgba_values
-
-            elif self.mode == "rgb":
-                if self.count != 3:
-                    raise ValueError("RGB mode requires a 3-band TIF file")
-
-                rgb_values = {"red": [], "green": [], "blue": []}
-
-                for band_idx, color in enumerate(["red", "green", "blue"], 1):
-                    rgb_values[color] = [
-                        vals[0]
-                        for vals in src.sample(coordinate_list, indexes=band_idx)
-                    ]
-
-                return rgb_values
-            elif self.count > 1:
+            if band is not None:
                 return np.array(
-                    [vals for vals in src.sample(coordinate_list, **kwargs)]
+                    [vals[0] for vals in src.sample(coordinate_list, indexes=int(band))]
                 )
-            else:
-                return np.array([vals[0] for vals in src.sample(coordinate_list)])
+            if self.mode in _CHANNELS:
+                return {
+                    channel: [
+                        vals[0]
+                        for vals in src.sample(coordinate_list, indexes=band_index)
+                    ]
+                    for band_index, channel in enumerate(_CHANNELS[self.mode], 1)
+                }
+            if self.mode == "multi":
+                if not coordinate_list:
+                    return np.empty((0, self.count), dtype=self.dtype)
+                return np.array(list(src.sample(coordinate_list, **kwargs)))
+            return np.array([vals[0] for vals in src.sample(coordinate_list)])
+
+    def _sample_masked(self, coordinate_list: List[Tuple[float, float]]) -> np.ndarray:
+        """
+        An (n, count) float64 array, NaN where the dataset mask marks the
+        pixel or the point is outside the raster.
+        """
+        values = np.full((len(coordinate_list), self.count), np.nan)
+        if coordinate_list:
+            xs, ys = zip(*coordinate_list)
+            with self.open_dataset() as src:
+                rows, cols = (np.asarray(a) for a in rowcol(src.transform, xs, ys))
+                inside = (
+                    (rows >= 0) & (rows < src.height) & (cols >= 0) & (cols < src.width)
+                )
+                for i in np.flatnonzero(inside):
+                    window = Window(cols[i], rows[i], 1, 1)
+                    pixel = src.read(window=window, masked=True)[:, 0, 0]
+                    values[i] = pixel.astype(np.float64).filled(np.nan)
+        if self.mode == "rgba":
+            # A 4-band file without an alpha colour interpretation has no
+            # alpha in its dataset mask.
+            values[values[:, 3] == 0, :3] = np.nan
+        return values
+
+    def _to_raster_crs(
+        self, coordinate_list: List[Tuple[float, float]], crs: Any
+    ) -> List[Tuple[float, float]]:
+        """Reproject (x, y) pairs from `crs` to the raster's CRS."""
+        if self.crs is None:
+            raise ValueError(
+                f"Can't reproject coordinates from {crs}: this raster has no CRS."
+            )
+        source_crs = CRS.from_user_input(crs)
+        if not coordinate_list or source_crs == CRS.from_user_input(self.crs):
+            return coordinate_list
+        xs, ys = zip(*coordinate_list)
+        xs, ys = rasterio.warp.transform(source_crs, self.crs, xs, ys)
+        return list(zip(xs, ys))
 
     def sample_by_polygons(
         self,

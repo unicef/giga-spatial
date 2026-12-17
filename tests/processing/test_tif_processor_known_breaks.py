@@ -35,7 +35,6 @@ def breaks(defect: str, reason: str):
     return pytest.mark.xfail(strict=True, reason=f"[{defect}] {reason}")
 
 
-LATER_POINT_NODATA = breaks("later", "point samples return the raw nodata value")
 LATER_NAN_NODATA = breaks("later", "NaN nodata is never masked")
 LATER_POOLED_BANDS = breaks("later", "polygon statistics pool all bands into one value")
 
@@ -679,15 +678,35 @@ def test_batched_sampling_of_a_clipped_processor_on_a_non_local_store(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-@LATER_POINT_NODATA
 def test_point_sample_at_a_nodata_pixel_is_nan(local_rasters):
+    data = BAND.copy()
+    data[0, 0] = DEFAULT_NODATA
+    tp = TifProcessor(local_rasters.put("a.tif", data), data_store=local_rasters.store)
+
+    samples = tp.sample_by_coordinates([(0.005, 0.035), (0.015, 0.035)], masked=True)
+
+    assert np.isnan(samples[0]) and samples[1] == 2.0
+
+
+def test_point_sample_at_a_nodata_pixel_is_raw_nodata_by_default(local_rasters):
     data = BAND.copy()
     data[0, 0] = DEFAULT_NODATA
     tp = TifProcessor(local_rasters.put("a.tif", data), data_store=local_rasters.store)
 
     samples = tp.sample_by_coordinates([(0.005, 0.035), (0.015, 0.035)])
 
-    assert np.isnan(samples[0]) and samples[1] == 2.0
+    np.testing.assert_array_equal(samples, [DEFAULT_NODATA, 2.0])
+
+
+def test_masked_point_sample_at_a_nan_nodata_pixel_is_nan(local_rasters):
+    data = BAND.copy()
+    data[0, 0] = np.nan
+    path = local_rasters.put("a.tif", data, nodata=float("nan"))
+    tp = TifProcessor(path, data_store=local_rasters.store)
+
+    samples = tp.sample_by_coordinates([(0.005, 0.035), (0.015, 0.035)], masked=True)
+
+    np.testing.assert_array_equal(samples, [np.nan, 2.0])
 
 
 @LATER_NAN_NODATA
