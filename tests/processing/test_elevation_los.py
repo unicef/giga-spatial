@@ -733,6 +733,47 @@ def test_srtm_manager_profile_void_interpolation_and_max_void_gap(tmp_path):
         )
 
 
+def _segment_loop_km(lats, lons):
+    """Cumulative km along a path, one arctan2 haversine per segment on a 6,371 km sphere."""
+
+    def segment_km(lat1, lon1, lat2, lon2):
+        y1, x1, y2, x2 = np.radians([lat1, lon1, lat2, lon2])
+        a = np.sin((y2 - y1) / 2) ** 2 + np.cos(y1) * np.cos(y2) * np.sin((x2 - x1) / 2) ** 2
+        return float(6371.0 * 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a)))
+
+    distances = np.zeros(len(lats))
+    for i in range(1, len(lats)):
+        distances[i] = distances[i - 1] + segment_km(lats[i - 1], lons[i - 1], lats[i], lons[i])
+    return distances
+
+
+_PROFILE_PATHS = {
+    "short": (36.10, 30.10, 36.10, 30.1003),
+    "long": (36.10, 30.10, 37.60, 33.70),
+    "high_latitude": (69.65, 18.95, 70.66, 23.68),
+}
+
+
+@pytest.mark.parametrize("path", _PROFILE_PATHS.values(), ids=_PROFILE_PATHS.keys())
+def test_srtm_manager_profile_distances_match_segment_loop(tmp_path, path):
+    manager = SRTMManager(srtm_directory=tmp_path, data_store=LocalDataStore(base_path=tmp_path))
+    start_lat, start_lon, end_lat, end_lon = path
+
+    with patch.object(manager, "get_elevation_batch", side_effect=lambda c: np.zeros(len(c))):
+        for spacing_m in (30.0, 90.0):
+            profile = manager.get_elevation_profile(*path, spacing_m=spacing_m)
+            total_km = _segment_loop_km([start_lat, end_lat], [start_lon, end_lon])[-1]
+            assert len(profile) == max(5, int(round(total_km * 1000.0 / spacing_m)) + 1)
+
+            lats = profile["latitude"].to_numpy()
+            lons = profile["longitude"].to_numpy()
+            expected = _segment_loop_km(lats, lons)
+            np.testing.assert_allclose(profile["distance_km"].to_numpy(), expected, rtol=1e-12)
+            np.testing.assert_allclose(
+                SRTMManager._calculate_cumulative_distances(lats, lons), expected, rtol=1e-12
+            )
+
+
 def test_elevation_package_imports_zero_clutter_handlers():
     import ast
     import gigaspatial.processing.elevation as elev_pkg
