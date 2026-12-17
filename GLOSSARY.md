@@ -76,6 +76,10 @@ _Avoid_: right, match, to-node
 A long table of reachable origin-to-target pairs and the network distance between them, used as the cost input to accessibility and facility-location models.
 _Avoid_: distance matrix, matches dataframe, cost matrix
 
+**Great-circle distance**:
+The distance between two places along the Earth's surface, treating the Earth as a sphere. Contrasts with the distance along a spatial network, which follows its edges.
+_Avoid_: haversine distance, straight-line distance, as the crow flies, Euclidean distance
+
 **Elevation profile**:
 A sampled sequence of terrain heights and cumulative distances along the path between two points.
 _Avoid_: terrain slice, height profile, DEM transect
@@ -137,8 +141,12 @@ Summarising a dataset's values within each zone, for example a sum of population
 _Avoid_: zonal stats (for the general idea), spatial join
 
 **Point sampling**:
-Looking up a dataset's value directly at each point of interest (the raster pixel or polygon it sits on), without buffering it into a zone. Contrasts with zonal aggregation.
+Looking up a dataset's value directly at each point of interest (the raster pixel or polygon it sits on), without buffering it into a zone. A point on nodata or outside the dataset has no value. Contrasts with zonal aggregation.
 _Avoid_: point join, pixel lookup, centroid within (for bare points)
+
+**Nodata**:
+A raster value that marks a pixel as having no data. Point sampling and zonal aggregation in a view treat it as missing, never as a value.
+_Avoid_: fill value, null value, void (except for SRTM voids)
 
 **Grid system**:
 A scheme that divides geography into discrete cells used as zones, such as H3, S2, or Mercator tiles.
