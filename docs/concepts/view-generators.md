@@ -51,7 +51,7 @@ Use `PoiViewGenerator` when each row is a **point of interest** analysed in its 
 
 - **Key (`id_column`):** `poi_id`. If you pass a `DataFrame`, `GeoDataFrame`, or list of dicts with your own identifier column, pass `poi_id_column=` to standardize it to `poi_id` (duplicates, missing columns, or collisions with an existing `poi_id` column raise `ValueError`). If no identifier column is supplied (for example, a list of `(latitude, longitude)` tuples), `poi_0`, `poi_1`, ... are generated automatically.
 - **Geometry handling:** input points are standardized to `EPSG:4326` with `latitude` and `longitude` columns preserved in the view.
-- **Enrichment geometry:** operations either act at the point itself (raster sampling at coordinates, nearest point, nearest building) or inside a circular buffer around each point via `map_radius_meters` (for example, summing WorldPop population within 1,000 m of each school).
+- **Enrichment geometry:** operations either act at the point itself (raster sampling at coordinates, nearest point, nearest building) or inside a circular buffer around each point via `map_radius_meters` (for example, summing WorldPop population within 1,000 m of each school). A point on a raster's nodata or outside the raster gets NaN.
 - **Building footprint methods:** nearest-building queries (`find_nearest_buildings`, `map_google_buildings`, `map_ms_buildings`).
 
 ### Zonal views (`ZonalViewGenerator` and built-in subclasses)
@@ -99,7 +99,7 @@ Use these when you already have data in memory, whether loaded via a [handler](h
 
 - **`map_points`**: aggregates point data (counts or column statistics like `sum`, `mean`, `min`, `max`) into zones or POI buffers (`map_radius_meters` is required on `PoiViewGenerator`).
 - **`map_polygons`**: aggregates polygon data onto zones or POIs/buffers with `intersects`, `within`, or area-weighted `fractional` predicates (zonal and buffered POI calls default to `intersects`; bare POIs default to `at_point`).
-- **`map_rasters`**: samples one or more `TifProcessor` rasters, automatically reprojecting geometries to the raster CRS, merging multiple rasters when needed, and sampling at point coordinates or over polygons/buffers.
+- **`map_rasters`**: samples one or more `TifProcessor` rasters at point coordinates or over polygons/buffers, reprojecting geometries to the raster CRS. Several rasters are merged into one first, except at bare points when every raster has one band, the merge method is `"first"`, resampling is nearest, no `target_crs` or `reprojection_resolution` is passed, and no sampling keyword other than `masked=True` is passed. Each point then takes the first valid value from the rasters in list order, and the rasters may be in different CRSs. Merge and resampling settings left out are taken from the first raster.
 - **`map_nearest_points`** (`PoiViewGenerator`): finds the target point with the smallest great-circle distance to each POI, adding `{output_prefix}_id` and `{output_prefix}_distance` (in meters). A target or POI with a missing or non-finite latitude or longitude raises `ValueError`.
 - **`map_zonal_stats`** (`PoiViewGenerator`): convenience entry point that routes `TifProcessor` inputs to `map_rasters`, point `GeoDataFrame` inputs to `map_points`, and polygon `GeoDataFrame` inputs to `map_polygons`.
 

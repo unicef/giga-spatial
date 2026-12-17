@@ -5,6 +5,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Union
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+from rasterio.warp import Resampling
 
 from gigaspatial.config import config as global_config
 from gigaspatial.core.io.data_store import DataStore
@@ -18,7 +19,11 @@ from gigaspatial.processing.geo import (
     aggregate_polygons_to_zones,
     buffer_geodataframe,
 )
-from gigaspatial.processing.tif_processor import TifProcessor, _merge_processors
+from gigaspatial.processing.tif_processor import (
+    TifProcessor,
+    _merge_processors,
+    _sample_processors,
+)
 
 _GEO_SUFFIXES = frozenset({".geojson", ".gpkg", ".shp"})
 _TIF_INIT_KEYS = frozenset(
@@ -30,6 +35,33 @@ _TIF_INIT_KEYS = frozenset(
         "reprojection_resolution",
     }
 )
+
+
+def _can_sample_without_merging(
+    processors: List[TifProcessor],
+    tif_kwargs: Dict[str, Any],
+    sample_kwargs: Dict[str, Any],
+) -> bool:
+    """
+    Whether bare points may be sampled from each processor in turn instead of
+    from their merge (ADR 0012 addendum).
+
+    A merge setting left out or None is taken from the first processor, as
+    `_merge_processors` does.
+    """
+
+    def effective(name: str) -> Any:
+        value = tif_kwargs.get(name)
+        return getattr(processors[0], name) if value is None else value
+
+    return (
+        all(tp.count == 1 for tp in processors)
+        and effective("merge_method") == "first"
+        and effective("resampling_method") == Resampling.nearest
+        and tif_kwargs.get("target_crs") is None
+        and tif_kwargs.get("reprojection_resolution") is None
+        and sample_kwargs == {"masked": True}
+    )
 
 
 class BaseViewGenerator:
@@ -795,6 +827,7 @@ class BaseViewGenerator:
 
         tif_kwargs = {k: v for k, v in kwargs.items() if k in _TIF_INIT_KEYS}
         sample_kwargs = {k: v for k, v in kwargs.items() if k not in _TIF_INIT_KEYS}
+        sample_kwargs.setdefault("masked", True)
 
         if isinstance(raster_data, TifProcessor):
             raster_processor = raster_data
@@ -812,6 +845,24 @@ class BaseViewGenerator:
                     }
                 )
 
+            bare_points = self._is_point_generator and map_radius_meters is None
+            if (
+                len(raster_data) > 1
+                and bare_points
+                and _can_sample_without_merging(raster_data, tif_kwargs, sample_kwargs)
+            ):
+                self.logger.info(
+                    f"Sampling {len(raster_data)} rasters at the points without merging them."
+                )
+                coords = self._base_gdf.get_coordinates()
+                return pd.DataFrame(
+                    {
+                        self.id_column: self._base_gdf[self.id_column].to_numpy(),
+                        output_column: _sample_processors(
+                            raster_data, coords.x, coords.y, crs=self._base_gdf.crs
+                        ),
+                    }
+                )
             if len(raster_data) > 1:
                 self.logger.info(
                     f"Merging {len(raster_data)} rasters into a single TifProcessor for raster aggregation."
@@ -877,7 +928,18 @@ class BaseViewGenerator:
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
-        """Sample raster data onto generator zones or POIs/buffers and update ``self.view``."""
+        """Sample raster data onto generator zones or POIs/buffers and update ``self.view``.
+
+        At bare POIs (``PoiViewGenerator`` without ``map_radius_meters``) the
+        keywords that aren't ``TifProcessor`` settings go to
+        ``TifProcessor.sample_by_coordinates``, with ``masked=True`` unless
+        given, so a POI on nodata or outside the raster gets ``NaN``. Several
+        rasters are merged first unless all are single-band, the effective
+        ``merge_method`` is ``"first"``, the effective ``resampling_method``
+        is nearest, no ``target_crs`` or ``reprojection_resolution`` is
+        passed, and ``masked=True`` is the only sampling keyword. Then each
+        POI takes the first valid value from the rasters in list order.
+        """
         self._validate_output_columns([output_column], overwrite=overwrite)
         sampled = self._sample_rasters(
             raster_data=raster_data,

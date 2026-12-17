@@ -2654,3 +2654,45 @@ def _merge_processors(
                 local_paths, labels, dst_path
             ),
         )
+
+
+def _sample_processors(
+    processors: List[TifProcessor],
+    lons,
+    lats,
+    *,
+    crs: Any = "EPSG:4326",
+    band: int = 1,
+    extra_nodata: Optional[float] = None,
+) -> np.ndarray:
+    """
+    Sample points across processors without merging them.
+
+    Only `BaseViewGenerator` and `gigaspatial.processing.rf.clutter` may call
+    this.
+
+    Processors are tried in list order, and each point keeps the first valid
+    finite value. A value equal to `extra_nodata` counts as missing in that
+    processor, so the point falls through to the next one. Processors may be
+    in different CRSs. The caller cleans them up.
+
+    Returns:
+        A float64 array of shape (n,), NaN where no processor has a valid
+        value.
+    """
+    coords = list(
+        zip(np.asarray(lons, dtype=np.float64), np.asarray(lats, dtype=np.float64))
+    )
+    values = np.full(len(coords), np.nan)
+    for tp in processors:
+        missing = np.flatnonzero(np.isnan(values))
+        if missing.size == 0:
+            break
+        sampled = tp.sample_by_coordinates(
+            [coords[i] for i in missing], crs=crs, masked=True, band=band
+        )
+        if extra_nodata is not None:
+            sampled[sampled == extra_nodata] = np.nan
+        sampled[~np.isfinite(sampled)] = np.nan
+        values[missing] = sampled
+    return values
