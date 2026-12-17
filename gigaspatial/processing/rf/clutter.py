@@ -12,29 +12,25 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Optional, Union
 import warnings
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 import pandas as pd
 import rasterio
-from rasterio.crs import CRS
-from rasterio.warp import transform as warp_transform
 from shapely.geometry import MultiPoint, Point
 
 from gigaspatial.core.io.data_store import DataStore
+from gigaspatial.processing.geodesy import WGS84
 from gigaspatial.processing.rf._validation import (
     validate_int_min,
     validate_non_negative_scalar,
 )
-from gigaspatial.processing.tif_processor import TifProcessor
-
-_WGS84_CRS = CRS.from_epsg(4326)
+from gigaspatial.processing.tif_processor import TifProcessor, _sample_processors
 
 _WORLDCOVER_NODATA: float = 0.0
 _WORLDCOVER_TREE_COVER: int = 10
@@ -189,17 +185,22 @@ class RasterClutterSource(ClutterSource):
     Supports two raster conventions:
 
     - **Continuous heights** (``class_heights=None``): pixel values are
-      interpreted directly as clutter heights in meters. Declared raster
-      nodata and out-of-bounds pixels fall back to ``default_height_m``;
-      non-finite or negative data pixels raise ``ValueError``.
+      interpreted directly as clutter heights in meters. Nodata (declared in
+      the raster or passed as ``nodata``), NaN, and out-of-bounds pixels fall
+      back to ``default_height_m``; ``+inf``, ``-inf``, and negative data
+      pixels raise ``ValueError``.
     - **Categorical land cover** (``class_heights`` provided): integer pixel
       codes are recorded as nullable ``Int64`` in ``land_cover_class`` and
-      mapped to heights in meters via ``class_heights`` (with nodata,
-      out-of-bounds, and unmapped codes falling back to ``default_height_m``).
+      mapped to heights in meters via ``class_heights``. Nodata, NaN, and
+      out-of-bounds pixels get ``pd.NA`` and ``default_height_m``, unmapped
+      codes get ``default_height_m``, and non-integer codes (including
+      ``+inf`` and ``-inf``) raise ``ValueError``.
 
     Sample coordinates in WGS84 (``EPSG:4326``) are reprojected automatically
     into the raster's native CRS when the raster uses a projected or
-    non-WGS84 CRS.
+    non-WGS84 CRS. A GeoTIFF path is read through a ``TifProcessor`` that is
+    cleaned up after each ``sample()`` call; a ``TifProcessor`` you pass is
+    never cleaned up.
     """
 
     def __init__(
@@ -276,15 +277,38 @@ class RasterClutterSource(ClutterSource):
     def source_name(self) -> str:
         return self._name
 
-    @contextmanager
-    def _open_dataset(self) -> Iterator[rasterio.DatasetReader]:
+    def _sample_processor(
+        self,
+        processor: TifProcessor,
+        lat_arr: NDArray[np.float64],
+        lon_arr: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
+        if self._band > processor.count:
+            raise ValueError(
+                f"Requested band {self._band} exceeds raster band count "
+                f"{processor.count}."
+            )
+        return processor.sample_by_coordinates(
+            list(zip(lon_arr.tolist(), lat_arr.tolist())),
+            crs=WGS84,
+            masked=True,
+            band=self._band,
+        )
+
+    def _sample_band(
+        self, lat_arr: NDArray[np.float64], lon_arr: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Band values at the points, NaN where masked or outside the raster."""
         if self._tif_processor is not None:
-            with self._tif_processor.open_dataset() as src:
-                yield src
-        else:
-            assert self._path is not None
-            with rasterio.open(self._path) as src:
-                yield src
+            return self._sample_processor(self._tif_processor, lat_arr, lon_arr)
+        assert self._path is not None
+        with rasterio.open(self._path) as src:
+            count = src.count
+        processor = TifProcessor(self._path, mode="single" if count == 1 else "multi")
+        try:
+            return self._sample_processor(processor, lat_arr, lon_arr)
+        finally:
+            processor.cleanup()
 
     def sample(
         self,
@@ -304,42 +328,13 @@ class RasterClutterSource(ClutterSource):
                 source_name=self.source_name,
             )
 
-        with self._open_dataset() as src:
-            if self._band > src.count:
-                raise ValueError(
-                    f"Requested band {self._band} exceeds raster band count {src.count}."
-                )
-            if src.crs is not None and src.crs != _WGS84_CRS:
-                xs, ys = warp_transform(
-                    _WGS84_CRS, src.crs, lon_arr.tolist(), lat_arr.tolist()
-                )
-                coords = list(zip(xs, ys))
-            else:
-                coords = list(zip(lon_arr.tolist(), lat_arr.tolist()))
-
-            sampled = list(src.sample(coords, indexes=self._band, masked=True))
-
-        explicit_nodata_is_nan = (
-            self._nodata is not None and np.isnan(self._nodata)
-        )
-
-        def _is_missing(item: Any) -> bool:
-            if bool(np.ma.is_masked(item)):
-                return True
-            if self._nodata is not None:
-                val = float(np.asarray(item.data).ravel()[0])
-                if explicit_nodata_is_nan:
-                    return bool(np.isnan(val))
-                return val == self._nodata
-            return False
+        values = self._sample_band(lat_arr, lon_arr)
+        missing = np.isnan(values)
+        if self._nodata is not None:
+            missing |= values == self._nodata
 
         if self._class_heights is None:
-            heights = np.empty(n, dtype=np.float64)
-            for idx, item in enumerate(sampled):
-                if _is_missing(item):
-                    heights[idx] = self._default_height_m
-                else:
-                    heights[idx] = float(np.asarray(item.data).ravel()[0])
+            heights = np.where(missing, self._default_height_m, values)
             heights = validate_clutter_heights(
                 heights, expected_len=n, name="clutter_heights_m"
             )
@@ -351,12 +346,11 @@ class RasterClutterSource(ClutterSource):
 
         heights = np.empty(n, dtype=np.float64)
         classes: list[Optional[int]] = []
-        for idx, item in enumerate(sampled):
-            if _is_missing(item):
+        for idx, val in enumerate(values.tolist()):
+            if missing[idx]:
                 classes.append(None)
                 heights[idx] = self._default_height_m
             else:
-                val = float(np.asarray(item.data).ravel()[0])
                 if not np.isfinite(val) or not val.is_integer():
                     raise ValueError(
                         f"Categorical clutter raster contains non-integer value {val!r}."
@@ -467,65 +461,21 @@ def _load_handler_processors(
     return [proc for proc in loaded if proc is not None]
 
 
-def _sample_tif_processors(
+def _sample_and_clean_up(
     processors: list[TifProcessor],
     lats: NDArray[np.float64],
     lons: NDArray[np.float64],
     *,
     extra_nodata: Optional[float] = None,
-) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
-    """Sample band 1 at WGS84 coordinates across one or more ``TifProcessor`` tiles."""
-    n = len(lats)
-    values = np.full(n, np.nan, dtype=np.float64)
-    valid = np.zeros(n, dtype=bool)
-    if n == 0 or not processors:
-        return values, valid
-
+) -> NDArray[np.float64]:
+    """Sample band 1 across a handler's tiles, then clean the tiles up."""
     try:
-        for proc in processors:
-            remaining = np.flatnonzero(~valid)
-            if remaining.size == 0:
-                break
-            with proc.open_dataset() as src:
-                rem_lons = lons[remaining]
-                rem_lats = lats[remaining]
-                if src.crs is not None and src.crs != _WGS84_CRS:
-                    xs_list, ys_list = warp_transform(
-                        _WGS84_CRS, src.crs, rem_lons.tolist(), rem_lats.tolist()
-                    )
-                    xs = np.asarray(xs_list, dtype=np.float64)
-                    ys = np.asarray(ys_list, dtype=np.float64)
-                else:
-                    xs = rem_lons
-                    ys = rem_lats
-
-                left, bottom, right, top = src.bounds
-                in_bounds = (
-                    (xs >= left) & (xs <= right) & (ys >= bottom) & (ys <= top)
-                )
-                sub_indices = np.flatnonzero(in_bounds)
-                if sub_indices.size == 0:
-                    continue
-
-                coords = list(zip(xs[sub_indices].tolist(), ys[sub_indices].tolist()))
-                sampled = list(src.sample(coords, indexes=1, masked=True))
-
-            for local_pos, item in enumerate(sampled):
-                if bool(np.ma.is_masked(item)):
-                    continue
-                val = float(np.asarray(item.data).ravel()[0])
-                if not np.isfinite(val):
-                    continue
-                if extra_nodata is not None and val == extra_nodata:
-                    continue
-                target_idx = int(remaining[sub_indices[local_pos]])
-                values[target_idx] = val
-                valid[target_idx] = True
+        return _sample_processors(
+            processors, lons, lats, crs=WGS84, extra_nodata=extra_nodata
+        )
     finally:
         for proc in processors:
             proc.cleanup()
-
-    return values, valid
 
 
 _GLOBAL_STACK_WARNING_EMITTED: bool = False
@@ -740,7 +690,7 @@ class GlobalStackClutterSource(ClutterSource):
             ensure_available=self._ensure_available,
             extra_kwargs=load_kwargs,
         )
-        vals, valid = _sample_tif_processors(
+        vals = _sample_and_clean_up(
             processors,
             sub_lats,
             sub_lons,
@@ -748,9 +698,9 @@ class GlobalStackClutterSource(ClutterSource):
         )
         results: dict[int, float] = {}
         for pos, orig_idx in enumerate(indices):
-            if not valid[pos]:
-                continue
             val = float(vals[pos])
+            if np.isnan(val):
+                continue
             if (val > 0.0) if strictly_positive else (val >= 0.0):
                 results[orig_idx] = val
         return results
@@ -778,7 +728,7 @@ class GlobalStackClutterSource(ClutterSource):
             wc_geom,
             ensure_available=self._ensure_available,
         )
-        wc_vals, wc_valid = _sample_tif_processors(
+        wc_vals = _sample_and_clean_up(
             wc_processors,
             lat_arr,
             lon_arr,
@@ -788,11 +738,10 @@ class GlobalStackClutterSource(ClutterSource):
         land_cover_codes: list[Optional[int]] = []
         built_up_indices: list[int] = []
         canopy_indices: list[int] = []
-        for idx in range(n):
-            if not wc_valid[idx]:
+        for idx, val in enumerate(wc_vals.tolist()):
+            if np.isnan(val):
                 land_cover_codes.append(None)
                 continue
-            val = float(wc_vals[idx])
             if not val.is_integer():
                 raise ValueError(
                     f"WorldCover raster contains non-integer class code {val!r}."

@@ -21,6 +21,7 @@ import rasterio
 from rasterio.coords import BoundingBox
 from rasterio.crs import CRS
 from rasterio.transform import from_bounds
+from rasterio.warp import transform_bounds
 from shapely.geometry import box
 
 from _tif_fakes import (
@@ -33,7 +34,7 @@ from _tif_fakes import (
     RGBA,
     TWO_BANDS,
 )
-from gigaspatial.processing.tif_processor import TifProcessor
+from gigaspatial.processing.tif_processor import TifProcessor, _sample_processors
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -876,6 +877,71 @@ def test_point_samples_reject_a_band_that_is_not_in_the_raster(
 
     with pytest.raises(ValueError, match="band"):
         tp.sample_by_coordinates(POINTS, band=band, masked=masked)
+
+
+# Pixel-column centres of a DEFAULT_BOUNDS tile, then a point east of it.
+TILE_LONS = [0.005, 0.015, 0.025, 0.035, 0.1]
+TILE_LATS = [0.02] * 5
+
+
+def uint8_columns(*values) -> np.ndarray:
+    return np.tile(np.array([values], dtype=np.uint8), (4, 1))
+
+
+def test_sample_processors_extra_nodata_falls_through_to_the_next_overlapping_tile(
+    local_rasters,
+):
+    bounds_3857 = transform_bounds("EPSG:4326", "EPSG:3857", *DEFAULT_BOUNDS)
+    first = TifProcessor(
+        local_rasters.put("first.tif", uint8_columns(0, 5, 0, 0), nodata=None),
+        data_store=local_rasters.store,
+    )
+    second = TifProcessor(
+        local_rasters.put(
+            "second.tif",
+            uint8_columns(7, 8, 0, 9),
+            bounds=bounds_3857,
+            crs="EPSG:3857",
+            nodata=9,
+        ),
+        data_store=local_rasters.store,
+    )
+    try:
+        values = _sample_processors(
+            [first, second], TILE_LONS, TILE_LATS, extra_nodata=0.0
+        )
+    finally:
+        first.cleanup()
+        second.cleanup()
+
+    np.testing.assert_array_equal(values, [7.0, 5.0, np.nan, np.nan, np.nan])
+
+
+def test_sample_processors_never_cleans_up_the_processors(local_rasters, monkeypatch):
+    processors = [
+        TifProcessor(
+            local_rasters.put(name, uint8_columns(*[value] * 4), nodata=None),
+            data_store=local_rasters.store,
+        )
+        for name, value in [("nodata.tif", 255), ("valid.tif", 4)]
+    ]
+    cleaned_up = []
+    try:
+        monkeypatch.setattr(
+            TifProcessor, "cleanup", lambda self: cleaned_up.append(self)
+        )
+
+        values = _sample_processors(
+            processors, TILE_LONS, TILE_LATS, extra_nodata=255.0
+        )
+
+        assert cleaned_up == []
+        assert all(Path(tp._temp_dir).exists() for tp in processors)
+    finally:
+        monkeypatch.undo()
+        for tp in processors:
+            tp.cleanup()
+    np.testing.assert_array_equal(values, [4.0, 4.0, 4.0, 4.0, np.nan])
 
 
 def test_sample_by_polygons_one_statistic(local_rasters):

@@ -93,6 +93,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+-   `RasterClutterSource` treats a NaN data pixel like nodata: a continuous raster gives `default_height_m`, and a categorical raster gives `pd.NA` with `default_height_m`. Before, a NaN pixel in a raster that didn't declare NaN as nodata raised `ValueError`. A `+inf` or `-inf` pixel still raises. A clutter raster without a CRS now raises `ValueError`; before, the WGS84 points were read as if they were in the raster's own coordinates. Both clutter sources now read pixels through `TifProcessor.sample_by_coordinates`; `clutter="global_stack"` heights and classes and the Ofcom benchmark results are unchanged.
+
 -   `map_rasters` on bare points now raises `TypeError` when given keywords for rasterio's sampler, because sampling defaults to `masked=True`. Pass `masked=False` with them.
 
 -   `TifProcessor.sample_by_coordinates` returns shape `(0, count)` for an empty coordinate list in `multi` mode, where it returned shape `(0,)`.
