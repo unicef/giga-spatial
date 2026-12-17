@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   Added `crs`, `masked`, and `band` keyword arguments to `TifProcessor.sample_by_coordinates`. `crs` reprojects the points from that CRS to the raster's CRS, and raises `ValueError` on a raster without a CRS. `masked=True` returns `float64` with NaN at nodata pixels (including NaN nodata) and at points outside the raster, using the dataset mask; in `rgba` mode the red, green, and blue channels are also NaN where band 4 is 0, and colour modes return a dict of float arrays. `band` reads one band as a 1D array in every mode. The defaults keep today's results. `TifProcessor.nodata` is now typed `Optional[float]`, matching what rasterio returns (it was annotated `int`).
+
 -   Added `ViewshedResult.plot()`, an interactive Plotly figure of a viewshed (`visible` or `clearance_m`) with optional target points.
 
 -   **Pure-NumPy single-observer viewshed and 1-core timing benchmark (`gigaspatial/processing/elevation/viewshed.py`, `gigaspatial/processing/elevation/__init__.py`, `benchmarks/elevation_viewshed/speed.py`, `docs/api/processing.md`)**
@@ -91,6 +93,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+-   `TifProcessor.sample_by_coordinates` returns shape `(0, count)` for an empty coordinate list in `multi` mode, where it returned shape `(0,)`.
+
 -   **`calculate_distance` Earth radius and clamp (`gigaspatial/processing/geo.py`)**
     -   Changed the default `R` of `calculate_distance` to 6,371,009 m (was 6,371,000 m), the radius osmnx uses for road lengths, so great-circle distances and spatial network lengths use the same Earth. Distances grow by about 0.14 m per 100 km. Pass `R=6_371_000.0` to get the old values. The name, arguments and import paths are unchanged.
     -   Clamped the haversine term to 1 before the square root, so rounding near opposite sides of the Earth cannot produce NaN. We found no float64 input that produced NaN before; this is a guard, and those points return half the circumference as before.
@@ -104,6 +108,8 @@ All notable changes to this project will be documented in this file.
     -   **Breaking change:** configured `LOSAnalyzerConfig` with Pydantic `extra="forbid"` so unknown keyword arguments raise a validation error instead of silently falling back to default Earth curvature settings, and explicitly rejected the erroneous legacy docstring key `effective_earth_factor` with a clear error pointing to `k_factor_median`.
 
 ### Fixed
+
+-   A `TifProcessor` whose construction fails after its working file is set up, for example `mode="single"` on a two-band file, now deletes its temporary directory before raising. Before, the directory stayed on disk until the processor was garbage-collected.
 
 -   **Spatial network searches beyond half the Earth's circumference (`gigaspatial/processing/geodesy.py`)**
     -   Fixed `meters_to_chord` for distances of half the Earth's circumference (about 20,015 km) or more. The chord shrank back towards zero, or was NaN for `np.inf`, so `SpatialNetwork.from_points`, `SpatialNetwork.from_point_sets` and `SpatialNetwork.connect_points` with `connect="distance"` and a larger `max_distance` dropped the farthest targets. These distances, including `np.inf`, now give a chord of 2.0, so every target is found.

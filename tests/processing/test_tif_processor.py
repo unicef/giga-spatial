@@ -10,6 +10,7 @@ All rasters are tiny synthetic GeoTIFFs; nothing touches the network.
 """
 
 import copy
+import tempfile
 from pathlib import Path
 
 import geopandas as gpd
@@ -169,6 +170,23 @@ def test_mode_rejects_other_band_counts(local_rasters, mode, bands, message):
 
     with pytest.raises(ValueError, match=message):
         TifProcessor(path, data_store=local_rasters.store, mode=mode)
+
+
+def test_failed_construction_leaves_no_temp_dir(local_rasters, tmp_path, monkeypatch):
+    path = local_rasters.put("a.tif", TWO_BANDS)
+    temp_root = tmp_path / "temp_root"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+
+    # Checked while the exception is alive: its traceback keeps the processor
+    # referenced, so `__del__` can't be what removes the directory.
+    try:
+        TifProcessor(path, data_store=local_rasters.store, mode="single")
+    except ValueError as error:
+        assert "SINGLE mode requires a 1-band" in str(error)
+        assert list(temp_root.iterdir()) == []
+    else:
+        pytest.fail("construction should have raised")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -603,6 +621,7 @@ def test_reproject_to_is_removed():
 # ─────────────────────────────────────────────────────────────────────────────
 
 POINTS = [(0.005, 0.035), (0.035, 0.005)]
+OUTSIDE_POINT = (10.5, 10.5)
 NORTH_WEST = box(0.0, 0.02, 0.02, 0.04)  # pixels 1, 2, 5, 6
 SOUTH_EAST = box(0.02, 0.0, 0.04, 0.02)  # pixels 11, 12, 15, 16
 OUTSIDE = box(10, 10, 11, 11)
@@ -650,7 +669,213 @@ def test_sample_by_coordinates_colour_modes_return_a_dict_per_channel(
 
     samples = tp.sample_by_coordinates(POINTS)
 
+    assert all(isinstance(v, list) for v in samples.values())
     assert {k: [float(x) for x in v] for k, v in samples.items()} == expected
+
+
+def test_point_samples_return_raw_nodata_by_default(local_rasters):
+    data = BAND.copy()
+    data[0, 0] = DEFAULT_NODATA
+    tp = TifProcessor(local_rasters.put("a.tif", data), data_store=local_rasters.store)
+
+    samples = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT])
+
+    assert samples.dtype == np.float32
+    np.testing.assert_array_equal(samples, [DEFAULT_NODATA, 16.0, DEFAULT_NODATA])
+
+
+def test_point_samples_outside_a_raster_without_nodata_are_zero_by_default(
+    local_rasters,
+):
+    path = local_rasters.put("a.tif", nodata=None)
+    tp = TifProcessor(path, data_store=local_rasters.store)
+
+    np.testing.assert_array_equal(tp.sample_by_coordinates([OUTSIDE_POINT]), [0.0])
+
+
+def test_point_samples_reproject_coordinates_given_in_another_crs(local_rasters):
+    metres = (0.0, 0.0, 4452.78, 4452.78)  # DEFAULT_BOUNDS in EPSG:3857
+    path = local_rasters.put("a.tif", bounds=metres, crs="EPSG:3857")
+    tp = TifProcessor(path, data_store=local_rasters.store)
+
+    samples = tp.sample_by_coordinates(POINTS, crs="EPSG:4326")
+
+    np.testing.assert_array_equal(samples, [1.0, 16.0])
+
+
+def test_point_samples_in_another_crs_need_a_raster_crs(local_rasters):
+    tp = TifProcessor(
+        local_rasters.put("a.tif", crs=None), data_store=local_rasters.store
+    )
+
+    np.testing.assert_array_equal(tp.sample_by_coordinates(POINTS), [1.0, 16.0])
+    with pytest.raises(ValueError, match="no CRS"):
+        tp.sample_by_coordinates(POINTS, crs="EPSG:4326")
+
+
+def test_masked_point_samples_are_nan_at_nodata_and_outside(local_rasters):
+    data = BAND.copy()
+    data[0, 0] = DEFAULT_NODATA
+    tp = TifProcessor(local_rasters.put("a.tif", data), data_store=local_rasters.store)
+
+    samples = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT], masked=True)
+
+    assert samples.dtype == np.float64
+    np.testing.assert_array_equal(samples, [np.nan, 16.0, np.nan])
+
+
+def test_masked_point_samples_outside_a_raster_without_nodata_are_nan(local_rasters):
+    tp = TifProcessor(
+        local_rasters.put("a.tif", nodata=None), data_store=local_rasters.store
+    )
+
+    samples = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT], masked=True)
+
+    np.testing.assert_array_equal(samples, [1.0, 16.0, np.nan])
+
+
+def test_masked_multi_band_samples_have_a_column_per_band(local_rasters):
+    data = TWO_BANDS.copy()
+    data[:, 0, 0] = DEFAULT_NODATA
+    path = local_rasters.put("a.tif", data)
+    tp = TifProcessor(path, data_store=local_rasters.store, mode="multi")
+
+    samples = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT], masked=True)
+
+    assert samples.dtype == np.float64
+    np.testing.assert_array_equal(
+        samples, [[np.nan, np.nan], [16.0, 160.0], [np.nan, np.nan]]
+    )
+
+
+def test_masked_rgb_samples_are_float_arrays_per_channel(local_rasters):
+    path = local_rasters.put("a.tif", RGB)
+    tp = TifProcessor(path, data_store=local_rasters.store, mode="rgb")
+
+    samples = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT], masked=True)
+
+    assert list(samples) == ["red", "green", "blue"]
+    assert all(v.dtype == np.float64 and v.shape == (3,) for v in samples.values())
+    np.testing.assert_array_equal(samples["green"], [101.0, 116.0, np.nan])
+
+
+def test_masked_rgba_colour_channels_are_nan_where_band_4_is_zero(local_rasters):
+    data = RGBA.copy()
+    data[3, 0, 0] = 0
+    path = local_rasters.put("a.tif", data)
+    tp = TifProcessor(path, data_store=local_rasters.store, mode="rgba")
+
+    samples = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT], masked=True)
+
+    assert all(v.dtype == np.float64 for v in samples.values())
+    np.testing.assert_array_equal(samples["red"], [np.nan, 16.0, np.nan])
+    np.testing.assert_array_equal(samples["blue"], [np.nan, 216.0, np.nan])
+    np.testing.assert_array_equal(samples["alpha"], [0.0, 255.0, np.nan])
+
+
+def test_masked_rgba_samples_from_a_file_with_an_alpha_band(tmp_path):
+    data = np.full((4, 4, 4), 7, dtype=np.uint8)
+    data[3] = 255
+    data[3, 0, 0] = 0
+    path = tmp_path / "alpha.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=4,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_bounds(*DEFAULT_BOUNDS, width=4, height=4),
+        photometric="RGB",
+        alpha="YES",
+    ) as dst:
+        dst.write(data)
+    tp = TifProcessor(str(path), mode="rgba")
+
+    samples = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT], masked=True)
+
+    np.testing.assert_array_equal(samples["green"], [np.nan, 7.0, np.nan])
+    np.testing.assert_array_equal(samples["alpha"], [0.0, 255.0, np.nan])
+
+
+@pytest.mark.parametrize(
+    "mode, band, expected",
+    [
+        ("single", 1, [1.0, 16.0]),
+        ("rgb", 2, [101.0, 116.0]),
+        ("rgba", 3, [201.0, 216.0]),
+        ("multi", 2, [10.0, 160.0]),
+    ],
+)
+def test_point_samples_of_one_band_are_1d_in_every_mode(
+    local_rasters, mode, band, expected
+):
+    path = local_rasters.put("a.tif", BANDS_FOR_MODE[mode])
+    tp = TifProcessor(path, data_store=local_rasters.store, mode=mode)
+
+    raw = tp.sample_by_coordinates(POINTS, band=band)
+    masked = tp.sample_by_coordinates(POINTS + [OUTSIDE_POINT], band=band, masked=True)
+
+    assert raw.shape == (2,)
+    np.testing.assert_array_equal(raw, expected)
+    assert masked.dtype == np.float64
+    np.testing.assert_array_equal(masked, expected + [np.nan])
+
+
+def test_masked_rgba_colour_band_is_nan_where_band_4_is_zero(local_rasters):
+    data = RGBA.copy()
+    data[3, 0, 0] = 0
+    tp = TifProcessor(
+        local_rasters.put("a.tif", data), data_store=local_rasters.store, mode="rgba"
+    )
+
+    np.testing.assert_array_equal(
+        tp.sample_by_coordinates(POINTS, band=1, masked=True), [np.nan, 16.0]
+    )
+    np.testing.assert_array_equal(
+        tp.sample_by_coordinates(POINTS, band=4, masked=True), [0.0, 255.0]
+    )
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("mode, shape", [("single", (0,)), ("multi", (0, 2))])
+def test_point_samples_of_no_coordinates_are_empty_arrays(
+    local_rasters, mode, shape, masked
+):
+    path = local_rasters.put("a.tif", BANDS_FOR_MODE[mode])
+    tp = TifProcessor(path, data_store=local_rasters.store, mode=mode)
+
+    assert tp.sample_by_coordinates([], masked=masked).shape == shape
+    assert tp.sample_by_coordinates(np.empty((0, 2)), masked=masked).shape == shape
+    assert tp.sample_by_coordinates([], band=1, masked=masked).shape == (0,)
+    assert tp.sample_by_coordinates([], crs="EPSG:3857", masked=masked).shape == shape
+
+
+@pytest.mark.parametrize("mode", ["rgb", "rgba"])
+def test_colour_samples_of_no_coordinates_are_empty_per_channel(local_rasters, mode):
+    path = local_rasters.put("a.tif", BANDS_FOR_MODE[mode])
+    tp = TifProcessor(path, data_store=local_rasters.store, mode=mode)
+
+    raw = tp.sample_by_coordinates([])
+    masked = tp.sample_by_coordinates([], masked=True)
+
+    assert all(v == [] for v in raw.values())
+    assert all(v.shape == (0,) and v.dtype == np.float64 for v in masked.values())
+    assert tp.sample_by_coordinates([], band=2).shape == (0,)
+
+
+@pytest.mark.parametrize("band", [True, False, 0, 3, 1.0])
+@pytest.mark.parametrize("masked", [False, True])
+def test_point_samples_reject_a_band_that_is_not_in_the_raster(
+    local_rasters, band, masked
+):
+    path = local_rasters.put("a.tif", TWO_BANDS)
+    tp = TifProcessor(path, data_store=local_rasters.store, mode="multi")
+
+    with pytest.raises(ValueError, match="band"):
+        tp.sample_by_coordinates(POINTS, band=band, masked=masked)
 
 
 def test_sample_by_polygons_one_statistic(local_rasters):
