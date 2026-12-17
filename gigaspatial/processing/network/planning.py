@@ -13,10 +13,10 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra, minimum_spanning_tree
 from scipy.spatial import cKDTree
 
+from gigaspatial.processing.geodesy import haversine, meters_to_chord, unit_vectors
 from gigaspatial.processing.network._arrays import as_positions
 from gigaspatial.processing.network.algorithms import _OWN_TREE_SIZE, Graph, _dijkstra_blocks
 from gigaspatial.processing.network.editing import _concat_tables, _with_columns
-from gigaspatial.processing.network.geodesy import haversine, meters_to_chord, unit_vectors
 from gigaspatial.processing.network.kinds import EDGE_KINDS, as_kinds
 
 if TYPE_CHECKING:

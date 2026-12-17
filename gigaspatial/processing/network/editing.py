@@ -10,8 +10,8 @@ import shapely
 from scipy.spatial import cKDTree
 
 from gigaspatial.config import config
+from gigaspatial.processing.geodesy import WGS84, chord_to_meters, meters_to_chord, unit_vectors
 from gigaspatial.processing.network._arrays import as_positions, next_keys, repeated_rows
-from gigaspatial.processing.network.geodesy import WGS84, chord_to_meters, meters_to_chord, unit_vectors
 from gigaspatial.processing.network.kinds import EDGE_KINDS, NODE_KINDS, as_kinds
 from gigaspatial.processing.network.points import is_wgs84, point_coordinates, points_table
 

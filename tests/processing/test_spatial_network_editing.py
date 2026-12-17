@@ -6,8 +6,8 @@ import pytest
 from pyproj import Transformer
 from shapely.geometry import LineString, box
 
+from gigaspatial.processing.geodesy import haversine
 from gigaspatial.processing.network import SpatialNetwork
-from gigaspatial.processing.network.geodesy import haversine
 from gigaspatial.processing.network.kinds import EDGE_KINDS, NODE_KINDS
 
 UTM_35S = "EPSG:32735"

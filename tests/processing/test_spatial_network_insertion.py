@@ -5,8 +5,8 @@ import pytest
 import shapely
 from shapely.geometry import LineString, Point
 
+from gigaspatial.processing.geodesy import haversine, line_lengths
 from gigaspatial.processing.network import SpatialNetwork
-from gigaspatial.processing.network.geodesy import haversine, line_lengths
 
 M = 1 / 111_195  # one meter of latitude, in degrees
 

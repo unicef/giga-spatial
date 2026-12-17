@@ -4,8 +4,8 @@ import pandas as pd
 import pytest
 
 import gigaspatial.processing.network.algorithms as algorithms
+from gigaspatial.processing.geodesy import haversine, line_lengths
 from gigaspatial.processing.network import SpatialNetwork
-from gigaspatial.processing.network.geodesy import haversine, line_lengths
 
 
 def line(directed=True, lengths=(10.0, 20.0, 30.0)):

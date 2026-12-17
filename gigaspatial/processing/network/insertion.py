@@ -11,15 +11,15 @@ from pyproj import Transformer
 from scipy.spatial import cKDTree
 
 from gigaspatial.processing.geo import estimate_utm_crs_with_fallback
-from gigaspatial.processing.network._arrays import next_keys
-from gigaspatial.processing.network.editing import LOGGER, _concat_tables, _with_columns
-from gigaspatial.processing.network.geodesy import (
+from gigaspatial.processing.geodesy import (
     WGS84,
     chord_to_meters,
     haversine,
     line_lengths,
     unit_vectors,
 )
+from gigaspatial.processing.network._arrays import next_keys
+from gigaspatial.processing.network.editing import LOGGER, _concat_tables, _with_columns
 from gigaspatial.processing.network.points import check_connect, cross_set_links, points_table
 
 # Edges points are never joined to: the connections of earlier insertions.
