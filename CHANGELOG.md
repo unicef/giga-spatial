@@ -95,6 +95,11 @@ All notable changes to this project will be documented in this file.
     -   Changed the default `R` of `calculate_distance` to 6,371,009 m (was 6,371,000 m), the radius osmnx uses for road lengths, so great-circle distances and spatial network lengths use the same Earth. Distances grow by about 0.14 m per 100 km. Pass `R=6_371_000.0` to get the old values. The name, arguments and import paths are unchanged.
     -   Clamped the haversine term to 1 before the square root, so rounding near opposite sides of the Earth cannot produce NaN. We found no float64 input that produced NaN before; this is a guard, and those points return half the circumference as before.
 
+-   **`ValueError` on non-finite nearest-neighbour coordinates (`gigaspatial/generators/poi.py`, `gigaspatial/core/schemas/entity.py`, `gigaspatial/processing/buildings_engine.py`)**
+    -   `PoiViewGenerator.map_nearest_points`, `EntityTable.get_nearest_neighbors` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` raise `ValueError` when a point of interest, a target, a building centroid or the query has a NaN, missing or infinite latitude or longitude, and the message says how many rows are affected. Before, SciPy's KD-tree raised a `ValueError` that named no rows.
+    -   `nearest_buildings_to_pois` used to log that error and skip the building file, leaving its points of interest at `inf`. Only a failure to load a file's centroids is still logged and skipped; this error, and any other raised after loading, now propagates.
+    -   `get_nearest_neighbors` checks the query even when the table is empty, where it used to return an empty table, and raises `ValueError` for a `k` that is a bool or below 1.
+
 -   **Strict `LOSAnalyzerConfig` validation (`gigaspatial/processing/elevation/los_analyzer.py`)**
     -   **Breaking change:** configured `LOSAnalyzerConfig` with Pydantic `extra="forbid"` so unknown keyword arguments raise a validation error instead of silently falling back to default Earth curvature settings, and explicitly rejected the erroneous legacy docstring key `effective_earth_factor` with a clear error pointing to `k_factor_median`.
 
@@ -102,6 +107,10 @@ All notable changes to this project will be documented in this file.
 
 -   **Spatial network searches beyond half the Earth's circumference (`gigaspatial/processing/geodesy.py`)**
     -   Fixed `meters_to_chord` for distances of half the Earth's circumference (about 20,015 km) or more. The chord shrank back towards zero, or was NaN for `np.inf`, so `SpatialNetwork.from_points`, `SpatialNetwork.from_point_sets` and `SpatialNetwork.connect_points` with `connect="distance"` and a larger `max_distance` dropped the farthest targets. These distances, including `np.inf`, now give a chord of 2.0, so every target is found.
+
+-   **Nearest neighbours on the sphere (`gigaspatial/processing/geodesy.py`, `gigaspatial/generators/poi.py`, `gigaspatial/core/schemas/entity.py`, `gigaspatial/processing/buildings_engine.py`)**
+    -   `PoiViewGenerator.map_nearest_points`, `EntityTable.get_nearest_neighbors` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` built their KD-tree on latitude and longitude in degrees, which over-weights east-west offsets away from the equator and puts 179.9° and -179.9° on opposite sides of the world. On 2,006 Namibia schools and 152 transmission nodes, `map_nearest_points` picked a farther node for 33 schools (1.65%): 480 m farther at the median and 7,860 m at most. All three now search a KD-tree on 3D unit vectors, so they return the point with the smallest great-circle distance, including near the poles and across the antimeridian. Some nearest IDs and distances change. Column names, and distances in meters at 6,371,009 m, are unchanged.
+    -   Fixed `EntityTable.get_nearest_neighbors` for `k=1`, which raised `TypeError`, and for `k` larger than the table, which raised `IndexError`. It now returns the nearest entity, or every entity, nearest first. An empty table caches its empty index instead of rebuilding it on every call.
 
 -   **GHSL `GHS_BUILT_H` download folder (`gigaspatial/handlers/ghsl.py`)**
     -   Mapped `GHS_BUILT_H_ANBH` and `GHS_BUILT_H_AGBH` to JRC's shared `GHS_BUILT_H_GLOBE_<release>` parent directory instead of `<product>_GLOBE_<release>`, fixing HTTP 404 errors when fetching live building-height tiles.

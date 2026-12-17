@@ -34,11 +34,11 @@ import numpy as np
 import geopandas as gpd
 from shapely.geometry import Point, Polygon, MultiPolygon
 from shapely import wkt, wkb
-from scipy.spatial import cKDTree
 import networkx as nx
 from tqdm import tqdm
 
 from gigaspatial.processing.entity_processor import EntityProcessor
+from gigaspatial.processing.geodesy import GreatCircleIndex
 from gigaspatial.processing.network import SpatialNetwork
 from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.core.io.local_data_store import LocalDataStore
@@ -255,9 +255,7 @@ class EntityTable(BaseModel, Generic[E]):
 
     entities: List[E] = Field(default_factory=list)
     entity_class: Optional[Type[E]] = Field(default=None, exclude=True)
-    _cached_kdtree: Optional[cKDTree] = PrivateAttr(
-        default=None
-    )  # Internal cache for the KDTree
+    _cached_index: Optional[GreatCircleIndex] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _infer_entity_class(self) -> "EntityTable":
@@ -690,9 +688,10 @@ class EntityTable(BaseModel, Generic[E]):
         self, lat: float, lon: float, k: int = 5
     ) -> "EntityTable[E]":
         """
-        Find k nearest neighbors to a given set of coordinates.
+        Find the k entities nearest to a point by great-circle distance.
 
-        Uses an internal KDTree cache to accelerate repeated lookups.
+        Uses a cached spatial index to accelerate repeated lookups; call
+        ``clear_cache()`` after changing ``entities``.
 
         Args:
             lat: Query latitude.
@@ -700,19 +699,21 @@ class EntityTable(BaseModel, Generic[E]):
             k: Number of neighbors to return. Defaults to 5.
 
         Returns:
-            New EntityTable containing the k nearest entities.
+            New EntityTable with the k nearest entities, nearest first, or
+            every entity if the table has fewer than k.
+
+        Raises:
+            ValueError: If ``k`` is not a positive integer or the query
+                latitude or longitude is not finite, even on an empty table.
         """
-        if not self.is_point_entity:
-            return self.__class__(entities=[])
+        if self._cached_index is None:
+            coords = self.to_coordinate_vector()
+            self._cached_index = GreatCircleIndex(coords[:, 0], coords[:, 1])
 
-        if not self._cached_kdtree:
-            self._build_kdtree()
-
-        if not self._cached_kdtree:
-            return self.__class__(entities=[])
-
-        _, indices = self._cached_kdtree.query([[lat, lon]], k=k)
-        return self.__class__(entities=[self.entities[i] for i in indices[0]])
+        _, indices = self._cached_index.query([lat], [lon], k=k)
+        return self.__class__(
+            entities=[self.entities[i] for i in np.reshape(indices, -1) if i >= 0]
+        )
 
     def to_distance_graph(
         self,
@@ -813,26 +814,14 @@ class EntityTable(BaseModel, Generic[E]):
             index=pd.Index([e.id for e in self.entities], name="node_id"),
         )
 
-    def _build_kdtree(self):
-        """Build and cache the KDTree from entity point coordinates."""
-        if not self.is_point_entity:
-            self._cached_kdtree = None
-            return
-        coords = self.to_coordinate_vector()
-        if coords.size > 0:
-            logger.debug("Building KDTree for %d entities.", len(self.entities))
-            self._cached_kdtree = cKDTree(coords)
-        else:
-            logger.warning("EntityTable is empty, skipping KDTree build.")
-
     @staticmethod
     def _enum_value(value: object) -> object:
         """Return a primitive enum value when value is an enum instance."""
         return getattr(value, "value", value)
 
     def clear_cache(self):
-        """Clear the internal KDTree spatial index cache."""
-        self._cached_kdtree = None
+        """Clear the cached spatial index used by ``get_nearest_neighbors``."""
+        self._cached_index = None
 
     def to_file(
         self,

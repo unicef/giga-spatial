@@ -497,3 +497,54 @@ def test_missing_crs_raises_value_error_across_all_entry_points(tmp_path, single
             pois_gdf=pois_no_crs,
             search_radius_m=500.0,
         )
+
+
+def _single_file_engine_inputs(tmp_path, centroids: np.ndarray):
+    fp = tmp_path / "buildings.parquet"
+    fp.write_bytes(b"")
+    return [fp], _make_fake_handler({fp: centroids}, [fp])
+
+
+def test_nearest_buildings_to_pois_uses_great_circle_distance(tmp_path, great_circle_case):
+    from gigaspatial.processing.geodesy import haversine
+
+    case = great_circle_case
+    building_files, handler = _single_file_engine_inputs(
+        tmp_path, np.column_stack([case.target_lon, case.target_lat])
+    )
+    pois = gpd.GeoDataFrame(
+        {"poi_id": ["arctic", "fiji"]},
+        geometry=gpd.points_from_xy(case.query_lon, case.query_lat),
+        crs="EPSG:4326",
+    )
+    res = GoogleMSBuildingsEngine.nearest_buildings_to_pois(
+        handler=handler, building_files=building_files, pois_gdf=pois, search_radius_m=50_000.0
+    )
+
+    nearest = [case.target_ids.index(i) for i in case.nearest]
+    expected = haversine(
+        case.query_lat, case.query_lon, case.target_lat[nearest], case.target_lon[nearest]
+    )
+    np.testing.assert_allclose(
+        res.distances_m.loc[["arctic", "fiji"]].values, expected, rtol=0, atol=1e-6
+    )
+
+
+def test_nearest_buildings_to_pois_raises_on_non_finite_coordinates(tmp_path):
+    pois = gpd.GeoDataFrame(
+        {"poi_id": ["a", "b"]}, geometry=[Point(30.0, -1.95), Point(30.1, -1.95)], crs="EPSG:4326"
+    )
+    building_files, handler = _single_file_engine_inputs(
+        tmp_path, np.array([[30.0, -1.95], [np.nan, -1.95]])
+    )
+    with pytest.raises(ValueError, match="1 of 2 indexed rows"):
+        GoogleMSBuildingsEngine.nearest_buildings_to_pois(
+            handler=handler, building_files=building_files, pois_gdf=pois, search_radius_m=500.0
+        )
+
+    building_files, handler = _single_file_engine_inputs(tmp_path, np.array([[30.0, -1.95]]))
+    pois.loc[1, "geometry"] = Point(np.nan, np.nan)
+    with pytest.raises(ValueError, match="1 of 2 query rows"):
+        GoogleMSBuildingsEngine.nearest_buildings_to_pois(
+            handler=handler, building_files=building_files, pois_gdf=pois, search_radius_m=500.0
+        )
