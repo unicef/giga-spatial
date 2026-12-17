@@ -13,6 +13,9 @@ from gigaspatial.handlers.base import DownloadOptions
 from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.core.io.local_data_store import LocalDataStore
 from gigaspatial.config import config
+from gigaspatial.processing.geodesy import haversine
+
+_ITU_EARTH_RADIUS_M = 6_371_000.0
 
 
 class SRTMManager:
@@ -381,8 +384,15 @@ class SRTMManager:
                 raise ValueError(
                     f"spacing_m must be a finite positive number, got {spacing_m!r}."
                 )
-            total_distance_km = self._haversine_distance_km(
-                start_lat, start_lon, end_lat, end_lon
+            total_distance_km = float(
+                haversine(
+                    start_lat,
+                    start_lon,
+                    end_lat,
+                    end_lon,
+                    earth_radius_m=_ITU_EARTH_RADIUS_M,
+                )
+                / 1000.0
             )
             resolved_num_points = max(
                 5, int(round(total_distance_km * 1000.0 / spacing_val)) + 1
@@ -407,7 +417,6 @@ class SRTMManager:
         # Get elevations for all points
         elevations = self.get_elevation_batch(coordinates)
 
-        # Calculate distances using Haversine formula
         distances = self._calculate_cumulative_distances(lats, lons)
 
         if interpolate_voids:
@@ -426,20 +435,6 @@ class SRTMManager:
         )
 
         return profile
-
-    @staticmethod
-    def _haversine_distance_km(
-        start_lat: float, start_lon: float, end_lat: float, end_lon: float
-    ) -> float:
-        """Compute great-circle distance in kilometers between two WGS84 points."""
-        R = 6371.0
-        lat1, lon1 = np.radians(start_lat), np.radians(start_lon)
-        lat2, lon2 = np.radians(end_lat), np.radians(end_lon)
-        dlat = lat2 - lat1
-        dlon = lon2 - lon1
-        a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
-        c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
-        return float(R * c)
 
     @staticmethod
     def _interpolate_elevation_voids(
@@ -479,7 +474,7 @@ class SRTMManager:
         lats: np.ndarray, lons: np.ndarray
     ) -> np.ndarray:
         """
-        Calculate cumulative distances along a path using Haversine formula.
+        Calculate cumulative great-circle distances along a path.
 
         Parameters
         ----------
@@ -491,18 +486,23 @@ class SRTMManager:
         Returns
         -------
         np.ndarray
-            Cumulative distances in kilometers
+            Cumulative distances in kilometers, starting at 0, on a sphere of
+            6,371 km (the ITU-R radius, because these become P.1812's ``d``).
         """
-        distances = np.zeros(len(lats))
-
-        for i in range(1, len(lats)):
-            distances[i] = distances[i - 1] + SRTMManager._haversine_distance_km(
-                float(lats[i - 1]),
-                float(lons[i - 1]),
-                float(lats[i]),
-                float(lons[i]),
+        lats = np.asarray(lats, dtype=np.float64)
+        lons = np.asarray(lons, dtype=np.float64)
+        segments_km = (
+            haversine(
+                lats[:-1],
+                lons[:-1],
+                lats[1:],
+                lons[1:],
+                earth_radius_m=_ITU_EARTH_RADIUS_M,
             )
-
+            / 1000.0
+        )
+        distances = np.zeros(len(lats))
+        distances[1:] = np.cumsum(segments_km)
         return distances
 
     def get_available_tiles(self) -> List[Tuple[int, int]]:

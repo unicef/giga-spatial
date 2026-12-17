@@ -69,6 +69,12 @@ The four tabs below are illustrative synthetic scenarios evaluated with `LinkBud
 
 By default (`k_factors="fixed"`), `LOSAnalyzerConfig` checks median conditions at `k_factor_median` (4/3) with 100% first Fresnel clearance and worst-case sub-refractive conditions at `k_factor_min` (0.6) with 60% clearance. Setting `k_factors="itu-r-p453"` derives both values from the path midpoint and length: `k_factor_median` comes from `itur` ITU-R P.453 1 km refractivity data when installed (falling back to a four-zone latitude/longitude table otherwise), and `k_factor_min` steps by path length (0.8 up to 15 km, 0.7 up to 50 km, 0.6 beyond 50 km). Resolved k-factors are recorded on `LOSResult`.
 
+### Earth radii and k-factor lookups
+
+GigaSpatial uses two Earth radii on purpose, as [ADR 0017](../adr/0017-shared-geodesy-and-earth-radii.md) explains. Great-circle distances and road lengths use 6,371,009 m, the radius osmnx uses, so the two agree within one spatial network. Code that implements ITU-R recommendations (P.1812, P.526 diffraction, P.453 refractivity, `LOSAnalyzer`, and the viewshed) uses the 6,371 km radius of those recommendations. So do SRTM elevation profile distances, which become P.1812's `d`, and candidate-pair screening in `analyze_point_sets`. The two radii differ by 9 m, about 0.14 m per 100 km.
+
+Under `k_factors="itu-r-p453"`, `LOSAnalyzer` and the viewshed look up k-factors differently. `LOSAnalyzer` takes a median k at the path midpoint plus a worst-case k by path length, as described above. The viewshed takes one median k at the observer, because a viewshed has no single midpoint or path length. For a worst-case viewshed, set `ViewshedConfig(k_factor=0.6)`.
+
 ### Clear-air loss vs. outage probability
 
 `LinkBudgetAnalyzer` separates steady clear-air losses from statistical fade outages so rain is never double-counted:
