@@ -1,3 +1,9 @@
+---
+hide:
+  - navigation
+  - toc
+---
+
 <div class="gs-hero" markdown>
 
 # GigaSpatial
@@ -54,16 +60,3 @@ GigaSpatial acquires published geospatial datasets, loads them for a source, and
 -   <a class="gs-card-link" href="about/"><span class="gs-card-title">About GigaSpatial</span>Started inside UNICEF's Giga initiative. Who maintains it, and where it is going.</a>
 
 </div>
-
-## Guides
-
-- [Combining datasets for a country](user-guide/country-datasets.md)
-- [Points and nearest buildings](user-guide/points-and-buildings.md)
-- [Population around points](user-guide/population-accessibility.md)
-- [OSM points of interest](user-guide/osm-places.md)
-- [Road networks](user-guide/road-networks.md)
-- [Processing a raster or a table](user-guide/processing.md)
-- [Settlement](user-guide/settlement-characterization.md)
-- [Infrastructure files](user-guide/infrastructure-normalization.md)
-
-The [API reference](api/index.md) lists the classes a caller imports. The [handler base](api/handler-base.md) is for adding a dataset to this library.
