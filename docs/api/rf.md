@@ -2,7 +2,7 @@
 
 `gigaspatial.processing.rf` provides point-to-point radio propagation models and link-budget analysis. Pure-NumPy ITU-R P.525, P.526-15, P.838, P.530, and P.1812-8 models run offline with no extra dependencies. Optional ITU-R P.676 gaseous attenuation, P.837 rainfall rate, and P.453 refractivity gradient lookups use `itur` via `pip install "giga-spatial[rf]"`.
 
-All public functions, configs, and results standardize on `frequency_mhz`. The subpackage loads lazily and is not re-exported from top-level `gigaspatial`. See [RF link analysis concepts](../concepts/rf-link-analysis.md) for how the models work and how they were validated, [ADR 0015](../adr/0015-rf-link-analysis-architecture.md) and [ADR 0016](../adr/0016-rf-p1812-clutter-and-viewshed.md) for the architecture, and [Processing](processing.md#elevation-and-line-of-sight-analysis) for `LOSAnalyzer` and `SRTMManager`.
+All public functions, configs, and results standardize on `frequency_mhz`. The subpackage loads lazily and is not re-exported from top-level `gigaspatial`. See [Terrain and RF concepts](../concepts/terrain-and-rf/index.md) for how the models work and how they were validated, [ADR 0015](../adr/0015-rf-link-analysis-architecture.md) and [ADR 0016](../adr/0016-rf-p1812-clutter-and-viewshed.md) for the architecture, and [Processing](processing.md#elevation-and-line-of-sight-analysis) for `LOSAnalyzer` and `SRTMManager`.
 
 ```python
 from gigaspatial.processing.rf import (

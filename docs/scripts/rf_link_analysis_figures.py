@@ -1,12 +1,15 @@
-"""Generate light and dark SVG figures for docs/concepts/rf-link-analysis.md.
+"""Generate light and dark SVG figures for docs/concepts/terrain-and-rf/.
 
 Run from the repository root with PYTHONPATH=. :
 
     python docs/scripts/rf_link_analysis_figures.py
 
-Outputs 10 SVG files under docs/assets/rf-link-analysis/:
+Outputs 16 SVG files under docs/assets/rf-link-analysis/:
 - scenario-{a,b,c,d}-{light,dark}.svg
 - ofcom-benchmark-{light,dark}.svg
+- earth-curvature-fresnel-{light,dark}.svg
+- viewshed-fresnel-{light,dark}.svg
+- p1812-clutter-profile-{light,dark}.svg
 """
 
 from __future__ import annotations
@@ -15,20 +18,31 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-import matplotlib
+import geopandas as gpd  # noqa: E402
+import matplotlib  # noqa: E402
 
 matplotlib.use("Agg")
 matplotlib.rcParams["svg.hashsalt"] = "giga-spatial-rf-concepts"
+from matplotlib.colors import ListedColormap  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.patches import FancyBboxPatch  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from rasterio.crs import CRS  # noqa: E402
+from rasterio.transform import Affine  # noqa: E402
+from shapely.geometry import Point  # noqa: E402
 
-from gigaspatial.processing.elevation import fresnel_radius  # noqa: E402
+from gigaspatial.processing.elevation import (  # noqa: E402
+    LOSAnalyzer,
+    ViewshedAnalyzer,
+    ViewshedConfig,
+    fresnel_radius,
+)
 from gigaspatial.processing.rf import (  # noqa: E402
     LinkBudgetAnalyzer,
     LinkBudgetConfig,
     RadioConfig,
+    p1812_path_loss,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -934,6 +948,833 @@ def render_ofcom_svg(theme_name: str, out_path: Path) -> None:
     plt.close(fig)
 
 
+def build_earth_curvature_example() -> dict:
+    """Build a synthetic 28 km path where k=4/3 passes 100% F1 but k=0.6 fails 60% F1."""
+    d_km = np.linspace(0.0, 28.0, 281)
+    # Gentle central rise so median refraction clears 100% F1 while k=0.6 bulge
+    # pushes effective terrain inside the 60% F1 boundary.
+    elev_m = 50.0 + 2.0 * np.exp(-0.5 * ((d_km - 14.0) / 4.0) ** 2)
+    profile = _make_profile(28.0, 52.90, -0.10, 53.14, 0.04, elev_m)
+
+    los_analyzer = LOSAnalyzer()
+    res = los_analyzer.analyze_profile(
+        profile,
+        tx_height_m=35.0,
+        rx_height_m=35.0,
+        frequency_mhz=5800.0,
+    )
+    assert res.passes_median_clearance is True, (
+        f"Expected median pass, got {res.margin_median_m:.2f} m"
+    )
+    assert res.passes_worst_case_clearance is False, (
+        f"Expected worst-case fail, got {res.margin_worst_case_m:.2f} m"
+    )
+
+    df = res.profile
+    mid_idx = len(df) // 2
+    bulge_med_mid = float(
+        df["effective_terrain_median_m"].iloc[mid_idx]
+        - df["elevation"].iloc[mid_idx]
+    )
+    bulge_wc_mid = float(
+        df["effective_terrain_worst_case_m"].iloc[mid_idx]
+        - df["elevation"].iloc[mid_idx]
+    )
+    return {
+        "result": res,
+        "tx_height_m": 35.0,
+        "rx_height_m": 35.0,
+        "frequency_mhz": 5800.0,
+        "distance_km": 28.0,
+        "bulge_median_mid_m": bulge_med_mid,
+        "bulge_worst_case_mid_m": bulge_wc_mid,
+    }
+
+
+def render_earth_curvature_svg(
+    data: dict, theme_name: str, out_path: Path
+) -> None:
+    """Render side-by-side k=4/3 (100% F1) vs k=0.6 (60% F1) path profiles."""
+    t = THEMES[theme_name]
+    res = data["result"]
+    df = res.profile
+    d = df["distance_km"].to_numpy()
+    raw_elev = df["elevation"].to_numpy()
+    eff_med = df["effective_terrain_median_m"].to_numpy()
+    eff_wc = df["effective_terrain_worst_case_m"].to_numpy()
+    los = df["los_height_m"].to_numpy()
+    total_km = float(d[-1])
+
+    d_fres = total_km * 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, 401)))
+    los_fres = np.interp(d_fres, d, los)
+    f1_fres = fresnel_radius(
+        d_fres, total_km, data["frequency_mhz"], zone_number=1
+    )
+
+    all_y = np.concatenate(
+        [raw_elev, eff_med, eff_wc, los_fres - f1_fres, los_fres + f1_fres]
+    )
+    y_low = np.floor((float(np.min(all_y)) - 4.0) / 5.0) * 5.0
+    y_high = np.ceil((float(np.max(all_y)) + 6.0) / 5.0) * 5.0
+    yticks = np.unique(np.round(np.linspace(y_low, y_high, 4) / 5.0) * 5.0)
+
+    fig = plt.figure(figsize=(11.2, 4.15), dpi=150)
+    fig.patch.set_facecolor(t["fig_bg"])
+
+    left_card = [0.015, 0.04, 0.475, 0.92]
+    right_card = [0.51, 0.04, 0.475, 0.92]
+    _draw_card_background(fig, left_card, t)
+    _draw_card_background(fig, right_card, t)
+
+    panels = [
+        (
+            left_card,
+            fig.add_axes([0.078, 0.17, 0.39, 0.58], zorder=2),
+            "Median atmosphere (k = 4/3, 100% F1)",
+            eff_med,
+            1.0,
+            res.margin_median_m,
+            res.bottleneck_distance_median_km,
+            res.passes_median_clearance,
+            data["bulge_median_mid_m"],
+            "100% F1",
+            "Terrain + bulge (4/3)",
+        ),
+        (
+            right_card,
+            fig.add_axes([0.573, 0.17, 0.39, 0.58], zorder=2),
+            "Sub-refractive (k = 0.6, 60% F1)",
+            eff_wc,
+            0.6,
+            res.margin_worst_case_m,
+            res.bottleneck_distance_worst_case_km,
+            res.passes_worst_case_clearance,
+            data["bulge_worst_case_mid_m"],
+            "60% F1",
+            "Terrain + bulge (0.6)",
+        ),
+    ]
+
+    for (
+        card_rect,
+        ax,
+        title,
+        eff_curve,
+        f_frac,
+        margin_m,
+        bn_km,
+        passes,
+        bulge_mid_m,
+        f_label,
+        terr_label,
+    ) in panels:
+        ax.set_facecolor(t["card_bg"])
+        ax.set_yticks(yticks)
+        ax.set_yticklabels(
+            [f"{int(v)} m" for v in yticks], color=t["muted"], fontsize=8.2
+        )
+        ax.grid(True, axis="y", color=t["grid"], linewidth=0.8, zorder=1)
+        ax.grid(False, axis="x")
+
+        # Required Fresnel zone band
+        f_band = f_frac * f1_fres
+        poly_x = np.concatenate([d_fres, d_fres[::-1]])
+        poly_y = np.concatenate([los_fres + f_band, (los_fres - f_band)[::-1]])
+        ax.fill(
+            poly_x,
+            poly_y,
+            facecolor=t["fresnel_fill"],
+            alpha=t["fresnel_alpha"],
+            edgecolor="none",
+            zorder=2,
+        )
+        ax.plot(
+            d_fres,
+            los_fres + f_band,
+            color=t["teal"],
+            alpha=0.45,
+            linewidth=0.85,
+            zorder=2,
+        )
+        ax.plot(
+            d_fres,
+            los_fres - f_band,
+            color=t["teal"],
+            alpha=0.65,
+            linewidth=1.0,
+            zorder=2,
+        )
+
+        # Flat terrain reference (no bulge)
+        ax.plot(
+            d,
+            raw_elev,
+            color=t["muted"],
+            linewidth=0.95,
+            linestyle=":",
+            alpha=0.75,
+            zorder=3,
+        )
+
+        # Effective terrain (terrain + Earth bulge)
+        ax.fill_between(
+            d,
+            y_low,
+            eff_curve,
+            color=t["terrain_fill"],
+            alpha=t["terrain_alpha"],
+            zorder=3,
+        )
+        ax.plot(d, eff_curve, color=t["amber"], linewidth=1.6, zorder=4)
+
+        # Direct LOS ray and masts
+        ax.plot(d, los, color=t["blue"], linewidth=1.7, zorder=5)
+        ax.plot(
+            [d[0], d[0]], [eff_curve[0], los[0]], color=t["mast"], linewidth=2.1, zorder=6
+        )
+        ax.plot(
+            [d[-1], d[-1]],
+            [eff_curve[-1], los[-1]],
+            color=t["mast"],
+            linewidth=2.1,
+            zorder=6,
+        )
+
+        # Bottleneck marker
+        bn_idx = int(np.argmin(np.abs(d - bn_km)))
+        bn_y = float(eff_curve[bn_idx])
+        status_color = t["teal"] if passes else t["red"]
+        ax.scatter(
+            [d[bn_idx]],
+            [bn_y],
+            s=36,
+            facecolor=t["dot_fill"],
+            edgecolor=status_color,
+            linewidth=1.8,
+            zorder=8,
+        )
+        verdict = "PASS" if passes else "FAIL"
+        sign = "+" if margin_m >= 0 else ""
+        ax.annotate(
+            f"{verdict} ({sign}{margin_m:.2f} m)\nMid bulge: +{bulge_mid_m:.1f} m",
+            xy=(d[bn_idx], bn_y),
+            xytext=(d[bn_idx] + 2.6, y_low + 0.16 * (y_high - y_low)),
+            color=status_color,
+            fontsize=8.0,
+            fontweight="bold",
+            va="center",
+            ha="left",
+            arrowprops={
+                "arrowstyle": "-",
+                "color": status_color,
+                "linewidth": 0.95,
+                "alpha": 0.85,
+            },
+            zorder=9,
+        )
+
+        ax.set_xlim(0.0, total_km)
+        ax.set_ylim(y_low, y_high)
+        ax.set_xticks([0, 7, 14, 21, 28])
+        ax.set_xticklabels(
+            ["0", "7", "14", "21", "28 km"], color=t["muted"], fontsize=8.1
+        )
+        ax.tick_params(axis="both", length=0, pad=5)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+
+        x0, y0, w, h = card_rect
+        fig.text(
+            x0 + 0.022,
+            y0 + h - 0.055,
+            title,
+            color=t["text"],
+            fontsize=10.1,
+            fontweight="bold",
+            va="top",
+            ha="left",
+        )
+        _inline_legend(
+            fig,
+            x0 + 0.022,
+            y0 + h - 0.122,
+            [
+                (t["blue"], "LOS"),
+                (t["teal"], f_label),
+                (t["amber"], terr_label),
+            ],
+            t,
+        )
+
+    fig.savefig(
+        out_path,
+        format="svg",
+        facecolor=t["fig_bg"],
+        bbox_inches="tight",
+        pad_inches=0.06,
+        metadata={"Date": None},
+    )
+    plt.close(fig)
+
+
+def build_viewshed_example() -> dict:
+    """Build a synthetic 10 km metric DEM and compare geometric vs 5.8 GHz Fresnel viewsheds."""
+    obs_lat, obs_lon = 45.0, 10.0
+    radius_km = 10.0
+    res_m = 100.0
+    half_cells = int(round(radius_km * 1000.0 / res_m))
+    size = 2 * half_cells + 1
+    origin = (half_cells + 0.5) * res_m
+    transform = Affine.translation(-origin, origin) * Affine.scale(res_m, -res_m)
+    crs = CRS.from_proj4(
+        f"+proj=aeqd +lat_0={obs_lat:.10f} +lon_0={obs_lon:.10f} "
+        "+x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
+    )
+
+    coords_km = (np.arange(size) - half_cells) * (res_m / 1000.0)
+    xx, yy = np.meshgrid(coords_km, -coords_km)  # north-up
+
+    # Synthetic landscape:
+    # - Central hilltop for observer at (0, 0)
+    # - Steep north-west ridge creating a clear geometric shadow
+    # - Gentle east/south-east swell that stays below the direct ray (geometric visible)
+    #   but intrudes into the 5.8 GHz 60% first Fresnel zone
+    dem = (
+        110.0
+        + 22.0 * np.exp(-0.5 * ((xx ** 2 + yy ** 2) / 1.4 ** 2))
+        + 62.0 * np.exp(-0.5 * (((xx + 3.2) / 1.4) ** 2 + ((yy - 2.6) / 2.2) ** 2))
+        + 46.0 * np.exp(-0.5 * (((xx - 1.2) / 2.6) ** 2 + ((yy + 4.4) / 1.3) ** 2))
+        + 23.5 * np.exp(-0.5 * (((xx - 3.6) / 1.9) ** 2 + ((yy - 0.6) / 3.0) ** 2))
+    )
+
+    analyzer = ViewshedAnalyzer(config=ViewshedConfig(k_factors="fixed", k_factor=4.0 / 3.0))
+    geom_res = analyzer.analyze_grid(
+        dem,
+        transform=transform,
+        crs=crs,
+        observer_lat=obs_lat,
+        observer_lon=obs_lon,
+        tx_height_m=25.0,
+        rx_height_m=5.0,
+        radius_km=radius_km,
+        frequency_mhz=None,
+    )
+    fres_res = analyzer.analyze_grid(
+        dem,
+        transform=transform,
+        crs=crs,
+        observer_lat=obs_lat,
+        observer_lon=obs_lon,
+        tx_height_m=25.0,
+        rx_height_m=5.0,
+        radius_km=radius_km,
+        frequency_mhz=5800.0,
+    )
+
+    # Candidate target points in metric CRS, reprojected to WGS84 for sample_points
+    # T1: north-east open valley (visible in both)
+    # T2: east behind gentle swell (geometric visible, Fresnel obstructed)
+    # T3: north-west behind steep ridge (obstructed in both)
+    # T4: south-west open plain (visible in both)
+    targets_aeqd = gpd.GeoDataFrame(
+        {"site_id": ["T1", "T2", "T3", "T4"]},
+        geometry=[
+            Point(2500.0, 5800.0),
+            Point(7400.0, 1100.0),
+            Point(-5800.0, 4800.0),
+            Point(-4600.0, -4200.0),
+        ],
+        crs=crs,
+    )
+    targets_wgs84 = targets_aeqd.to_crs("EPSG:4326")
+    sampled_geom = geom_res.sample_points(targets_wgs84)
+    sampled_fres = fres_res.sample_points(targets_wgs84)
+
+    # Verify T2 differentiates geometric LOS vs Fresnel clearance
+    t2_geom = bool(sampled_geom.loc[sampled_geom["site_id"] == "T2", "visible"].iloc[0])
+    t2_fres = bool(sampled_fres.loc[sampled_fres["site_id"] == "T2", "visible"].iloc[0])
+    assert t2_geom is True and t2_fres is False, (
+        f"Expected T2 to pass geometric ({t2_geom}) and fail Fresnel ({t2_fres})"
+    )
+
+    inside_mask = np.isfinite(geom_res.clearance_m)
+    geom_pct = 100.0 * float(np.sum(geom_res.visible & inside_mask)) / float(
+        np.sum(inside_mask)
+    )
+    fres_pct = 100.0 * float(np.sum(fres_res.visible & inside_mask)) / float(
+        np.sum(inside_mask)
+    )
+    fresnel_lost_pct = 100.0 * float(
+        np.sum(geom_res.visible & (~fres_res.visible) & inside_mask)
+    ) / float(np.sum(inside_mask))
+
+    return {
+        "dem": dem,
+        "xx": xx,
+        "yy": yy,
+        "radius_km": radius_km,
+        "geom": geom_res,
+        "fres": fres_res,
+        "targets_xy_km": [
+            (row.site_id, row.geometry.x / 1000.0, row.geometry.y / 1000.0)
+            for row in targets_aeqd.itertuples()
+        ],
+        "sampled_geom": sampled_geom,
+        "sampled_fres": sampled_fres,
+        "geom_visible_pct": geom_pct,
+        "fres_visible_pct": fres_pct,
+        "fresnel_lost_pct": fresnel_lost_pct,
+    }
+
+
+def render_viewshed_svg(data: dict, theme_name: str, out_path: Path) -> None:
+    """Render side-by-side geometric LOS vs 5.8 GHz 60% Fresnel viewshed maps."""
+    t = THEMES[theme_name]
+    dem = data["dem"]
+    xx = data["xx"]
+    yy = data["yy"]
+    r_km = data["radius_km"]
+    geom_vis = data["geom"].visible
+    fres_vis = data["fres"].visible
+    inside = np.isfinite(data["geom"].clearance_m)
+
+    # Category maps:
+    # 0 = outside radius (transparent / card_bg)
+    # 1 = obstructed
+    # 2 = geometric visible only (fails 60% F1)
+    # 3 = visible (passes mode check)
+    left_cat = np.zeros_like(dem, dtype=np.int8)
+    left_cat[inside & (~geom_vis)] = 1
+    left_cat[inside & geom_vis] = 3
+
+    right_cat = np.zeros_like(dem, dtype=np.int8)
+    right_cat[inside & (~geom_vis)] = 1
+    right_cat[inside & geom_vis & (~fres_vis)] = 2
+    right_cat[inside & fres_vis] = 3
+
+    obs_shade = "#d8dee6" if theme_name == "light" else "#2a2f3a"
+    cmap = ListedColormap([t["card_bg"], obs_shade, t["amber"], t["teal"]])
+
+    fig = plt.figure(figsize=(11.2, 4.75), dpi=150)
+    fig.patch.set_facecolor(t["fig_bg"])
+
+    left_card = [0.015, 0.035, 0.475, 0.93]
+    right_card = [0.51, 0.035, 0.475, 0.93]
+    _draw_card_background(fig, left_card, t)
+    _draw_card_background(fig, right_card, t)
+
+    contour_levels = np.arange(115.0, 180.0, 15.0)
+    extent = [-r_km, r_km, -r_km, r_km]
+
+    panels = [
+        (
+            left_card,
+            fig.add_axes([0.075, 0.13, 0.36, 0.64], zorder=2),
+            f"Geometric LOS ({data['geom_visible_pct']:.1f}% visible)",
+            left_cat,
+            data["sampled_geom"],
+            [(t["teal"], "Visible"), (obs_shade, "Obstructed")],
+        ),
+        (
+            right_card,
+            fig.add_axes([0.57, 0.13, 0.36, 0.64], zorder=2),
+            f"5.8 GHz, 60% F1 ({data['fres_visible_pct']:.1f}% visible)",
+            right_cat,
+            data["sampled_fres"],
+            [
+                (t["teal"], "60% F1 clear"),
+                (t["amber"], "LOS only"),
+                (obs_shade, "Obstructed"),
+            ],
+        ),
+    ]
+
+    for card_rect, ax, title, cat_grid, sampled_df, legend_items in panels:
+        ax.set_facecolor(t["card_bg"])
+        ax.imshow(
+            cat_grid,
+            extent=extent,
+            origin="upper",
+            cmap=cmap,
+            vmin=0,
+            vmax=3,
+            alpha=0.82,
+            interpolation="nearest",
+            zorder=1,
+        )
+        # Subtle terrain contours clipped to circle
+        contour_dem = np.where(inside, dem, np.nan)
+        ax.contour(
+            xx,
+            yy,
+            contour_dem,
+            levels=contour_levels,
+            colors=t["text"],
+            linewidths=0.45,
+            alpha=0.28,
+            zorder=2,
+        )
+        # Analysis radius boundary ring
+        theta = np.linspace(0.0, 2.0 * np.pi, 240)
+        ax.plot(
+            r_km * np.cos(theta),
+            r_km * np.sin(theta),
+            color=t["muted"],
+            linewidth=0.8,
+            alpha=0.6,
+            zorder=3,
+        )
+
+        # Observer star at origin
+        ax.scatter(
+            [0.0],
+            [0.0],
+            s=75,
+            marker="*",
+            facecolor=t["blue"],
+            edgecolor=t["dot_edge"],
+            linewidth=0.8,
+            zorder=6,
+        )
+        ax.text(
+            0.35,
+            -0.85,
+            "TX",
+            color=t["text"],
+            fontsize=8.0,
+            fontweight="bold",
+            va="top",
+            ha="left",
+            zorder=7,
+        )
+
+        # Target markers from sample_points
+        vis_map = dict(zip(sampled_df["site_id"], sampled_df["visible"]))
+        for site_id, xk, yk in data["targets_xy_km"]:
+            is_vis = bool(vis_map[site_id])
+            marker = "o" if is_vis else "X"
+            m_color = t["dot_fill"] if is_vis else t["red"]
+            ax.scatter(
+                [xk],
+                [yk],
+                s=44,
+                marker=marker,
+                facecolor=m_color,
+                edgecolor=t["dot_edge"],
+                linewidth=1.1,
+                zorder=6,
+            )
+            ax.text(
+                xk + 0.45,
+                yk + 0.35,
+                site_id,
+                color=t["text"],
+                fontsize=8.0,
+                fontweight="bold",
+                va="bottom",
+                ha="left",
+                zorder=7,
+            )
+
+        ax.set_aspect("equal")
+        ax.set_xlim(-r_km - 0.5, r_km + 0.5)
+        ax.set_ylim(-r_km - 0.5, r_km + 0.5)
+        ax.set_xticks([-10, -5, 0, 5, 10])
+        ax.set_yticks([-10, -5, 0, 5, 10])
+        ax.set_xticklabels(["-10", "-5", "0", "5", "10 km"], color=t["muted"], fontsize=8.0)
+        ax.set_yticklabels(["-10", "-5", "0", "5", "10 km"], color=t["muted"], fontsize=8.0)
+        ax.tick_params(axis="both", length=0, pad=4)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+
+        x0, y0, w, h = card_rect
+        fig.text(
+            x0 + 0.022,
+            y0 + h - 0.048,
+            title,
+            color=t["text"],
+            fontsize=10.1,
+            fontweight="bold",
+            va="top",
+            ha="left",
+        )
+        _inline_legend(fig, x0 + 0.022, y0 + h - 0.11, legend_items, t)
+
+    fig.savefig(
+        out_path,
+        format="svg",
+        facecolor=t["fig_bg"],
+        bbox_inches="tight",
+        pad_inches=0.06,
+        metadata={"Date": None},
+    )
+    plt.close(fig)
+
+
+def build_p1812_clutter_example() -> dict:
+    """Build a synthetic 6 km bare-earth profile and evaluate P.1812-8 with/without clutter."""
+    d_km = np.linspace(0.0, 6.0, 201)  # 30 m native P.1812 spacing
+    h_m = 45.0 + 5.0 * np.sin(np.pi * d_km / 6.0) + 3.0 * np.exp(
+        -0.5 * ((d_km - 2.6) / 0.55) ** 2
+    )
+
+    # Interior-only representative clutter R (endpoints 0 and -1 remain 0.0 m)
+    r_m = np.zeros_like(h_m)
+    r_m[(d_km >= 1.8) & (d_km <= 3.1)] = 14.0  # wooded stand mid-path
+    r_m[(d_km >= 4.9) & (d_km < 6.0)] = 9.0  # village trees/buildings up to R[n-2]
+    r_m[0] = 0.0
+    r_m[-1] = 0.0
+
+    zeros = np.zeros_like(h_m)
+    common = {
+        "distances_km": d_km,
+        "elevations_m": h_m,
+        "frequency_mhz": 5850.0,
+        "tx_height_m": 17.0,
+        "tx_lat": 52.98,
+        "tx_lon": -0.02,
+        "rx_lat": 53.02,
+        "rx_lon": 0.03,
+        "polarization": "V",
+        "dn": 40.0,
+        "n0": 325.0,
+    }
+
+    res_low_bare = p1812_path_loss(
+        rx_height_m=1.5, clutter_heights_m=zeros, **common
+    )
+    res_low_clutter = p1812_path_loss(
+        rx_height_m=1.5, clutter_heights_m=r_m, **common
+    )
+    res_mast_bare = p1812_path_loss(
+        rx_height_m=15.0, clutter_heights_m=zeros, **common
+    )
+    res_mast_clutter = p1812_path_loss(
+        rx_height_m=15.0, clutter_heights_m=r_m, **common
+    )
+
+    assert res_low_clutter.basic_transmission_loss_db > res_low_bare.basic_transmission_loss_db + 15.0
+    assert res_low_clutter.ld50_db > 0.5
+    assert res_mast_bare.ld50_db <= 0.5
+
+    return {
+        "d_km": d_km,
+        "h_m": h_m,
+        "r_m": r_m,
+        "low_bare": res_low_bare,
+        "low_clutter": res_low_clutter,
+        "mast_bare": res_mast_bare,
+        "mast_clutter": res_mast_clutter,
+    }
+
+
+def render_p1812_clutter_svg(data: dict, theme_name: str, out_path: Path) -> None:
+    """Render bare-earth h vs h + R profile and P.1812-8 loss jump for 1.5 m vs 15 m RX."""
+    t = THEMES[theme_name]
+    d = data["d_km"]
+    h = data["h_m"]
+    r = data["r_m"]
+    g = h + r
+
+    fig = plt.figure(figsize=(11.2, 4.35), dpi=150)
+    fig.patch.set_facecolor(t["fig_bg"])
+
+    left_card = [0.015, 0.04, 0.56, 0.92]
+    right_card = [0.595, 0.04, 0.39, 0.92]
+    _draw_card_background(fig, left_card, t)
+    _draw_card_background(fig, right_card, t)
+
+    ax_prof = fig.add_axes([0.078, 0.17, 0.47, 0.57])
+    ax_bar = fig.add_axes([0.665, 0.17, 0.295, 0.57])
+    ax_prof.set_zorder(2)
+    ax_bar.set_zorder(2)
+
+    # Left card: bare-earth h vs interior-only h + R
+    ax_prof.set_facecolor(t["card_bg"])
+    y_low, y_high = 35.0, 90.0
+    ax_prof.set_yticks([40, 55, 70, 85])
+    ax_prof.set_yticklabels(["40 m", "55 m", "70 m", "85 m"], color=t["muted"], fontsize=8.2)
+    ax_prof.grid(True, axis="y", color=t["grid"], linewidth=0.8, zorder=1)
+    ax_prof.grid(False, axis="x")
+
+    # Bare-earth h fill
+    ax_prof.fill_between(
+        d, y_low, h, color=t["terrain_fill"], alpha=t["terrain_alpha"], zorder=2
+    )
+    ax_prof.plot(d, h, color=t["amber"], linewidth=1.6, zorder=3)
+
+    # Interior clutter R stacked on h
+    ax_prof.fill_between(
+        d, h, g, where=(r > 0), step="mid", color=t["teal"], alpha=0.32, zorder=3
+    )
+    ax_prof.step(d, g, where="mid", color=t["teal"], linewidth=1.25, zorder=4)
+
+    # Direct rays for 17 m TX -> 1.5 m RX and 17 m TX -> 15 m RX
+    tx_top = float(h[0] + 17.0)
+    rx_low_top = float(h[-1] + 1.5)
+    rx_mast_top = float(h[-1] + 15.0)
+    ax_prof.plot([d[0], d[-1]], [tx_top, rx_mast_top], color=t["blue"], linewidth=1.6, zorder=5)
+    ax_prof.plot(
+        [d[0], d[-1]],
+        [tx_top, rx_low_top],
+        color=t["red"],
+        linewidth=1.35,
+        linestyle="--",
+        zorder=5,
+    )
+
+    # Masts
+    ax_prof.plot([d[0], d[0]], [h[0], tx_top], color=t["mast"], linewidth=2.2, zorder=6)
+    ax_prof.plot([d[-1], d[-1]], [h[-1], rx_mast_top], color=t["mast"], linewidth=2.0, zorder=6)
+
+    # Annotate R[0]=0, R[-1]=0 and R[n-2] near RX
+    ax_prof.annotate(
+        "R[0] = 0",
+        xy=(0.0, h[0]),
+        xytext=(0.45, 39.0),
+        color=t["muted"],
+        fontsize=7.8,
+        fontweight="bold",
+        arrowprops={"arrowstyle": "-", "color": t["muted"], "linewidth": 0.8},
+        zorder=8,
+    )
+    ax_prof.annotate(
+        "R[n-2] (30 m from RX)\nR[-1] = 0",
+        xy=(d[-2], g[-2]),
+        xytext=(3.75, 79.0),
+        color=t["red"],
+        fontsize=7.8,
+        fontweight="bold",
+        arrowprops={"arrowstyle": "->", "color": t["red"], "linewidth": 0.95},
+        zorder=8,
+    )
+    ax_prof.text(
+        0.12, tx_top + 1.5, "TX 17 m", color=t["text"], fontsize=8.0, fontweight="bold"
+    )
+    ax_prof.text(
+        5.88,
+        rx_mast_top + 1.5,
+        "RX 15 m",
+        color=t["blue"],
+        fontsize=7.8,
+        fontweight="bold",
+        ha="right",
+    )
+    ax_prof.text(
+        5.88,
+        rx_low_top - 4.2,
+        "RX 1.5 m",
+        color=t["red"],
+        fontsize=7.8,
+        fontweight="bold",
+        ha="right",
+    )
+
+    ax_prof.set_xlim(0.0, 6.0)
+    ax_prof.set_ylim(y_low, y_high)
+    ax_prof.set_xticks([0, 2, 4, 6])
+    ax_prof.set_xticklabels(["0", "2", "4", "6 km"], color=t["muted"], fontsize=8.1)
+    ax_prof.tick_params(axis="both", length=0, pad=5)
+    for spine in ax_prof.spines.values():
+        spine.set_visible(False)
+
+    x0, y0, w, h_card = left_card
+    fig.text(
+        x0 + 0.022,
+        y0 + h_card - 0.055,
+        "P.1812-8 interior clutter on bare-earth h (5.85 GHz, 30 m)",
+        color=t["text"],
+        fontsize=10.0,
+        fontweight="bold",
+        va="top",
+        ha="left",
+    )
+    _inline_legend(
+        fig,
+        x0 + 0.022,
+        y0 + h_card - 0.122,
+        [
+            (t["amber"], "Bare earth h"),
+            (t["teal"], "h + R[1:-1]"),
+            (t["blue"], "15 m RX ray"),
+            (t["red"], "1.5 m RX ray"),
+        ],
+        t,
+    )
+
+    # Right card: Basic transmission loss Lb and ld50 comparison
+    ax_bar.set_facecolor(t["card_bg"])
+    cats = ["1.5 m RX\n(vehicle)", "15 m RX\n(mast)"]
+    x = np.arange(len(cats))
+    width = 0.34
+    lb_bare = [
+        data["low_bare"].basic_transmission_loss_db,
+        data["mast_bare"].basic_transmission_loss_db,
+    ]
+    lb_clut = [
+        data["low_clutter"].basic_transmission_loss_db,
+        data["mast_clutter"].basic_transmission_loss_db,
+    ]
+    ld_bare = [data["low_bare"].ld50_db, data["mast_bare"].ld50_db]
+    ld_clut = [data["low_clutter"].ld50_db, data["mast_clutter"].ld50_db]
+
+    b1 = ax_bar.bar(x - width / 2, lb_bare, width, color=t["blue"], zorder=3)
+    b2 = ax_bar.bar(x + width / 2, lb_clut, width, color=t["amber"], zorder=3)
+
+    for bars, lds in ((b1, ld_bare), (b2, ld_clut)):
+        for bar, ld_val in zip(bars, lds):
+            hv = bar.get_height()
+            ax_bar.text(
+                bar.get_x() + bar.get_width() / 2,
+                hv + 2.0,
+                f"{hv:.1f}\n(Ld50 {ld_val:.1f})",
+                ha="center",
+                va="bottom",
+                fontsize=7.6,
+                color=t["text"],
+            )
+
+    ax_bar.set_ylim(100.0, 195.0)
+    ax_bar.set_xticks(x)
+    ax_bar.set_xticklabels(cats, color=t["muted"], fontsize=8.3)
+    ax_bar.set_ylabel("Basic transmission loss Lb (dB)", color=t["muted"], fontsize=8.4)
+    ax_bar.tick_params(axis="y", colors=t["muted"], labelsize=8.1, length=0)
+    ax_bar.tick_params(axis="x", length=0, pad=5)
+    ax_bar.grid(True, axis="y", color=t["grid"], linewidth=0.8, zorder=1)
+    ax_bar.grid(False, axis="x")
+    for spine in ax_bar.spines.values():
+        spine.set_visible(False)
+
+    rx0, ry0, rw, rh = right_card
+    fig.text(
+        rx0 + 0.022,
+        ry0 + rh - 0.055,
+        "Loss jump from interior clutter",
+        color=t["text"],
+        fontsize=10.0,
+        fontweight="bold",
+        va="top",
+        ha="left",
+    )
+    _inline_legend(
+        fig,
+        rx0 + 0.022,
+        ry0 + rh - 0.122,
+        [(t["blue"], "Bare earth (R = 0)"), (t["amber"], "With clutter (h + R)")],
+        t,
+    )
+
+    fig.savefig(
+        out_path,
+        format="svg",
+        facecolor=t["fig_bg"],
+        bbox_inches="tight",
+        pad_inches=0.06,
+        metadata={"Date": None},
+    )
+    plt.close(fig)
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     scenarios = build_scenarios()
@@ -966,6 +1807,61 @@ def main() -> None:
 
     for theme_name in ("light", "dark"):
         render_ofcom_svg(theme_name, OUT_DIR / f"ofcom-benchmark-{theme_name}.svg")
+
+    ec_data = build_earth_curvature_example()
+    for theme_name in ("light", "dark"):
+        render_earth_curvature_svg(
+            ec_data, theme_name, OUT_DIR / f"earth-curvature-fresnel-{theme_name}.svg"
+        )
+    report["earth_curvature_fresnel"] = {
+        "distance_km": ec_data["distance_km"],
+        "frequency_mhz": ec_data["frequency_mhz"],
+        "tx_height_m": ec_data["tx_height_m"],
+        "rx_height_m": ec_data["rx_height_m"],
+        "margin_median_m": round(ec_data["result"].margin_median_m, 2),
+        "margin_worst_case_m": round(ec_data["result"].margin_worst_case_m, 2),
+        "bulge_median_mid_m": round(ec_data["bulge_median_mid_m"], 2),
+        "bulge_worst_case_mid_m": round(ec_data["bulge_worst_case_mid_m"], 2),
+    }
+
+    vs_data = build_viewshed_example()
+    for theme_name in ("light", "dark"):
+        render_viewshed_svg(
+            vs_data, theme_name, OUT_DIR / f"viewshed-fresnel-{theme_name}.svg"
+        )
+    report["viewshed_fresnel"] = {
+        "geom_visible_pct": round(vs_data["geom_visible_pct"], 1),
+        "fres_visible_pct": round(vs_data["fres_visible_pct"], 1),
+        "fresnel_lost_pct": round(vs_data["fresnel_lost_pct"], 1),
+        "targets_geom": vs_data["sampled_geom"][
+            ["site_id", "visible", "clearance_m", "required_rx_height_m"]
+        ].to_dict(orient="records"),
+        "targets_fres": vs_data["sampled_fres"][
+            ["site_id", "visible", "clearance_m", "required_rx_height_m"]
+        ].to_dict(orient="records"),
+    }
+
+    p1812_data = build_p1812_clutter_example()
+    for theme_name in ("light", "dark"):
+        render_p1812_clutter_svg(
+            p1812_data,
+            theme_name,
+            OUT_DIR / f"p1812-clutter-profile-{theme_name}.svg",
+        )
+    report["p1812_clutter_profile"] = {
+        "low_bare_lb_db": round(p1812_data["low_bare"].basic_transmission_loss_db, 2),
+        "low_bare_ld50_db": round(p1812_data["low_bare"].ld50_db, 2),
+        "low_clutter_lb_db": round(
+            p1812_data["low_clutter"].basic_transmission_loss_db, 2
+        ),
+        "low_clutter_ld50_db": round(p1812_data["low_clutter"].ld50_db, 2),
+        "mast_bare_lb_db": round(p1812_data["mast_bare"].basic_transmission_loss_db, 2),
+        "mast_bare_ld50_db": round(p1812_data["mast_bare"].ld50_db, 2),
+        "mast_clutter_lb_db": round(
+            p1812_data["mast_clutter"].basic_transmission_loss_db, 2
+        ),
+        "mast_clutter_ld50_db": round(p1812_data["mast_clutter"].ld50_db, 2),
+    }
 
     print(json.dumps(report, indent=2))
 
