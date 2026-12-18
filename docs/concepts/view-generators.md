@@ -65,13 +65,22 @@ Use a zonal generator when each row is a **zone** (a polygon or multipolygon) th
   - `H3ViewGenerator`: Uber H3 hexagonal **grid system** cells for a `source` and `resolution` (`h3` -> `zone_id`).
   - `S2ViewGenerator`: Google S2 **grid system** cells for a `source` and `level` (`cell_token` -> `zone_id`).
   - `MercatorViewGenerator`: Web Mercator tile **grid system** cells for a `source` and `zoom_level` (`quadkey` -> `zone_id`).
+- **Raster pixels as zones:** `ZonalViewGenerator.from_raster(raster, ...)` makes one zone per pixel of an axis-aligned raster. It is a classmethod rather than another grid subclass because a pixel grid has no global index of its own: it exists only through one file's affine transform, so a separate grid class would just copy `TifProcessor` metadata. Pixel polygons stay in the raster's native CRS, because reprojecting millions of rectangles to `EPSG:4326` skews them and costs memory and time. Zones are keyed `"r{row}_c{col}"` in the original raster's pixel coordinates, even when `source` crops the grid, so crops of the same raster join on the same IDs.
 - **Building footprint methods:** zonal counts and footprint areas (`map_buildings`, `map_google_buildings`, `map_ms_buildings`).
+
+```python
+from gigaspatial import ZonalViewGenerator
+
+pixels = ZonalViewGenerator.from_raster("built_s.tif", source="RWA", cells="nonzero")
+pixels.map_wp_pop()  # country "RWA" is remembered from source
+pixels.view["zone_id"].head()  # e.g. "r1204_c3310"
+```
 
 | Dimension | Point-of-interest view | Zonal view |
 | --- | --- | --- |
-| Primary classes | `PoiViewGenerator` | `ZonalViewGenerator`, `AdminBoundariesViewGenerator`, `H3ViewGenerator`, `S2ViewGenerator`, `MercatorViewGenerator` |
-| Canonical `id_column` | `poi_id` | `zone_id` |
-| Base geometry | Points (`EPSG:4326`) | Polygons or multipolygons (preserves `zone_data_crs`) |
+| Primary classes | `PoiViewGenerator` | `ZonalViewGenerator` (including `ZonalViewGenerator.from_raster`), `AdminBoundariesViewGenerator`, `H3ViewGenerator`, `S2ViewGenerator`, `MercatorViewGenerator` |
+| Canonical `id_column` | `poi_id` | `zone_id` (`"r{row}_c{col}"` for raster pixel zones) |
+| Base geometry | Points (`EPSG:4326`) | Polygons or multipolygons (preserves `zone_data_crs`, or the raster's native CRS for pixel zones) |
 | How spatial enrichment runs | At points or inside `map_radius_meters` buffers | Aggregated over each zone polygon |
 | Building footprint operations | Nearest building distance and presence (`find_nearest_buildings`, `map_google_buildings`, `map_ms_buildings`) | Zonal building counts and areas (`map_buildings`, `map_google_buildings`, `map_ms_buildings`) |
 
@@ -99,7 +108,7 @@ Use these when you already have data in memory, whether loaded via a [handler](h
 
 - **`map_points`**: aggregates point data (counts or column statistics like `sum`, `mean`, `min`, `max`) into zones or POI buffers (`map_radius_meters` is required on `PoiViewGenerator`).
 - **`map_polygons`**: aggregates polygon data onto zones or POIs/buffers with `intersects`, `within`, or area-weighted `fractional` predicates (zonal and buffered POI calls default to `intersects`; bare POIs default to `at_point`).
-- **`map_rasters`**: samples one or more `TifProcessor` rasters at point coordinates or over polygons/buffers, reprojecting geometries to the raster CRS. Several rasters are merged into one first, except at bare points when every raster has one band, the merge method is `"first"`, resampling is nearest, no `target_crs` or `reprojection_resolution` is passed, and no sampling keyword other than `masked=True` is passed. Each point then takes the first valid value from the rasters in list order, and the rasters may be in different CRSs. Merge and resampling settings left out are taken from the first raster.
+- **`map_rasters`**: samples one or more `TifProcessor` rasters at point coordinates or over polygons/buffers, reprojecting geometries to the raster CRS. Several rasters are normally merged into one first. At bare points the generator skips the merge whenever merging could not change the answer: each point takes the first valid value from the rasters in list order, which avoids writing a whole merged raster to read a few pixels and works for tiles in different CRSs. Multi-band rasters, extra sampling keywords, and settings that combine, resample, or reproject pixels still force a merge; the exact conditions are in the [Generators API](../api/generators.md).
 - **`map_nearest_points`** (`PoiViewGenerator`): finds the target point with the smallest great-circle distance to each POI, adding `{output_prefix}_id` and `{output_prefix}_distance` (in meters). A target or POI with a missing or non-finite latitude or longitude raises `ValueError`.
 - **`map_zonal_stats`** (`PoiViewGenerator`): convenience entry point that routes `TifProcessor` inputs to `map_rasters`, point `GeoDataFrame` inputs to `map_points`, and polygon `GeoDataFrame` inputs to `map_polygons`.
 
@@ -107,7 +116,7 @@ Use these when you already have data in memory, whether loaded via a [handler](h
 
 Use these when you want a published dataset acquired and enriched in a single call. Each method wires up the corresponding handler, picks sensible defaults (CRS, resolution, statistic, and output column name), and delegates to the spatial primitives above:
 
-- **Shared across POI and zonal generators:** `map_wp_pop` (WorldPop population and degree of urbanisation), `map_ghsl` (any GHSL raster product), `map_ghsl_pop` (GHSL population), `map_built_s` (GHSL built-up surface), `map_smod` (GHSL settlement model), `map_rwi` (Meta Relative Wealth Index), and `map_aqueduct_flood_hazard` (WRI Aqueduct flood hazard). On zonal generators, `map_wp_pop` and `map_ghsl_pop` default to `predicate="centroid_within"` so shared boundary pixels are not double-counted across zones (pass `predicate="intersects"` to include all touched pixels or `predicate="fractional"` at 1000 m for area-weighted allocation), whereas `map_rwi` and `map_polygons` keep `predicate="intersects"`. On `PoiViewGenerator`, bare points default to `"at_point"` and buffered points (`map_radius_meters` set) default to `"intersects"`.
+- **Shared across POI and zonal generators:** `map_wp_pop` (WorldPop population and degree of urbanisation), `map_ghsl` (any GHSL raster product), `map_ghsl_pop` (GHSL population), `map_built_s` (GHSL built-up surface), `map_smod` (GHSL settlement model), `map_rwi` (Meta Relative Wealth Index), and `map_aqueduct_flood_hazard` (WRI Aqueduct flood hazard). On zonal generators, `map_wp_pop` and `map_ghsl_pop` default to `predicate="centroid_within"`: population is additive, and with `"intersects"` a pixel straddling a boundary is counted in every zone it touches, inflating totals across a grid. Non-additive mappers such as `map_rwi` keep `"intersects"`. The predicates each method accepts, and which ones raise on bare or buffered points, are listed in the [Generators API](../api/generators.md).
 - **Building footprint methods:** `find_nearest_buildings`, `map_google_buildings`, and `map_ms_buildings` on `PoiViewGenerator`; `map_buildings`, `map_google_buildings`, and `map_ms_buildings` on `ZonalViewGenerator`.
 
 Every built-in dataset method accepts an optional `handler=` argument. Passing a pre-configured handler lets you customize dataset parameters, reuse a handler across calls, or inject a handler backed by a local `LocalDataStore` fixture in offline tests while keeping the exact same enrichment contract.
@@ -117,4 +126,8 @@ Every built-in dataset method accepts an optional `handler=` argument. Passing a
 - **Step-by-step guides:** [Tutorial](../getting-started/quickstart.md), [Combining datasets for a country](../user-guide/country-datasets.md), [Points and nearest buildings](../user-guide/points-and-buildings.md), [Population around points](../user-guide/population-accessibility.md), and [Settlement](../user-guide/settlement-characterization.md).
 - **How datasets are acquired underneath:** [Handlers](handlers.md).
 - **API reference:** [Generators](../api/generators.md) for all classes, parameters, and return types.
-- **Design rationale:** [ADR 0010](../adr/0010-view-generator-base-and-contract.md) records why the POI and zonal generators share a single contract.
+- **Design rationale:**
+  - [ADR 0010](../adr/0010-view-generator-base-and-contract.md): why the POI and zonal generators share a single contract.
+  - [ADR 0013](../adr/0013-raster-zones-on-zonal-view-generator.md): why raster pixel zones live on `ZonalViewGenerator.from_raster` in the raster's native CRS.
+  - [ADR 0014](../adr/0014-zonal-population-default-predicate.md): why zonal population mappers default to `centroid_within`.
+  - [ADR 0017](../adr/0017-shared-geodesy-and-earth-radii.md): how great-circle distances and nearest-neighbour search (used by `map_nearest_points`) are computed.
