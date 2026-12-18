@@ -46,6 +46,7 @@ from gigaspatial import (
       show_source: false
       inherited_members: true
       members:
+        - from_raster
         - map_wp_pop
         - map_ghsl_pop
         - map_smod
