@@ -76,3 +76,28 @@ Kigali's largest component (1,195 nodes), 3 random roots, solved exactly by scip
 Plans: percentage above the optimum. Bound: percentage below it. The instances are also written in SteinLib's STP format to `$GS_BENCH_DIR/stp`, with the virtual root as the last node, for an exact Steiner tree solver such as SCIP-Jack. `exact.py --rwanda 100 1000 10000` writes Rwanda's instances of `bound.py` the same way. The weaker single-commodity flow model of sub-task 5 did not solve one of these in 600 s.
 
 **The default method.** Without `improve()`, `shortest_path` was 0.65 to 5.9% above the optimum on Kigali and `steiner` 3.0 to 8.8%; on SteinLib 2.6 to 4.7% and 3.4 to 9.9% on average. After `improve()`, both end within about 0.1% of each other. `shortest_path` is the default of `plan()` and `connecting_subnetwork()`; on Rwanda it takes 1.1 s for 1,000 terminals and 4.4 s for 10,000, against 0.2 s for `steiner`.
+
+## Full Rwanda STP exports, 28 November 2026
+
+SteinerPy 1.1.0 reduced the three seed-0 graphs with 20 existing roots. GigaSpatial computed a dual-ascent lower bound on each reduced graph and improved its `shortest_path` and `steiner` plans for up to 30 s each. The cheaper tree supplied the MIP start. The model enforced the bound with 0.001 m of slack. [STP exports and planner results in #57](https://github.com/unicef/giga-spatial/issues/57#issuecomment-7259171676)
+
+| Terminals | Solver | Tree (m) | Lower bound (m) | Final MIP gap | Stop reason | Wall (s) | Peak RSS (GiB) |
+|---:|---|---:|---:|---:|---|---:|---:|
+| 100 | HiGHS | 1,135,916 | 1,123,067 | Unavailable | Solver time limit | 203 | 1.35 |
+| 100 | Gurobi | 1,135,916 | 1,123,067 | 1.15% | Solver time limit | 154 | 1.98 |
+| 1,000 | HiGHS | 3,802,347 | 3,759,302 | Unavailable | Solver time limit | 242 | 1.80 |
+| 1,000 | Gurobi | 3,802,347 | 3,759,302 | 1.21% | Solver time limit | 269 | 4.21 |
+| 10,000 | HiGHS | 10,586,753 | 10,505,529 | Unavailable | Solver time limit | 276 | 0.88 |
+| 10,000 | Gurobi | 10,580,212 | 10,505,529 | Unavailable | Wall limit | 600 | 5.99 |
+
+Neither solver proved optimality. The planner's posted lengths are **1.15%, 1.15%, and 0.56%** above the new bounds, using `(planner − bound) / bound`. Its 10,000-terminal plan (10,564,818 m) is shorter than either start. Rerooting dual ascent at terminal 34,030 raised the 1,000-terminal bound to 3,759,409 m.
+
+Tree lengths include the verified start if the solver returned no tree. Both length columns include contracted edges and are rounded to metres. Each tree was checked on the original graph. Native MIP gaps use the reduced objective. HiGHS returned no connectivity-validated incumbent. Gurobi last logged 1.07% before the 600 s wall limit.
+
+Apple M4, 16 GiB, HiGHS 1.12.0, Gurobi 12.0.2, one solver thread and a 120 s solver limit. Wall times include input, preprocessing, warm start, model construction and search. Some runs overlapped. The process limits were 285 s and 3.5 GiB. Gurobi retries at 1,000 and 10,000 terminals used `--wall-limit 600` with `--memory-gib 4.5` and `--memory-gib 7`, respectively.
+
+Run one export from the repository root with SteinerPy and the selected solver installed. Road data © OpenStreetMap contributors (ODbL 1.0). [Standalone runner](rwanda_steinerpy.py)
+
+```bash
+PYTHONPATH=. python benchmarks/connection_planning/rwanda_steinerpy.py /path/to/rwanda_100.stp highs
+```
