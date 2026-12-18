@@ -4,138 +4,160 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.14.0] - 2026-12-18
+
 ### Added
 
--   Added `crs`, `masked`, and `band` keyword arguments to `TifProcessor.sample_by_coordinates`. `crs` reprojects the points from that CRS to the raster's CRS, and raises `ValueError` on a raster without a CRS. `masked=True` returns `float64` with NaN at nodata pixels (including NaN nodata) and at points outside the raster, using the dataset mask; in `rgba` mode the red, green, and blue channels are also NaN where band 4 is 0, and colour modes return a dict of float arrays. `band` reads one band as a 1D array in every mode. The defaults keep today's results. `TifProcessor.nodata` is now typed `Optional[float]`, matching what rasterio returns (it was annotated `int`).
+-   Added `crs`, `masked`, and `band` keyword arguments to `TifProcessor.sample_by_coordinates`. `crs` reprojects the points from that CRS to the raster's CRS, and raises `ValueError` on a raster without a CRS. `masked=True` returns `float64` with NaN at nodata pixels (including NaN nodata) and at points outside the raster, using the dataset mask; in `rgba` mode the red, green, and blue channels are also NaN where band 4 is 0, and colour modes return a dict of float arrays. `band` reads one band as a 1D array in every mode. The defaults keep today's results. `TifProcessor.nodata` is now typed `Optional[float]`, matching what rasterio returns (it was annotated `int`). ([#112](https://github.com/unicef/giga-spatial/pull/112))
 
--   Added `ViewshedResult.plot()`, an interactive Plotly figure of a viewshed (`visible` or `clearance_m`) with optional target points.
+-   Added `ViewshedResult.plot()`, an interactive Plotly figure of a viewshed (`visible` or `clearance_m`) with optional target points. ([#106](https://github.com/unicef/giga-spatial/pull/106))
 
--   **Pure-NumPy single-observer viewshed and 1-core timing benchmark (`gigaspatial/processing/elevation/viewshed.py`, `gigaspatial/processing/elevation/__init__.py`, `benchmarks/elevation_viewshed/speed.py`, `docs/api/processing.md`)**
+-   **Pure-NumPy single-observer viewshed and 1-core timing benchmark (`gigaspatial/processing/elevation/viewshed.py`, `gigaspatial/processing/elevation/__init__.py`, `benchmarks/elevation_viewshed/speed.py`, `docs/api/processing.md`)** ([#104](https://github.com/unicef/giga-spatial/pull/104))
     -   Added `ViewshedConfig` (`extra="forbid"`, `max_cells=4_500_000`), frozen `ViewshedResult` (`visible`, `clearance_m`, `transform`, `crs`, `bounds`, `metadata`, `.to_tif()`, `.to_tif_processor()`, `.sample_points()`), and `ViewshedAnalyzer` (`__init__`, `from_manager`, `analyze`, `analyze_grid`), exported lazily from `gigaspatial.processing.elevation` with zero clutter handler imports.
     -   Implemented a pure-NumPy R2 geometric radial sweep (`n_radials >= perimeter cell count`) and Fresnel-zone polar sweep (reusing public `fresnel_radius`) over a local Azimuthal Equidistant metric grid with `k`-factor Earth curvature (`"fixed"` or `"itu-r-p453"`) and optional raster, array, or callable clutter inputs.
     -   Added `benchmarks/elevation_viewshed/speed.py` verifying the 1-core timing gates: Gate A (30 km at 30 m geometric LOS, `2001 x 2001`, `<= 5.0` s) and Gate B (15 km at 30 m Fresnel at 5800 MHz, `1001 x 1001`, `<= 15.0` s).
 
--   **Public `fresnel_radius` in `gigaspatial.processing.elevation` (`gigaspatial/processing/elevation/los_analyzer.py`, `gigaspatial/processing/elevation/__init__.py`, `docs/api/processing.md`)**
+-   **Public `fresnel_radius` in `gigaspatial.processing.elevation` (`gigaspatial/processing/elevation/los_analyzer.py`, `gigaspatial/processing/elevation/__init__.py`, `docs/api/processing.md`)** ([#103](https://github.com/unicef/giga-spatial/pull/103))
     -   Exported `fresnel_radius(distances_km, total_distance_km, frequency_mhz, zone_number=1)` lazily from `gigaspatial.processing.elevation` (not from top-level `gigaspatial`) and added `LOSAnalyzer.fresnel_radius(...)`, keeping `wavelength_m = 300.0 / frequency_mhz` and `LOSAnalyzer._fresnel_radius` as an internal wrapper.
     -   Added strict `ValueError` validation on `frequency_mhz`, `total_distance_km`, `zone_number`, and `distances_km`, and updated `docs/scripts/rf_link_analysis_figures.py` to call `fresnel_radius`.
 
--   **Confirmatory UK Ofcom clutter benchmark (`benchmarks/rf_p1812/ofcom_accuracy.py`, `benchmarks/rf_p1812/results.md`, `benchmarks/rf_p1812/README.md`, `docs/concepts/rf-link-analysis.md`)**
+-   **Confirmatory UK Ofcom clutter benchmark (`benchmarks/rf_p1812/ofcom_accuracy.py`, `benchmarks/rf_p1812/results.md`, `benchmarks/rf_p1812/README.md`, `docs/concepts/terrain-and-rf/accuracy-and-pitfalls.md`)** ([#102](https://github.com/unicef/giga-spatial/pull/102))
     -   Added `--clutter none|global_stack|table2` through `PathProfileBuilder` (tiles cached under `benchmarks/rf_p1812/.cache/clutter/`), side-by-side `R = 0` vs global-stack clutter reporting, 5850.00 MHz land-cover stratification, reporting-only diagnostics (`R[1]`/`R[n-2]`, Table-2-only, 15 m grid offset), and automatic pre-registered gate checks.
-    -   Recorded the measured scorecard (1 of 13 gates passed; `+13.02` dB / `+13.61` dB positive bias from SRTM partial-DSM double-counting, near-terminal `R[n-2]` diffraction at 1.5 m RX, and ETH canopy height over rural cropland/grassland) in `results.md` and `docs/concepts/rf-link-analysis.md`.
+    -   Recorded the measured scorecard (1 of 13 gates passed; `+13.02` dB / `+13.61` dB positive bias from SRTM partial-DSM double-counting, near-terminal `R[n-2]` diffraction at 1.5 m RX, and ETH canopy height over rural cropland/grassland) in `results.md` and `docs/concepts/terrain-and-rf/accuracy-and-pitfalls.md`.
 
--   **Experimental global P.1812 clutter stack (`gigaspatial/processing/rf/clutter.py`, `gigaspatial/processing/rf/link_budget.py`, `docs/api/rf.md`, `docs/concepts/rf-link-analysis.md`)**
+-   **Experimental global P.1812 clutter stack (`gigaspatial/processing/rf/clutter.py`, `gigaspatial/processing/rf/link_budget.py`, `docs/api/rf.md`, `docs/concepts/terrain-and-rf/p1812-and-clutter.md`)** ([#105](https://github.com/unicef/giga-spatial/pull/105))
     -   Added `GlobalStackClutterSource` (lazily exported from `gigaspatial.processing.rf`) and wired `clutter="global_stack"` into `PathProfileBuilder` and `LinkBudgetAnalyzer`, combining `ESAWorldCoverHandler(year=2020)`, `ETHCanopyHeightHandler()` (`layer="height"`), and `GHSLDataHandler(product="GHS_BUILT_H_ANBH", year=2018, resolution=100)` with fixed ITU-R P.1812 Table 2 fallbacks (`80`/`70` -> `0.0` m; `50` -> GHSL `ANBH` when `> 0.0` m else `10.0` m; other classes -> ETH when `!= 255` else `15.0` m for `10`/`95` and `0.0` m otherwise).
     -   Passing `clutter="global_stack"` keeps endpoint clutter at `0.0` m while preserving `land_cover_class` at every sample, suppresses the `>= 3000` MHz missing-clutter warning, and records `clutter_skipped=False` and `clutter_stack` in metadata.
     -   Constructing `GlobalStackClutterSource` emits one `UserWarning` per process: the stack is experimental, must be paired with bare-earth `h`, and biased loss by about +13 dB on SRTM in the UK Ofcom benchmark. With SRTM, use `clutter=None` (`R = 0`).
     -   Documented global-stack usage, dataset attributions/DOIs, the SRTM partial-DSM double-counting caveat (including `hts`/`hrs`), the ITU-R P.1812-8 Section 3.3 coastal zone caveat, and the 3000 MHz GigaSpatial heuristic, and corrected docstrings in `p1812.py` and `ghsl.py`.
 
--   **Metric SRTM profile spacing, `PathProfileBuilder`, and custom clutter inputs (`gigaspatial/processing/elevation/srtm_manager.py`, `gigaspatial/processing/rf/clutter.py`, `gigaspatial/processing/rf/profile.py`, `gigaspatial/processing/rf/link_budget.py`)**
+-   **Metric SRTM profile spacing, `PathProfileBuilder`, and custom clutter inputs (`gigaspatial/processing/elevation/srtm_manager.py`, `gigaspatial/processing/rf/clutter.py`, `gigaspatial/processing/rf/profile.py`, `gigaspatial/processing/rf/link_budget.py`)** ([#100](https://github.com/unicef/giga-spatial/pull/100))
     -   Extended `SRTMManager.get_elevation_profile` with `spacing_m` (mutually exclusive with explicit `num_points`, computing `max(5, round(distance_km * 1000 / spacing_m) + 1)` samples) and `interpolate_voids` with `max_void_gap=10` (raising `ValueError` on all-NaN profiles or longer void runs). Existing `SRTMManager`, `LOSAnalyzer`, and `"itu_p526"` defaults stay unchanged.
     -   Added `PathProfileBuilder`, `ClutterSource`, `RasterClutterSource` (continuous meter rasters or categorical rasters with `class_heights`), `CallableClutterSource`, and `ClutterSample` lazily in `gigaspatial.processing.rf`, keeping `gigaspatial.processing.elevation` free of clutter handlers. Profiles default to `spacing_m=30.0` (warning on `spacing_m < 30.0` with clutter per ITU-R P.1812-8 Section 3.2.1), keep SRTM surface-model elevation untouched as `h`, attach nullable `Int64` `land_cover_class` at all samples when categorical, zero `clutter_height_m` at endpoints `0` and `-1`, and record ignored endpoint clutter plus `zone_source`, `dct_km`, and `dcr_km` in metadata.
     -   Wired `clutter`, `class_heights`, and the `spacing_m=30.0` default under `propagation_model="p1812"` into `LinkBudgetAnalyzer`, propagating clutter provenance, ignored endpoint clutter, `zone_source`, `dct_km`, and `dcr_km` into `LinkBudgetResult.metadata`.
 
--   **ITU-R P.1812-8 integration in `LinkBudgetAnalyzer` and batch `on_error` (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/_batch.py`, `docs/api/rf.md`, `docs/concepts/rf-link-analysis.md`)**
+-   **ITU-R P.1812-8 integration in `LinkBudgetAnalyzer` and batch `on_error` (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/_batch.py`, `docs/api/rf.md`, `docs/concepts/terrain-and-rf/p1812-and-clutter.md`)** ([#99](https://github.com/unicef/giga-spatial/pull/99))
     -   Added `propagation_model` (`"itu_p526"` default, `"p1812"`), `p1812_time_pct` (default `50.0`), `p1812_location_pct` (default `50.0`), and `p1812_sigma_location_db` (default `0.0`) to `LinkBudgetConfig`, rejecting non-default `p1812_*` values under `"itu_p526"` and `diffraction="knife_edge"` under `"p1812"` with `ValueError`.
     -   Wired `"p1812"` through `analyze_profile`, `analyze`, `analyze_pairs`, `analyze_point_sets`, and `as_bridge_filter` with strict `ValueError` domain checks (`frequency_mhz` in `[30.0, 6000.0]`, linear `"H"` or `"V"` polarization, `tx_height_m` and `rx_height_m` in `[1.0, 3000.0]`) and no fallback to P.526.
     -   Under `"p1812"`, set `path_loss_db = p1812.basic_transmission_loss_db + (gas_loss_db or 0.0)`, attached `p1812_result` on `LinkBudgetResult` (`None` under `"itu_p526"`), kept P.530 multipath and rain availability accounting intact, and required `p1812.ld50_db <= 0.5` dB for `"clear"` regardless of `p1812_time_pct`.
     -   Added optional `clutter_height_m` column support in `analyze_profile`, one deduplicated `UserWarning` per link at `>= 3000.0` MHz when clutter is absent, and `zone_source`, `dct_km`, `dcr_km`, `clutter_source`, and `clutter_skipped` metadata next to `dn_source`.
     -   Added `on_error: Literal["raise", "row"] = "raise"` to `analyze_pairs` and `analyze_point_sets`, preserving the default batch schema and `"clear"`, `"marginal"`, `"blocked"` statuses under `"raise"`, converting per-profile `ValueError`s into `status="error"` rows with `error` text and `NaN` numeric metrics under `"row"`, and raising `ValueError` in `as_bridge_filter` if any error rows exist.
 
--   **Public ITU-R P.1812-8 API and domain warnings (`gigaspatial/processing/rf/__init__.py`, `gigaspatial/processing/rf/p1812.py`, `docs/api/rf.md`)**
+-   **Public ITU-R P.1812-8 API and domain warnings (`gigaspatial/processing/rf/__init__.py`, `gigaspatial/processing/rf/p1812.py`, `docs/api/rf.md`)** ([#98](https://github.com/unicef/giga-spatial/pull/98))
     -   Exported `p1812_path_loss` and `P1812Result` lazily from `gigaspatial.processing.rf` (with no top-level `gigaspatial` re-export and no eager import of `p1812`, `itur`, or `gigaspatial.processing.elevation`), and added median diffraction loss `ld50_db` to `P1812Result`.
     -   Emitted a `UserWarning` from `p1812_path_loss` when `frequency_mhz >= 3000.0` and `clutter_heights_m is None` (a GigaSpatial heuristic that recommends clutter only with bare-earth `h` and `R = 0` on SRTM, silent on any explicit `clutter_heights_m` array including zeros) and when path length is shorter than `0.25` km (ITU-R P.1812-8 Table 1 lower bound).
     -   Tightened the 63-case ITU-R SG3 validation gate to `1e-6` dB (with a `_P2001_LIGHT_FACTOR = 0.3` regression check and SG3 fixture haversine check), added 6 golden cases with intermediate checks plus unequal-zone, boundary-horizon, and polar (`|lat| > 70`) parity tests pinned to upstream `eeveetza/Py1812` (`6c9061dd`, after the Issue #9 `beta0` fix `3dd9d6f9`), and documented the public P.1812 API in `docs/api/rf.md`.
 
--   **ETH Global Canopy Height handler (`gigaspatial/handlers/eth_canopy_height.py`)**
+-   **ETH Global Canopy Height handler (`gigaspatial/handlers/eth_canopy_height.py`)** ([#96](https://github.com/unicef/giga-spatial/pull/96))
     -   Added `ETHCanopyHeightHandler` with its config, downloader and reader, for the ETH Global Canopy Height 2020 map at 10 m (Lang et al. 2023), downloaded anonymously from ETH's libdrive share. A geometry or a country resolves to the 3x3 degree land tiles listed in the publisher's mosaic VRT, and `load_data` returns a `TifProcessor` per tile. `layer="sd"` loads the standard deviation layer instead of canopy height.
     -   Values are whole metres in `uint8`. 255 stays raster nodata. It covers built-up areas, snow and ice, permanent water, and pixels without a WorldCover 2020 class.
     -   Added `base_url` for pointing at a mirror of the share, and `config.attribution` and `config.doi` for the article and the dataset.
     -   `load_tile_names` in `gigaspatial.handlers.esa_worldcover` takes an optional `read` callable for tile lists that are not an `ll_tile` GeoJSON grid. Existing calls are unchanged.
 
--   **ESA WorldCover handler (`gigaspatial/handlers/esa_worldcover.py`)**
+-   **ESA WorldCover handler (`gigaspatial/handlers/esa_worldcover.py`)** ([#94](https://github.com/unicef/giga-spatial/pull/94))
     -   Added `ESAWorldCoverHandler` with its config, downloader and reader, for the 10 m ESA WorldCover maps of 2020 (v100) and 2021 (v200) on the public `esa-worldcover` S3 bucket. `year` defaults to 2021. A geometry or a country resolves to the land tiles listed in the published grid, and `load_data` returns a `TifProcessor` per tile.
     -   Added `ESAWorldCoverClass`, an `IntEnum` of the 11 class codes with their Product User Manual names, and `config.attribution` and `config.doi` for the configured year.
     -   Added module-level 3x3 degree tile helpers (`tile_name`, `tile_bounds`, `tiles_for_geometry`, `load_tile_names`) for other datasets on the same grid.
 
--   **Internal ITU-R P.1812-8 path loss model and validation benchmark (`gigaspatial/processing/rf/p1812.py`, `benchmarks/rf_p1812/`)**
+-   **Internal ITU-R P.1812-8 path loss model and validation benchmark (`gigaspatial/processing/rf/p1812.py`, `benchmarks/rf_p1812/`)** ([#91](https://github.com/unicef/giga-spatial/pull/91))
     -   Ported ITU-R P.1812-8 from [eeveetza/Py1812](https://github.com/eeveetza/Py1812) by Ivica Stevanovic as an internal module returning `P1812Result`. It is not exported from `gigaspatial.processing.rf` yet, and its interface may change before it becomes public.
     -   Added tests against the reference implementation's validation profiles (`tests/data/p1812_validation_profiles/`), matching its basic transmission loss to within 5e-8 dB.
     -   Added `benchmarks/rf_p1812/` with speed and Ofcom drive-test accuracy scripts and their results in `results.md`. With bare-earth SRTM 30 m terrain, pooled RMSE is 8.33 dB at 915.95 MHz and 15.17 dB at 5850 MHz, so clutter inputs are needed above about 3 GHz.
 
--   **RF link analysis concept page (`docs/concepts/rf-link-analysis.md`)**
+-   **RF link analysis concept page (`docs/concepts/terrain-and-rf/index.md`)** ([#93](https://github.com/unicef/giga-spatial/pull/93))
     -   Added a concepts page explaining when line of sight is enough and when a link budget is needed, with four worked scenarios generated by `docs/scripts/rf_link_analysis_figures.py`, and linked it from `docs/api/rf.md`.
 
--   **Decoupled `ConnectionPlanner` `bridge_filter` and analyzer helpers (`gigaspatial/processing/network/planning.py`, `gigaspatial/processing/elevation/los_analyzer.py`, `gigaspatial/processing/rf/link_budget.py`)**
+-   **Decoupled `ConnectionPlanner` `bridge_filter` and analyzer helpers (`gigaspatial/processing/network/planning.py`, `gigaspatial/processing/elevation/los_analyzer.py`, `gigaspatial/processing/rf/link_budget.py`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   Added `bridge_filter: Optional[Callable[[pd.DataFrame], np.ndarray]] = None` to `ConnectionPlanner.__init__`, passing a candidate bridges `DataFrame` (`u`, `v`, `start_lat`, `start_lon`, `end_lat`, `end_lon`, `length`) when `bridge_cost` is set and candidates exist, strictly validating a length-matched 1D boolean array return value (`ValueError` otherwise), filtering `_bridge_candidates` before planning while keeping linear `bridge_cost * length` pricing, and keeping `gigaspatial.processing.network` free of `elevation` and `rf` imports.
     -   Recorded `candidates`, `offered`, and `used` bridge counts in `ConnectionPlan.metadata["bridges"]` (preserving existing `offered` and `used` keys and behavior when `bridge_filter` is `None`).
     -   Added `LOSAnalyzer.as_bridge_filter(tx_height_m=..., rx_height_m=..., frequency_mhz=..., require_worst_case=True, num_points=200)` and `LinkBudgetAnalyzer.as_bridge_filter(radio=..., tx_height_m=..., rx_height_m=..., allow_marginal=False, num_points=200)` (reusing `analyze_pairs`) to wire terrain and link-budget feasibility checks into `ConnectionPlanner` in one line.
     -   Updated API reference docs (`docs/api/processing.md`, `docs/api/rf.md`, `docs/api/network.md`, `docs/api/index.md`) and installation docs (`docs/getting-started/installation.md`) for Phase 1 RF link analysis, the `[rf]` extra, and `bridge_filter`.
 
--   **Batch point-to-point RF link analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/_batch.py`)**
+-   **Batch point-to-point RF link analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/_batch.py`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   Added `LinkBudgetAnalyzer.analyze_pairs(pairs, radio, ...)` using the canonical `origin_id`, `target_id`, `origin_lat`, `origin_lon`, `target_lat`, `target_lon` schema (origin as TX, target as RX) with optional per-row overrides (`origin_height_m`, `target_height_m`, `frequency_mhz`, `tx_power_dbm`, `rx_sensitivity_dbm`) and validation against missing columns and degenerate zero-length pairs.
     -   Added `LinkBudgetAnalyzer.analyze_point_sets(origins, targets, radio, max_distance_km=50.0, k=None, ...)` accepting point `GeoDataFrame`s (automatically reprojected to `EPSG:4326`) or coordinate `DataFrame`s, discovering candidate pairs via a unit-sphere KD-tree without an AGL smooth-Earth radio-horizon pre-filter, and delegating to `analyze_pairs`.
     -   Both methods reuse the analyzer's `SRTMManager` tile cache and return WGS84 (`EPSG:4326`) `LineString` `GeoDataFrame`s (including an empty full-schema `GeoDataFrame` on zero matches) with RF loss breakdown, fade margin, outage probabilities, availability, status, key LOS clearance columns, and `float64` `NaN` for skipped `gas_loss_db`, `rain_loss_001_db`, and `p_rain`.
 
--   **Single-link point-to-point RF link-budget analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/__init__.py`)**
+-   **Single-link point-to-point RF link-budget analysis (`gigaspatial/processing/rf/link_budget.py`, `gigaspatial/processing/rf/__init__.py`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   Added Pydantic `RadioConfig` and `LinkBudgetConfig` (`extra="forbid"`), frozen `LinkBudgetResult` (with clear-air path loss excluding rain, received power, fade margin, `p_multipath`, `p_rain`, `availability_pct`, `"clear"` / `"marginal"` / `"blocked"` status, `los_result`, audit `metadata`, and `.summary()`), and `LinkBudgetAnalyzer` (`__init__`, `from_los_analyzer` with explicit `los_config` conflict validation, `from_manager`, `analyze`, and `analyze_profile`), exported lazily from `gigaspatial.processing.rf`.
 
--   **ITU-R P.838 and P.530 rain/multipath outage and optional `itur` atmospheric lookups (`gigaspatial/processing/rf/`)**
+-   **ITU-R P.838 and P.530 rain/multipath outage and optional `itur` atmospheric lookups (`gigaspatial/processing/rf/`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   Added pure-NumPy ITU-R P.838-3 specific rain attenuation (`rain_specific_attenuation_coefficients`, `rain_specific_attenuation`) supporting `"H"`, `"V"`, and `"C"` polarizations and path elevation angle, plus pure-NumPy ITU-R P.530 0.01% rain attenuation (`rain_attenuation_001`) and closed-form rain outage probability (`rain_outage_probability`).
     -   Added pure-NumPy ITU-R P.530 average-year multipath fade outage probability (`multipath_outage_probability`, including Section 2.3.3 worst-month-to-annual conversion) supporting explicit `geoclimatic_factor` overrides, optional `itur` P.453 `DN65` 1% refractivity gradient lookups, and a conservative climate-zone refractivity fallback when `itur` is absent.
     -   Added lazy optional `itur` wrappers for ITU-R P.676 gaseous attenuation (`gaseous_attenuation`), P.837 0.01% rainfall rate (`rainfall_rate_001`), and P.453 1% refractivity gradient (`refractivity_gradient_1pct`), together with tri-state `resolve_gaseous_attenuation` / `resolve_rain_outage` (`GasAttenuationResult`, `RainOutageResult`) returning `None` (never `0.0`) for skipped terms, reporting skip and multipath-only flags, raising `ImportError` with `pip install 'giga-spatial[rf]'` when required without `itur`, and emitting a `UserWarning` at `>= 10` GHz when gas or rain attenuation is skipped.
 
--   **Pure-NumPy ITU-R P.525 and P.526-15 propagation primitives in lazy `gigaspatial.processing.rf` (`gigaspatial/processing/rf/`, `pyproject.toml`)**
+-   **Pure-NumPy ITU-R P.525 and P.526-15 propagation primitives in lazy `gigaspatial.processing.rf` (`gigaspatial/processing/rf/`, `pyproject.toml`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   Added the lazy-loaded `gigaspatial.processing.rf` subpackage using `gigaspatial._lazy.attach` with matching `TYPE_CHECKING` imports, zero top-level `gigaspatial` exports, zero eager imports of `itur` or `gigaspatial.processing.elevation`, and the optional `rf` extra (`itur>=0.4.0`, included in `all`).
     -   Added pure-NumPy ITU-R P.525 free-space path loss (`free_space_path_loss`) and ITU-R P.526-15 single knife-edge (`knife_edge_loss`, `single_knife_edge_diffraction`) and full delta-Bullington multi-obstacle diffraction (`delta_bullington_diffraction`, including smooth-Earth Bullington and spherical-Earth diffraction) standardized on `frequency_mhz`.
 
--   **Opt-in ITU-R P.453 k-factors on `LOSAnalyzer` (`gigaspatial/processing/elevation/los_analyzer.py`)**
+-   **Opt-in ITU-R P.453 k-factors on `LOSAnalyzer` (`gigaspatial/processing/elevation/los_analyzer.py`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   Added `k_factors: Literal["fixed", "itu-r-p453"] = "fixed"` to `LOSAnalyzerConfig` (keeping fixed `4/3` and `0.6` as the default). Setting `k_factors="itu-r-p453"` resolves median and worst-case k-factors at the elevation profile midpoint via `get_clearance_k_factors`, applies them to Earth curvature bulge and elevation angle calculations, rejects conflicting explicit `k_factor_median` or `k_factor_min` overrides, and records the resolved `k_factor_median` and `k_factor_min` on `LOSResult` and `LOSResult.summary()`.
 
 ### Changed
 
--   `RasterClutterSource` treats a NaN data pixel like nodata: a continuous raster gives `default_height_m`, and a categorical raster gives `pd.NA` with `default_height_m`. Before, a NaN pixel in a raster that didn't declare NaN as nodata raised `ValueError`. A `+inf` or `-inf` pixel still raises. A clutter raster without a CRS now raises `ValueError`; before, the WGS84 points were read as if they were in the raster's own coordinates. Both clutter sources now read pixels through `TifProcessor.sample_by_coordinates`; `clutter="global_stack"` heights and classes and the Ofcom benchmark results are unchanged.
+-   `RasterClutterSource` treats a NaN data pixel like nodata: a continuous raster gives `default_height_m`, and a categorical raster gives `pd.NA` with `default_height_m`. Before, a NaN pixel in a raster that didn't declare NaN as nodata raised `ValueError`. A `+inf` or `-inf` pixel still raises. A clutter raster without a CRS now raises `ValueError`; before, the WGS84 points were read as if they were in the raster's own coordinates. Both clutter sources now read pixels through `TifProcessor.sample_by_coordinates`; `clutter="global_stack"` heights and classes and the Ofcom benchmark results are unchanged. ([#114](https://github.com/unicef/giga-spatial/pull/114))
 
--   `map_rasters` on bare points now raises `TypeError` when given keywords for rasterio's sampler, because sampling defaults to `masked=True`. Pass `masked=False` with them.
+-   `map_rasters` on bare points now raises `TypeError` when given keywords for rasterio's sampler, because sampling defaults to `masked=True`. Pass `masked=False` with them. ([#113](https://github.com/unicef/giga-spatial/pull/113))
 
--   `TifProcessor.sample_by_coordinates` returns shape `(0, count)` for an empty coordinate list in `multi` mode, where it returned shape `(0,)`.
+-   `TifProcessor.sample_by_coordinates` returns shape `(0, count)` for an empty coordinate list in `multi` mode, where it returned shape `(0,)`. ([#112](https://github.com/unicef/giga-spatial/pull/112))
 
--   **`calculate_distance` Earth radius and clamp (`gigaspatial/processing/geo.py`)**
+-   **`calculate_distance` Earth radius and clamp (`gigaspatial/processing/geo.py`)** ([#109](https://github.com/unicef/giga-spatial/pull/109))
     -   Changed the default `R` of `calculate_distance` to 6,371,009 m (was 6,371,000 m), the radius osmnx uses for road lengths, so great-circle distances and spatial network lengths use the same Earth. Distances grow by about 0.14 m per 100 km. Pass `R=6_371_000.0` to get the old values. The name, arguments and import paths are unchanged.
     -   Clamped the haversine term to 1 before the square root, so rounding near opposite sides of the Earth cannot produce NaN. We found no float64 input that produced NaN before; this is a guard, and those points return half the circumference as before.
 
--   **`ValueError` on non-finite nearest-neighbour coordinates (`gigaspatial/generators/poi.py`, `gigaspatial/core/schemas/entity.py`, `gigaspatial/processing/buildings_engine.py`)**
+-   **`ValueError` on non-finite nearest-neighbour coordinates (`gigaspatial/generators/poi.py`, `gigaspatial/core/schemas/entity.py`, `gigaspatial/processing/buildings_engine.py`)** ([#111](https://github.com/unicef/giga-spatial/pull/111))
     -   `PoiViewGenerator.map_nearest_points`, `EntityTable.get_nearest_neighbors` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` raise `ValueError` when a point of interest, a target, a building centroid or the query has a NaN, missing or infinite latitude or longitude, and the message says how many rows are affected. Before, SciPy's KD-tree raised a `ValueError` that named no rows.
     -   `nearest_buildings_to_pois` used to log that error and skip the building file, leaving its points of interest at `inf`. Only a failure to load a file's centroids is still logged and skipped; this error, and any other raised after loading, now propagates.
     -   `get_nearest_neighbors` checks the query even when the table is empty, where it used to return an empty table, and raises `ValueError` for a `k` that is a bool or below 1.
 
--   **Strict `LOSAnalyzerConfig` validation (`gigaspatial/processing/elevation/los_analyzer.py`)**
+-   **Strict `LOSAnalyzerConfig` validation (`gigaspatial/processing/elevation/los_analyzer.py`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   **Breaking change:** configured `LOSAnalyzerConfig` with Pydantic `extra="forbid"` so unknown keyword arguments raise a validation error instead of silently falling back to default Earth curvature settings, and explicitly rejected the erroneous legacy docstring key `effective_earth_factor` with a clear error pointing to `k_factor_median`.
 
 ### Fixed
 
--   `map_rasters` on bare points (a `PoiViewGenerator` without `map_radius_meters`) now returns NaN for a point on nodata or outside the raster. Before, it wrote the raw nodata value into the view, such as WorldPop's `-99999`, or `0` outside a raster without declared nodata, which corrupted sums and means. This also covers `map_wp_pop`, the GHSL mappers and `map_zonal_stats` at points. Pass `masked=False` to get the raw values back. With several single-band rasters, `merge_method="first"`, nearest resampling, and no `target_crs` or `reprojection_resolution`, the points are read from each raster in list order instead of from a merged raster written to disk, so rasters in different CRSs no longer raise. Any other settings still merge first.
+-   `map_rasters` on bare points (a `PoiViewGenerator` without `map_radius_meters`) now returns NaN for a point on nodata or outside the raster. Before, it wrote the raw nodata value into the view, such as WorldPop's `-99999`, or `0` outside a raster without declared nodata, which corrupted sums and means. This also covers `map_wp_pop`, the GHSL mappers and `map_zonal_stats` at points. Pass `masked=False` to get the raw values back. With several single-band rasters, `merge_method="first"`, nearest resampling, and no `target_crs` or `reprojection_resolution`, the points are read from each raster in list order instead of from a merged raster written to disk, so rasters in different CRSs no longer raise. Any other settings still merge first. ([#113](https://github.com/unicef/giga-spatial/pull/113))
 
--   A `TifProcessor` whose construction fails after its working file is set up, for example `mode="single"` on a two-band file, now deletes its temporary directory before raising. Before, the directory stayed on disk until the processor was garbage-collected.
+-   A `TifProcessor` whose construction fails after its working file is set up, for example `mode="single"` on a two-band file, now deletes its temporary directory before raising. Before, the directory stayed on disk until the processor was garbage-collected. ([#112](https://github.com/unicef/giga-spatial/pull/112))
 
--   **Spatial network searches beyond half the Earth's circumference (`gigaspatial/processing/geodesy.py`)**
+-   **Spatial network searches beyond half the Earth's circumference (`gigaspatial/processing/geodesy.py`)** ([#108](https://github.com/unicef/giga-spatial/pull/108))
     -   Fixed `meters_to_chord` for distances of half the Earth's circumference (about 20,015 km) or more. The chord shrank back towards zero, or was NaN for `np.inf`, so `SpatialNetwork.from_points`, `SpatialNetwork.from_point_sets` and `SpatialNetwork.connect_points` with `connect="distance"` and a larger `max_distance` dropped the farthest targets. These distances, including `np.inf`, now give a chord of 2.0, so every target is found.
 
--   **Nearest neighbours on the sphere (`gigaspatial/processing/geodesy.py`, `gigaspatial/generators/poi.py`, `gigaspatial/core/schemas/entity.py`, `gigaspatial/processing/buildings_engine.py`)**
+-   **Nearest neighbours on the sphere (`gigaspatial/processing/geodesy.py`, `gigaspatial/generators/poi.py`, `gigaspatial/core/schemas/entity.py`, `gigaspatial/processing/buildings_engine.py`)** ([#111](https://github.com/unicef/giga-spatial/pull/111))
     -   `PoiViewGenerator.map_nearest_points`, `EntityTable.get_nearest_neighbors` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` built their KD-tree on latitude and longitude in degrees, which over-weights east-west offsets away from the equator and puts 179.9° and -179.9° on opposite sides of the world. On 2,006 Namibia schools and 152 transmission nodes, `map_nearest_points` picked a farther node for 33 schools (1.65%): 480 m farther at the median and 7,860 m at most. All three now search a KD-tree on 3D unit vectors, so they return the point with the smallest great-circle distance, including near the poles and across the antimeridian. Some nearest IDs and distances change. Column names, and distances in meters at 6,371,009 m, are unchanged.
     -   Fixed `EntityTable.get_nearest_neighbors` for `k=1`, which raised `TypeError`, and for `k` larger than the table, which raised `IndexError`. It now returns the nearest entity, or every entity, nearest first. An empty table caches its empty index instead of rebuilding it on every call.
 
--   **GHSL `GHS_BUILT_H` download folder (`gigaspatial/handlers/ghsl.py`)**
+-   **GHSL `GHS_BUILT_H` download folder (`gigaspatial/handlers/ghsl.py`)** ([#102](https://github.com/unicef/giga-spatial/pull/102))
     -   Mapped `GHS_BUILT_H_ANBH` and `GHS_BUILT_H_AGBH` to JRC's shared `GHS_BUILT_H_GLOBE_<release>` parent directory instead of `<product>_GLOBE_<release>`, fixing HTTP 404 errors when fetching live building-height tiles.
 
--   **Cropping of separate raster tiles (`gigaspatial/handlers/base/reader.py`)**
+-   **Cropping of separate raster tiles (`gigaspatial/handlers/base/reader.py`)** ([#95](https://github.com/unicef/giga-spatial/pull/95))
     -   Fixed `crop_to_source=True` returning uncropped tiles, with no warning, when a load produced several separate `TifProcessor`s (`merge_rasters=False`) in `GHSLDataHandler`, `GoogleOBTHandler` and `WPPopulationHandler`. Each processor in the list is now cropped to the source.
 
--   **ITU-R P.453 `DN1` sign in k-factor derivation (`gigaspatial/processing/elevation/refractivity.py`)**
+-   **ITU-R P.453 `DN1` sign in k-factor derivation (`gigaspatial/processing/elevation/refractivity.py`)** ([#92](https://github.com/unicef/giga-spatial/pull/92))
     -   Fixed the sign of the `DN1` refractivity gradient used to derive k-factors. With `itur` installed, `get_median_k_factor`, `get_clearance_k_factors` and `LOSAnalyzer(k_factors="itu-r-p453")` returned a median k of about 0.81 instead of about 1.315, which overstated Earth bulge and understated clearance. The bug was present since v0.9.7.
 
--   **`LOSAnalyzer._knife_edge_loss` sign and Fresnel radius deduplication (`gigaspatial/processing/elevation/los_analyzer.py`)**
+-   **`LOSAnalyzer._knife_edge_loss` sign and Fresnel radius deduplication (`gigaspatial/processing/elevation/los_analyzer.py`)** ([#90](https://github.com/unicef/giga-spatial/pull/90))
     -   Fixed `LOSAnalyzer._knife_edge_loss` returning negative dB values instead of positive attenuation in dB, aligning `LOSResult.knife_edge_loss_worst_case_db` with its docstring and ITU-R P.526 (`None` when worst-case clearance passes).
     -   Deduplicated `LOSAnalyzer.analyze_profile`'s inline `17.32` Fresnel radius formula onto `_fresnel_radius`, fixed the erroneous `effective_earth_factor` docstring example on `LOSAnalyzer`, and updated `LOSResult.is_highly_available` to annotate its `Optional[bool]` return type.
+
+-   **GHSL `GHS_BUILT_H` at `resolution=10` (`gigaspatial/handlers/ghsl.py`)**
+    -   `GHSLDataConfig` now raises `ValueError` for `resolution=10` with `GHS_BUILT_H_AGBH` or `GHS_BUILT_H_ANBH`. JRC R2023A publishes building height only at 100 m (3 arc-seconds), so these requests used to build URLs for files that do not exist, such as `..._4326_30ss`. `GHS_BUILT_S` at `resolution=10` is unchanged.
+
+### Documentation
+
+-   **Terrain and RF concept section (`docs/concepts/terrain-and-rf/`)** ([#120](https://github.com/unicef/giga-spatial/pull/120))
+    -   Replaced the single RF link analysis concept page with six pages: overview, terrain and line of sight, viewsheds, link budgets, P.1812-8 and clutter, and accuracy and pitfalls. Added three library-generated figure pairs for Earth curvature and Fresnel clearance, geometric vs Fresnel viewsheds, and P.1812 interior clutter.
+
+-   **Datasets catalog (`docs/datasets/index.md`)** ([#116](https://github.com/unicef/giga-spatial/pull/116))
+    -   Added a top-level Datasets tab with 28 dataset cards in 6 categories, covering all public handlers, fetchers and `AdminBoundaries`, plus the built-in `GEEProfiler` presets. Trimmed `docs/getting-started/datasets.md` to a short "How data works" primer.
+
+-   **Docs site polish** ([#117](https://github.com/unicef/giga-spatial/pull/117)), ([#119](https://github.com/unicef/giga-spatial/pull/119))
+    -   Merged About, Contributing and Project into one About tab, turned the User guide index into cards, kept the Home cards in a 2x2 grid, and collapsed the ADR list in the About sidebar. Updated `README.md` and `CONTRIBUTING.md`, removing stale boilerplate and broken links.
+
+-   **View generators concept page (`docs/concepts/view-generators.md`)** ([#115](https://github.com/unicef/giga-spatial/pull/115))
+    -   Documented `ZonalViewGenerator.from_raster`, moved parameter-level rules to the API reference, and added `from_raster` to the `ZonalViewGenerator` members in `docs/api/generators.md`.
+
+-   **Datasets catalog guard test (`tests/test_public_api.py`)** ([#118](https://github.com/unicef/giga-spatial/pull/118))
+    -   Added a test that fails when a public handler, fetcher, `AdminBoundaries` or `GEEProfiler` is missing from the Datasets catalog.
 
 ## [v0.13.0] - 2026-12-09
 
