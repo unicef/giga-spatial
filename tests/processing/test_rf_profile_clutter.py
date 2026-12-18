@@ -82,6 +82,191 @@ def _write_geotiff(
     return path
 
 
+def _write_multiband_geotiff(
+    path: Path,
+    bands: np.ndarray,
+    *,
+    bounds: tuple[float, float, float, float] = (30.0, 36.0, 30.2, 36.2),
+    nodata: float | None = None,
+) -> Path:
+    arr = np.asarray(bands)
+    count, height, width = arr.shape
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=count,
+        dtype=arr.dtype,
+        crs="EPSG:4326",
+        transform=from_bounds(*bounds, width=width, height=height),
+        nodata=nodata,
+    ) as dst:
+        dst.write(arr)
+    return path
+
+
+# Column centres of a 4-column raster over lon 30.0..30.2, then a point east
+# of it.
+_RASTER_LONS = np.array([30.025, 30.075, 30.125, 30.175, 30.5])
+_RASTER_LATS = np.full(5, 36.1)
+
+
+@pytest.fixture
+def created_temp_dirs(monkeypatch):
+    import gigaspatial.processing.tif_processor as tif_mod
+
+    created: list[str] = []
+    real_mkdtemp = tif_mod.tempfile.mkdtemp
+
+    def recording_mkdtemp(*args, **kwargs):
+        created.append(real_mkdtemp(*args, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(tif_mod.tempfile, "mkdtemp", recording_mkdtemp)
+    return created
+
+
+class TestRasterClutterSourceSampling:
+    """Valid, nodata, NaN and out-of-raster pixels for every raster input."""
+
+    @staticmethod
+    def _raster(tmp_path, kind: str, row: list[float], nodata: float):
+        """A clutter input of `kind` whose sampled band holds `row`, and its band."""
+        data = np.tile(np.array([row], dtype=np.float32), (4, 1))
+        if kind in ("path", "tif_processor"):
+            path = _write_geotiff(tmp_path / "single.tif", data, nodata=nodata)
+            band = 1
+        else:
+            junk = np.full_like(data, 99.0)
+            path = _write_multiband_geotiff(
+                tmp_path / "multi.tif", np.stack([junk, data]), nodata=nodata
+            )
+            band = 2
+        if kind.endswith("tif_processor"):
+            mode = "single" if band == 1 else "multi"
+            return TifProcessor(path, mode=mode), band
+        return path, band
+
+    @pytest.mark.parametrize(
+        "kind", ["path", "multiband_path", "tif_processor", "multiband_tif_processor"]
+    )
+    def test_continuous_heights_fall_back_on_nodata_nan_and_out_of_raster(
+        self, tmp_path, kind
+    ):
+        raster, band = self._raster(
+            tmp_path, kind, [12.0, -9999.0, np.nan, 7.5], nodata=-9999.0
+        )
+        source = RasterClutterSource(raster, default_height_m=1.5, band=band)
+
+        sample = source.sample(_RASTER_LATS, _RASTER_LONS)
+
+        np.testing.assert_array_equal(
+            sample.clutter_heights_m, [12.0, 1.5, 1.5, 7.5, 1.5]
+        )
+        assert sample.land_cover_class is None
+
+    @pytest.mark.parametrize(
+        "kind", ["path", "multiband_path", "tif_processor", "multiband_tif_processor"]
+    )
+    def test_categorical_classes_are_na_on_nodata_nan_and_out_of_raster(
+        self, tmp_path, kind
+    ):
+        raster, band = self._raster(
+            tmp_path, kind, [10.0, 255.0, np.nan, 50.0], nodata=255.0
+        )
+        source = RasterClutterSource(
+            raster, class_heights={10: 15.0, 50: 10.0}, default_height_m=2.0, band=band
+        )
+
+        sample = source.sample(_RASTER_LATS, _RASTER_LONS)
+
+        np.testing.assert_array_equal(
+            sample.clutter_heights_m, [15.0, 2.0, 2.0, 10.0, 2.0]
+        )
+        assert sample.land_cover_class.dtype == pd.Int64Dtype()
+        assert sample.land_cover_class.tolist() == [10, pd.NA, pd.NA, 50, pd.NA]
+
+    @pytest.mark.parametrize(
+        "kind", ["path", "multiband_path", "tif_processor", "multiband_tif_processor"]
+    )
+    @pytest.mark.parametrize("inf", [np.inf, -np.inf])
+    @pytest.mark.parametrize(
+        ("class_heights", "match"),
+        [(None, "finite"), ({10: 15.0}, "non-integer")],
+    )
+    def test_infinite_pixel_raises(self, tmp_path, kind, inf, class_heights, match):
+        raster, band = self._raster(
+            tmp_path, kind, [10.0, inf, 10.0, 10.0], nodata=-9999.0
+        )
+        source = RasterClutterSource(raster, class_heights=class_heights, band=band)
+
+        with pytest.raises(ValueError, match=match):
+            source.sample(_RASTER_LATS, _RASTER_LONS)
+
+    def test_explicit_nodata_override_falls_back(self, tmp_path):
+        raster, _ = self._raster(
+            tmp_path, "path", [12.0, -9999.0, np.nan, 7.5], nodata=-9999.0
+        )
+        source = RasterClutterSource(raster, nodata=7.5, default_height_m=1.5)
+
+        sample = source.sample(_RASTER_LATS, _RASTER_LONS)
+
+        np.testing.assert_array_equal(
+            sample.clutter_heights_m, [12.0, 1.5, 1.5, 1.5, 1.5]
+        )
+
+    @pytest.mark.parametrize("kind", ["path", "multiband_path"])
+    def test_band_beyond_count_raises(self, tmp_path, kind):
+        raster, band = self._raster(tmp_path, kind, [1.0, 2.0, 3.0, 4.0], nodata=-9999.0)
+        source = RasterClutterSource(raster, band=band + 1)
+
+        with pytest.raises(ValueError, match="exceeds raster band count"):
+            source.sample(_RASTER_LATS, _RASTER_LONS)
+
+    @pytest.mark.parametrize("kind", ["path", "multiband_path"])
+    def test_path_input_leaves_no_temp_dir_after_sampling_or_error(
+        self, tmp_path, kind, created_temp_dirs
+    ):
+        raster, band = self._raster(tmp_path, kind, [1.0, 2.0, 3.0, 4.0], nodata=-9999.0)
+        (tmp_path / "inf").mkdir()
+        inf_raster, _ = self._raster(
+            tmp_path / "inf", kind, [np.inf] * 4, nodata=-9999.0
+        )
+
+        RasterClutterSource(raster, band=band).sample(_RASTER_LATS, _RASTER_LONS)
+        with pytest.raises(ValueError, match="finite"):
+            RasterClutterSource(inf_raster, band=band).sample(
+                _RASTER_LATS, _RASTER_LONS
+            )
+
+        assert len(created_temp_dirs) == 2
+        assert not any(Path(d).exists() for d in created_temp_dirs)
+
+    def test_caller_tif_processor_stays_readable(self, tmp_path):
+        processor, _ = self._raster(
+            tmp_path, "tif_processor", [1.0, 2.0, 3.0, 4.0], nodata=-9999.0
+        )
+        try:
+            RasterClutterSource(processor).sample(_RASTER_LATS, _RASTER_LONS)
+
+            assert Path(processor._temp_dir).exists()
+            np.testing.assert_array_equal(
+                processor.sample_by_coordinates([(30.025, 36.1)]), [1.0]
+            )
+        finally:
+            processor.cleanup()
+
+    def test_raster_without_crs_raises(self, tmp_path):
+        path = _write_geotiff(
+            tmp_path / "no_crs.tif", np.full((4, 4), 5.0, dtype=np.float32), crs=None
+        )
+
+        with pytest.raises(ValueError, match="no CRS"):
+            RasterClutterSource(path).sample(_RASTER_LATS, _RASTER_LONS)
+
+
 class TestPathProfileBuilderAndClutterSources:
     def test_default_30m_spacing_without_clutter_preserves_srtm_and_metadata(
         self, tmp_path
@@ -332,8 +517,19 @@ class TestPathProfileBuilderAndClutterSources:
         nan_tif = _write_geotiff(
             tmp_path / "nan.tif", np.full((4, 4), np.nan, dtype=np.float32), nodata=None
         )
+        nan_source = RasterClutterSource(nan_tif, default_height_m=3.0)
+        nan_profile = PathProfileBuilder(manager, clutter=nan_source).build(
+            36.10, 30.02, 36.10, 30.10, num_points=5
+        )
+        np.testing.assert_array_equal(
+            nan_profile["clutter_height_m"].to_numpy(), [0.0, 3.0, 3.0, 3.0, 0.0]
+        )
+
+        inf_tif = _write_geotiff(
+            tmp_path / "inf.tif", np.full((4, 4), np.inf, dtype=np.float32), nodata=None
+        )
         with pytest.raises(ValueError, match="finite"):
-            PathProfileBuilder(manager, clutter=nan_tif).build(
+            PathProfileBuilder(manager, clutter=inf_tif).build(
                 36.10, 30.02, 36.10, 30.10, num_points=5
             )
 
@@ -789,6 +985,7 @@ class _StubRasterHandler:
         else:
             self._paths = list(tif_paths)
         self.calls: list[dict] = []
+        self.processors: list[TifProcessor] = []
 
     def load_data(
         self,
@@ -808,9 +1005,9 @@ class _StubRasterHandler:
         )
         if not self._paths:
             return None
-        if len(self._paths) == 1:
-            return TifProcessor(self._paths[0])
-        return [TifProcessor(p) for p in self._paths]
+        processors = [TifProcessor(p) for p in self._paths]
+        self.processors.extend(processors)
+        return processors[0] if len(processors) == 1 else processors
 
 
 class TestGlobalStackClutterSource:
@@ -1134,6 +1331,67 @@ class TestGlobalStackClutterSource:
         # 5) Guard: class_heights cannot be combined with clutter="global_stack".
         with pytest.raises(ValueError, match="class_heights"):
             PathProfileBuilder(manager, clutter="global_stack", class_heights={10: 15.0})
+
+    def test_sample_snapshot_overlapping_tiles_mixed_crs_ghsl_zero_out_of_bounds(
+        self, tmp_path
+    ):
+        bounds_4326 = (30.00, 36.00, 30.08, 36.10)
+        bounds_3857 = transform_bounds(
+            CRS.from_epsg(4326), CRS.from_epsg(3857), *bounds_4326
+        )
+
+        def tile(name, row, dtype, *, projected, nodata):
+            return _write_geotiff(
+                tmp_path / name,
+                np.tile(np.array([row], dtype=dtype), (4, 1)),
+                bounds=bounds_3857 if projected else bounds_4326,
+                crs="EPSG:3857" if projected else "EPSG:4326",
+                nodata=nodata,
+            )
+
+        # The first tile of each layer stores its nodata without declaring it.
+        wc_tiles = [
+            tile("wc_a.tif", [0, 50, 10, 50, 50, 0, 95, 80], np.uint8,
+                 projected=False, nodata=None),
+            tile("wc_b.tif", [10, 10, 10, 10, 10, 0, 10, 10], np.uint8,
+                 projected=True, nodata=0),
+        ]
+        eth_tiles = [
+            tile("eth_a.tif", [255, 255, 17, 255, 255, 255, 255, 255], np.uint8,
+                 projected=False, nodata=None),
+            tile("eth_b.tif", [21, 3, 3, 3, 3, 3, 255, 3], np.uint8,
+                 projected=True, nodata=255),
+        ]
+        ghsl_tiles = [
+            tile("ghsl_a.tif", [5.0, 0.0, 5.0, -9999.0, 8.25, 5.0, 5.0, 5.0],
+                 np.float32, projected=False, nodata=-9999.0),
+            tile("ghsl_b.tif", [12.5] * 8, np.float32, projected=True,
+                 nodata=-9999.0),
+        ]
+        wc_handler = _StubRasterHandler(wc_tiles)
+        eth_handler = _StubRasterHandler(eth_tiles)
+        ghsl_handler = _StubRasterHandler(ghsl_tiles)
+        source = GlobalStackClutterSource(
+            worldcover_handler=wc_handler,
+            eth_handler=eth_handler,
+            ghsl_handler=ghsl_handler,
+        )
+        lons = np.append(np.arange(8, dtype=np.float64) * 0.01 + 30.005, 30.25)
+        lats = np.full(9, 36.05, dtype=np.float64)
+
+        sample = source.sample(lats, lons)
+
+        np.testing.assert_array_equal(
+            sample.clutter_heights_m,
+            [21.0, 10.0, 17.0, 12.5, 8.25, 0.0, 15.0, 0.0, 0.0],
+        )
+        assert sample.land_cover_class.tolist() == [
+            10, 50, 10, 50, 50, pd.NA, 95, 80, pd.NA
+        ]
+        for handler in (wc_handler, eth_handler, ghsl_handler):
+            assert handler.processors
+            for proc in handler.processors:
+                assert not Path(proc._temp_dir).exists()
 
     def test_table2_only_mode_and_empty_coordinates_and_validation(self, tmp_path):
         wc_tif = _write_geotiff(
