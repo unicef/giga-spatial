@@ -179,6 +179,12 @@ a.md-button.gs-button:hover {
   gap: 1.15rem;
 }
 
+@media screen and (min-width: 45em) {
+  .md-typeset .grid.cards.gs-home-cards > ul {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
 .md-typeset .grid.cards > ul > li {
   transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
 }
