@@ -110,13 +110,11 @@ nav:
       - Spatial networks: api/network.md
       - Image downloaders: api/image-downloaders.md
       - Handler base: api/handler-base.md
-  - Contributing:
-      - How to Contribute: contributing.md
   - About:
       - about/index.md
       - Team: about/team.md
       - Roadmap: about/roadmap.md
-  - Project:
+      - Contributing: contributing.md
       - Changelog: changelog.md
       - Design decisions:
           - adr/index.md
@@ -129,6 +127,15 @@ nav:
           - OSM extract storage: adr/0006-osm-extract-storage.md
           - OSM extract choice: adr/0007-osm-extract-choice.md
           - Connection planning: adr/0008-connection-planning.md
+          - Point sets and distance table: adr/0009-point-sets-and-distance-table.md
+          - View generator base and contract: adr/0010-view-generator-base-and-contract.md
+          - Fetcher or handler by artifact: adr/0011-fetcher-and-handler-by-artifact.md
+          - TifProcessor working file and derivations: adr/0012-tif-processor-working-file-and-derivations.md
+          - Raster zones on ZonalViewGenerator: adr/0013-raster-zones-on-zonal-view-generator.md
+          - Zonal population default predicate: adr/0014-zonal-population-default-predicate.md
+          - RF link analysis architecture: adr/0015-rf-link-analysis-architecture.md
+          - RF P.1812, clutter, and viewsheds: adr/0016-rf-p1812-clutter-and-viewshed.md
+          - Shared geodesy and Earth radii: adr/0017-shared-geodesy-and-earth-radii.md
       - License: license.md
 
 markdown_extensions:
@@ -222,4 +229,4 @@ extra_javascript:
   - javascripts/mathjax.js
   - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
 
-copyright: "&copy; Copyright 2025 - , UNICEF Digital Inclusion and Giga, Applied Science Devs"
+copyright: "&copy; 2025-2026 UNICEF Digital Inclusion and Giga, Applied Science Devs"

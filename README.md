@@ -21,6 +21,7 @@ Use it for humanitarian, development, connectivity, and climate analysis: map po
 - **[Handlers](https://unicef.github.io/giga-spatial/latest/api/handlers/)** acquire datasets published as files, keep them in your data store, and load them for a country or geometry:
   - **Population and settlement**: WorldPop (`WPPopulationHandler`) and GHSL (`GHSLDataHandler` for `GHS_POP`, `GHS_BUILT_S`, `GHS_SMOD`, building height, and volume)
   - **Building footprints**: Google-Microsoft combined buildings (`GoogleMSBuildingsHandler`), Google Open Buildings (`GoogleOpenBuildingsHandler`), and Microsoft Global Buildings (`MSBuildingsHandler`)
+  - **Building stock and land cover**: Google Open Buildings Temporal building stock grids (`GoogleOBTHandler`), ESA WorldCover land cover (`ESAWorldCoverHandler`), and ETH Global Canopy Height (`ETHCanopyHeightHandler`)
   - **OpenStreetMap road networks**: country-scale road networks from Geofabrik extracts (`OSMRoadsHandler`)
   - **Socioeconomic and humanitarian**: Meta Relative Wealth Index (`RWIHandler`) and Humanitarian Data Exchange (`HDXHandler`)
   - **Connectivity and infrastructure**: Ookla Speedtest tiles (`OoklaSpeedtestHandler`), OpenCellID cell towers (`OpenCellIDHandler`), and WRI Global Power Plant Database (`GlobalPowerPlantHandler`)
@@ -33,7 +34,7 @@ Use it for humanitarian, development, connectivity, and climate analysis: map po
 
 Files live in a [data store](https://unicef.github.io/giga-spatial/latest/api/data-stores/): local disk (`LocalDataStore`), Azure Data Lake Storage (`ADLSDataStore`), Snowflake (`SnowflakeDataStore`), or Delta Sharing (`DeltaSharingDataStore`). Handlers only depend on the abstract `DataStore`, so other stores can be added by implementing it.
 
-The full list of datasets is on the [Datasets](https://unicef.github.io/giga-spatial/latest/getting-started/datasets/) page.
+The full list of datasets is on the [Datasets](https://unicef.github.io/giga-spatial/latest/datasets/) page.
 
 ## Installation
 
@@ -127,18 +128,10 @@ See [Combining datasets for a country](https://unicef.github.io/giga-spatial/lat
 
 - [Installation](https://unicef.github.io/giga-spatial/latest/getting-started/installation/)
 - [Tutorial](https://unicef.github.io/giga-spatial/latest/getting-started/quickstart/)
-- [Datasets](https://unicef.github.io/giga-spatial/latest/getting-started/datasets/)
+- [Datasets](https://unicef.github.io/giga-spatial/latest/datasets/)
 - [Configuration](https://unicef.github.io/giga-spatial/latest/getting-started/configuration/)
 - [User guide](https://unicef.github.io/giga-spatial/latest/user-guide/)
 - [API reference](https://unicef.github.io/giga-spatial/latest/api/)
-
-## Why open source?
-
-At Giga, we believe in the power of open-source technologies to accelerate progress and innovation. By keeping our tools and systems open, we:
-
-- Encourage collaboration and contributions from a global community.
-- Ensure transparency and trust in our methodologies.
-- Empower others to adopt, adapt, and extend our tools to meet their needs.
 
 ## Contributing
 
@@ -146,16 +139,8 @@ Contributions are welcome, from bug reports to new datasets. See the [contributi
 
 Everyone taking part is expected to follow the [Code of Conduct](https://github.com/unicef/giga-spatial/blob/main/CODE_OF_CONDUCT.md).
 
-## Get in touch
+## About and license
 
-- Report bugs and ask questions in [GitHub Issues](https://github.com/unicef/giga-spatial/issues).
-- Follow Giga on [X](https://x.com/Gigaglobal) and [LinkedIn](https://www.linkedin.com/company/gigaglobal/).
-- Learn more about Giga at [giga.global](https://giga.global/).
+Report bugs and ask questions in [GitHub Issues](https://github.com/unicef/giga-spatial/issues).
 
-## About Giga
-
-[Giga](https://giga.global/) is a UNICEF-ITU initiative to connect every school to the Internet and every young person to information, opportunity and choice. Giga maps schools' Internet access in real time, creates models for innovative financing, and supports governments contracting for connectivity.
-
-GigaSpatial is developed by Giga's applied science team at UNICEF.
-
-Licensed under [AGPL-3.0-or-later](https://github.com/unicef/giga-spatial/blob/main/LICENSE).
+GigaSpatial is developed at UNICEF Digital Inclusion by the applied science devs of [Giga](https://giga.global/). It is licensed under [AGPL-3.0-or-later](https://github.com/unicef/giga-spatial/blob/main/LICENSE).
