@@ -66,8 +66,9 @@ nav:
       - getting-started/index.md
       - Installation: getting-started/installation.md
       - Tutorial: getting-started/quickstart.md
-      - Datasets: getting-started/datasets.md
+      - How data works: getting-started/datasets.md
       - Configuration: getting-started/configuration.md
+  - Datasets: datasets/index.md
   - User Guide:
       - user-guide/index.md
       - Combining datasets for a country: user-guide/country-datasets.md

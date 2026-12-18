@@ -2,7 +2,7 @@
 
 A **handler** persists a dataset's files in a **data store** you control and loads those files for a **source**. It is how the library keeps products such as WorldPop rasters, GHSL products, building footprint archives, and Geofabrik OpenStreetMap extracts.
 
-This page explains why handlers exist, how they differ from **fetchers**, how data stores and lazy caching work, and how requests are scoped and cropped. It is written for data scientists who know Python, pandas, and geopandas. For the full catalog of built-in datasets, see [Datasets](../getting-started/datasets.md). For method signatures and dataset-specific options, see the [Handlers API](../api/handlers.md) and [Fetchers API](../api/fetchers.md).
+This page explains why handlers exist, how they differ from **fetchers**, how data stores and lazy caching work, and how requests are scoped and cropped. It is written for data scientists who know Python, pandas, and geopandas. For the full catalog of built-in datasets, see [Datasets](../datasets/index.md). For method signatures and dataset-specific options, see the [Handlers API](../api/handlers.md) and [Fetchers API](../api/fetchers.md).
 
 ## Why handlers
 
@@ -92,7 +92,7 @@ Pass `crop_to_source=True` to clip rasters or filter tables to your source geome
 
 ## Where to go next
 
-- **Using built-in datasets**: browse the full list in [Datasets](../getting-started/datasets.md), set up storage paths and credentials in [Configuration](../getting-started/configuration.md), and see step-by-step examples in [Combining datasets for a country](../user-guide/country-datasets.md) and [Processing a raster or a table](../user-guide/processing.md).
+- **Using built-in datasets**: browse the full list in [Datasets](../datasets/index.md), set up storage paths and credentials in [Configuration](../getting-started/configuration.md), and see step-by-step examples in [Combining datasets for a country](../user-guide/country-datasets.md) and [Processing a raster or a table](../user-guide/processing.md).
 - **Mapping datasets onto places**: see [View generators](view-generators.md) to understand how generators orchestrate handlers to build analysis-ready tables.
 - **API details**: see [Handlers](../api/handlers.md), [Fetchers](../api/fetchers.md), and [Data stores](../api/data-stores.md) for class signatures and options.
 - **Contributing a new dataset**: internal handler-base classes and extension hooks are documented once for contributors in [Handler base](../api/handler-base.md) (see [ADR 0002](../adr/0002-handler-base-in-the-api-reference.md)).

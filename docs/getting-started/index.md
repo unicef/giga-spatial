@@ -8,7 +8,7 @@ Install the package, run the tutorial on one country, see which datasets are bui
 
 -   <a class="gs-card-link" href="quickstart/"><span class="gs-card-title">Tutorial</span>Build H3 cells for Rwanda and attach WorldPop population to each cell.</a>
 
--   <a class="gs-card-link" href="datasets/"><span class="gs-card-title">Datasets</span>Handlers, fetchers, sources, cropping, and the full table of built-in datasets.</a>
+-   [<span class="gs-card-title">How data works</span>Handlers, fetchers, sources, cropping, and data stores. Browse all datasets in the top-level Datasets catalog.](datasets.md){ .gs-card-link }
 
 -   <a class="gs-card-link" href="configuration/"><span class="gs-card-title">Configuration</span>Set the local data directory, remote data stores, and API keys.</a>
 

@@ -5,6 +5,7 @@
 GigaSpatial acquires published geospatial datasets, loads them for a source, and processes them. A generator maps a dataset onto points of interest or zones. The result is a view: those places with attributes from the datasets attached.
 
 [Tutorial](getting-started/quickstart.md){ .md-button .gs-button }
+[Datasets](datasets/index.md){ .md-button }
 [API reference](api/index.md){ .md-button }
 
 </div>
@@ -44,7 +45,7 @@ GigaSpatial acquires published geospatial datasets, loads them for a source, and
 
 <div class="grid cards" markdown>
 
--   <a class="gs-card-link" href="getting-started/datasets/"><span class="gs-card-title">Acquire a dataset</span>A handler persists files in a data store and loads them for a source. A fetcher returns its result in memory and imposes no data-store layout.</a>
+-   [<span class="gs-card-title">Acquire a dataset</span>Browse built-in handlers and fetchers across population, buildings, land cover, hazards, roads, connectivity, and boundaries.](datasets/index.md){ .gs-card-link }
 
 -   <a class="gs-card-link" href="getting-started/quickstart/"><span class="gs-card-title">Map it onto places</span>A generator attaches a dataset to points of interest or zones. The result is a view.</a>
 
