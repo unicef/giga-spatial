@@ -139,7 +139,7 @@ All notable changes to this project will be documented in this file.
     -   Fixed `LOSAnalyzer._knife_edge_loss` returning negative dB values instead of positive attenuation in dB, aligning `LOSResult.knife_edge_loss_worst_case_db` with its docstring and ITU-R P.526 (`None` when worst-case clearance passes).
     -   Deduplicated `LOSAnalyzer.analyze_profile`'s inline `17.32` Fresnel radius formula onto `_fresnel_radius`, fixed the erroneous `effective_earth_factor` docstring example on `LOSAnalyzer`, and updated `LOSResult.is_highly_available` to annotate its `Optional[bool]` return type.
 
--   **GHSL `GHS_BUILT_H` at `resolution=10` (`gigaspatial/handlers/ghsl.py`)**
+-   **GHSL `GHS_BUILT_H` at `resolution=10` (`gigaspatial/handlers/ghsl.py`)** ([#121](https://github.com/unicef/giga-spatial/pull/121))
     -   `GHSLDataConfig` now raises `ValueError` for `resolution=10` with `GHS_BUILT_H_AGBH` or `GHS_BUILT_H_ANBH`. JRC R2023A publishes building height only at 100 m (3 arc-seconds), so these requests used to build URLs for files that do not exist, such as `..._4326_30ss`. `GHS_BUILT_S` at `resolution=10` is unchanged.
 
 ### Documentation
