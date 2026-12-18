@@ -256,3 +256,18 @@ def test_rf_optional_extra_registered_in_pyproject():
     assert "rf" in extras
     assert any(dep.startswith("itur>=0.4.0") for dep in extras["rf"])
     assert "giga-spatial[rf]" in extras["all"]
+
+
+def test_every_public_handler_and_fetcher_is_in_data_catalog():
+    import gigaspatial
+
+    catalog_path = Path(__file__).resolve().parents[1] / "docs" / "datasets" / "index.md"
+    catalog = catalog_path.read_text(encoding="utf-8")
+    expected = [
+        name
+        for name in gigaspatial.__all__
+        if (name.endswith(("Handler", "Fetcher")) or name in {"AdminBoundaries", "GEEProfiler"})
+        and getattr(gigaspatial, name).__name__ == name
+    ]
+    missing = [name for name in expected if f"`{name}`" not in catalog]
+    assert missing == [], f"Missing from docs/datasets/index.md: {missing}"
