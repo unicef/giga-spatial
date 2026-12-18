@@ -1,3 +1,8 @@
+---
+hide:
+  - toc
+---
+
 # API reference
 
 These pages list the classes and functions a caller imports. Each entry is one class or function, generated from its docstring.

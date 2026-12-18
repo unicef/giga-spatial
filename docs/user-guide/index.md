@@ -1,3 +1,8 @@
+---
+hide:
+  - toc
+---
+
 # User guide
 
 These guides assume you have run the [tutorial](../getting-started/quickstart.md).
