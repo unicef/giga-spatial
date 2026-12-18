@@ -1,3 +1,8 @@
+---
+hide:
+  - toc
+---
+
 # About
 
 GigaSpatial started inside UNICEF's [Giga](https://giga.global/) initiative. Development began in January 2025.

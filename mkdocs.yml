@@ -116,26 +116,7 @@ nav:
       - Roadmap: about/roadmap.md
       - Contributing: contributing.md
       - Changelog: changelog.md
-      - Design decisions:
-          - adr/index.md
-          - "Spatial networks and OSM roads: design and algorithms": design/spatial-networks-decisions.md
-          - Search key and search geometry: adr/0001-search-key-and-search-geometry.md
-          - Handler base in the API reference: adr/0002-handler-base-in-the-api-reference.md
-          - Public import paths: adr/0003-public-import-paths.md
-          - Columnar spatial network: adr/0004-columnar-spatial-network.md
-          - Spatial network storage: adr/0005-spatial-network-storage.md
-          - OSM extract storage: adr/0006-osm-extract-storage.md
-          - OSM extract choice: adr/0007-osm-extract-choice.md
-          - Connection planning: adr/0008-connection-planning.md
-          - Point sets and distance table: adr/0009-point-sets-and-distance-table.md
-          - View generator base and contract: adr/0010-view-generator-base-and-contract.md
-          - Fetcher or handler by artifact: adr/0011-fetcher-and-handler-by-artifact.md
-          - TifProcessor working file and derivations: adr/0012-tif-processor-working-file-and-derivations.md
-          - Raster zones on ZonalViewGenerator: adr/0013-raster-zones-on-zonal-view-generator.md
-          - Zonal population default predicate: adr/0014-zonal-population-default-predicate.md
-          - RF link analysis architecture: adr/0015-rf-link-analysis-architecture.md
-          - RF P.1812, clutter, and viewsheds: adr/0016-rf-p1812-clutter-and-viewshed.md
-          - Shared geodesy and Earth radii: adr/0017-shared-geodesy-and-earth-radii.md
+      - Design decisions: adr/index.md
       - License: license.md
 
 markdown_extensions:

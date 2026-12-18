@@ -49,7 +49,7 @@ GigaSpatial acquires published geospatial datasets, loads them for a source, and
     print(provinces[["name", "population"]])
     ```
 
-<div class="grid cards" markdown>
+<div class="grid cards gs-home-cards" markdown>
 
 -   [<span class="gs-card-title">Acquire a dataset</span>Browse built-in handlers and fetchers across population, buildings, land cover, hazards, roads, connectivity, and boundaries.](datasets/index.md){ .gs-card-link }
 
