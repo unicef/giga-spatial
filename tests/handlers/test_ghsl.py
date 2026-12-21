@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import rasterio
 import requests
+from pydantic import ValidationError
 from rasterio.transform import from_bounds
 from shapely.geometry import box
 
@@ -263,3 +264,29 @@ def test_compute_dataset_url_all_supported_products(
     assert untiled_url == expected_untiled
     _assert_no_double_slash_in_path(tiled_url)
     _assert_no_double_slash_in_path(untiled_url)
+
+
+@pytest.mark.parametrize("product", ["GHS_BUILT_H_AGBH", "GHS_BUILT_H_ANBH"])
+def test_built_h_rejects_resolution_10(make_ghsl_config, product):
+    """JRC R2023A publishes GHS_BUILT_H only at 100 m (3 arc-seconds)."""
+    with pytest.raises(ValidationError, match=f"{product} product is not available at 10"):
+        make_ghsl_config(product=product, year=2018, resolution=10)
+
+
+@pytest.mark.parametrize("product", ["GHS_BUILT_H_AGBH", "GHS_BUILT_H_ANBH"])
+def test_built_h_accepts_resolution_100(make_ghsl_config, product):
+    config = make_ghsl_config(product=product, year=2018, resolution=100)
+
+    assert config.resolution == 100
+    assert "_100" in config.compute_dataset_url(tile_id="R10_C22")
+
+
+def test_built_s_still_accepts_resolution_10(make_ghsl_config):
+    config = make_ghsl_config(
+        product="GHS_BUILT_S",
+        year=2018,
+        resolution=10,
+        coord_system=CoordSystem.Mollweide,
+    )
+
+    assert config.resolution == 10
