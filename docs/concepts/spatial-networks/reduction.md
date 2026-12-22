@@ -1,6 +1,6 @@
 # Reduction
 
-Two methods make a network smaller without losing what matters: `simplify` removes the nodes that only continue a road, and `connecting_subnetwork` keeps only the roads that join a set of points. `ConnectionPlanner` turns the second into a plan for connecting schools to existing fibre.
+Three methods make a network smaller without losing what matters: `simplify` removes the nodes that only continue a road, `connecting_subnetwork` keeps only the roads that join a set of points, and `nearest_targets_subnetwork` keeps only the roads from each origin to its nearest targets. `ConnectionPlanner` turns the second into a plan for connecting schools to existing fibre.
 
 ## Simplifying a network
 
@@ -173,6 +173,29 @@ print(plan.terminals["bridged"].sum(), "schools are connected through a bridge")
 ```
 
 **Use cases.** Fibre backbone planning and extension from existing fibre (with `roots`), a phased rollout (`order` and `marginal_cost`), and estimating the trench length or cost of a plan, which is the plan's `cost`, or `total_length()` of its network.
+
+## Keeping the roads to the nearest targets
+
+`nearest_targets_subnetwork` answers a different question: which roads take each school to its three nearest clinics within 10 km? Each origin selects its own `k` nearest targets, and the result is the union of one shortest path per selected pair.
+
+```python
+# not run
+roads, pairs = network.nearest_targets_subnetwork(
+    school_ids, clinic_ids, k=3, max_distance=10_000, return_pairs=True
+)
+```
+
+`pairs` has one row per selected pair, with `origin`, `target`, and `distance`. A school with no clinic within 10 km has no rows, but stays in `roads` as a node. `k=None` selects every clinic within `max_distance`.
+
+**Why not a Steiner tree.** A tree shares roads to save total length, and can send a school to its clinic by a longer way, past `max_distance`. The union keeps every selected pair at its shortest distance, and can be longer in total. To connect points at the smallest shared cost, use `connecting_subnetwork` or `ConnectionPlanner`. The reasons are in [ADR 0018](../../adr/0018-nearest-targets-subnetwork.md).
+
+**Contracted by default.** As with `connecting_subnetwork`, roads are joined between the points and the places where paths branch, with lengths added up. Pass `simplify=False` to keep each road as it is in the network, with its own attributes.
+
+**One-way roads count,** unlike in `connecting_subnetwork`. Paths run from origin to target, so a two-way road that is only used one way is in the result in that direction only. Pass `directed=False` for cables and pipes, which gives an undirected result.
+
+**`max_distance` is in the units of the weight.** With `weight="cost"`, `max_distance=5000` is a cost of 5,000. Set it on large networks: each origin takes one search, which stops there.
+
+**Gaps.** Only edges in the network are used. To cross gaps, run `connect_components(max_distance=...)` first; each link the paths use stays an edge of kind `component_link`.
 
 ## How a source is cut from an extract
 
