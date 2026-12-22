@@ -290,3 +290,28 @@ def test_built_s_still_accepts_resolution_10(make_ghsl_config):
     )
 
     assert config.resolution == 10
+
+
+def test_load_tiles_raises_clear_error_when_download_is_not_a_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An HTML maintenance page served with HTTP 200 raises a clear ValueError."""
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"<html><body>Service temporarily unavailable</body></html>"
+    response.headers["content-type"] = "text/html; charset=utf-8"
+    response.url = "https://ghsl.jrc.ec.europa.eu/maintenance.html"
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+
+    with pytest.raises(ValueError, match="did not return a valid zip archive") as exc:
+        GHSLDataConfig(
+            product="GHS_POP",
+            year=2020,
+            resolution=100,
+            coord_system=CoordSystem.Mollweide,
+            base_path=tmp_path,
+            data_store=LocalDataStore(),
+            n_workers=1,
+        )
+    assert "https://ghsl.jrc.ec.europa.eu/maintenance.html" in str(exc.value)
+    assert "text/html" in str(exc.value)
