@@ -48,6 +48,10 @@ _Avoid_: merging, snapping, attaching, joining
 The part of a spatial network needed to join a set of points, reduced to those points and the places where the paths between them branch.
 _Avoid_: cleaned graph, splitter graph
 
+**Nearest-targets subnetwork**:
+The part of a spatial network made up of a shortest path from each origin to each of its nearest targets. Each origin keeps its own paths, so the result may have separate parts. A connecting subnetwork instead joins its points at the smallest shared cost.
+_Avoid_: connecting subnetwork, access network, service area
+
 **Connection planner**:
 Plans how to connect terminals, such as schools, to an existing network, such as fibre, along a spatial network at the smallest shared cost. The existing network counts as one root, so a terminal may connect directly or through other terminals.
 _Avoid_: fibre planner, network optimiser, solver

@@ -19,3 +19,4 @@ The existing network's nodes are called roots, not sources, because "Source" alr
 - `connecting_subnetwork(terminals, sources=...)` becomes `connecting_subnetwork(terminals, roots=...)` and changes meaning before its first release: with roots and `method="steiner"`, it is the rooted tree.
 - The problem is NP-hard. The planner returns approximations (Mehlhorn's algorithm, at most twice the optimum) and a lower bound, so every plan can state how far from the optimum it can be at most.
 - Cost per cable, which grows with the number of terminals behind an edge, is out of scope; it makes the problem a fixed-charge network design problem, with very different solvers.
+- Paths from each origin to its own `k` nearest targets, where origins do not count as one root, are a separate method: see [ADR 0018](0018-nearest-targets-subnetwork.md).
