@@ -63,6 +63,7 @@ The methods below are in this order: building, saving, and converting; reading t
         - minimum_spanning_tree
         - simplify
         - connecting_subnetwork
+        - nearest_targets_subnetwork
 
 ## Connection planning
 

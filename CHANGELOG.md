@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+-   Added `SpatialNetwork.nearest_targets_subnetwork(origins, targets, k=1, max_distance=None, weight=None, directed=None, simplify=True, return_pairs=False)`, the union of one shortest path from each origin to each of its `k` nearest targets, so every selected pair keeps its network distance. `k=None` selects every target within `max_distance`, `return_pairs=True` also returns an `origin`, `target`, `distance` table, and one-way roads count unless `directed=False`. Existing methods and defaults are unchanged. The contract is in ADR 0018. ([#122](https://github.com/unicef/giga-spatial/pull/122))
+
 ## [v0.14.0] - 2026-12-21
 
 ### Added

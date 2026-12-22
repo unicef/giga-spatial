@@ -1,4 +1,4 @@
-"""Reducing spatial networks: joining chains of edges, and keeping only what joins a set of points."""
+"""Reducing spatial networks: joining chains of edges, and keeping only what joins points or leads to them."""
 
 from typing import Any, Iterable, Optional, Tuple
 
@@ -11,11 +11,13 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
 from gigaspatial.processing.network._arrays import as_positions, next_keys
+from gigaspatial.processing.network.algorithms import Graph, _dijkstra_blocks
 from gigaspatial.processing.network.attributes import _BOOLEAN_RULES, normalize_attributes
 from gigaspatial.processing.network.editing import _concat_tables, _with_columns
-from gigaspatial.processing.network.planning import ConnectionPlanner
+from gigaspatial.processing.network.planning import ConnectionPlanner, _forest_edges
 
 _PROTECTED_KINDS = ("point", "split")
+_GAP_KINDS = ("component_link", "bridge")
 _STRUCTURAL = ("u", "v", "key", "kind", "geometry")
 
 
@@ -190,6 +192,141 @@ class ReductionMixin:
         """
         planner = ConnectionPlanner(self, terminals, roots=roots, weight=weight)
         return planner.plan(method).network
+
+    def nearest_targets_subnetwork(
+        self,
+        origins: Any,
+        targets: Any,
+        k: Optional[int] = 1,
+        max_distance: Optional[float] = None,
+        weight: Optional[str] = None,
+        directed: Optional[bool] = None,
+        simplify: bool = True,
+        return_pairs: bool = False,
+    ) -> Any:
+        """The part of the network that takes each origin to its nearest targets.
+
+        For example, the roads from each school to its 3 nearest clinics. The
+        result is the union of one shortest path from each origin to each of
+        its ``k`` nearest targets, so every selected pair keeps its network
+        distance. Each origin selects for itself, and the result may have
+        separate parts. To join points at the smallest shared cost, use
+        :meth:`connecting_subnetwork`.
+
+        Each origin takes one search, which stops at ``max_distance``; set it
+        on large networks.
+
+        Args:
+            origins: Origin node IDs. All are kept, even when no target is
+                within reach.
+            targets: Target node IDs. Those that no origin selects are left
+                out. An origin is never its own target, unlike in
+                :meth:`nearest_by_network`.
+            k: Number of targets per origin, fewer where fewer are within
+                reach. Ties go to the target that comes first in the network's
+                nodes. ``None`` selects every target within ``max_distance``.
+            max_distance: Ignore targets farther than this, in the units of
+                the weight: meters only when the weight is a length. A target
+                at exactly this distance counts. ``np.inf`` with ``k=None``
+                selects every reachable target.
+            weight: Edge column that paths minimise, that ranks the targets,
+                and that ``max_distance`` limits. The network's weight otherwise.
+            directed: ``False`` ignores one-way restrictions, and makes the
+                result undirected. Paths run from origin to target.
+            simplify: Contract the result to the origins, the selected targets,
+                the ends of component links and bridges, and the nodes where
+                paths branch, adding up lengths and the weight. Inserted
+                points and split nodes on the way also stay, as in
+                :meth:`simplify`. ``False`` keeps the edges as they are.
+            return_pairs: Also return the selected pairs.
+
+        Returns:
+            The network, directed when the search was. With ``return_pairs``,
+            a tuple of the network and a table with ``origin``, ``target``,
+            and ``distance``, sorted by origin and distance, without rows for
+            origins that reach no target.
+
+        Raises:
+            KeyError: If a node ID is not in the network.
+            ValueError: If ``k`` is below 1, ``max_distance`` is negative or
+                NaN, or both are ``None``.
+        """
+        if k is None and max_distance is None:
+            raise ValueError("k=None needs max_distance; pass np.inf to select every reachable target")
+        if k is not None and k < 1:
+            raise ValueError(f"k must be at least 1, got {k}")
+        limit = np.inf if max_distance is None else float(max_distance)
+        if not limit >= 0:
+            raise ValueError(f"max_distance must be a number of at least 0, got {max_distance!r}")
+        origin = np.unique(self._positions(origins))
+        target = np.unique(self._positions(targets))
+        directed = self._directed and (directed is None or bool(directed))
+        graph = self._graph(weight, directed)
+        rows, pair_origin, pair_target, distance = _nearest_target_paths(graph, origin, target, k, limit, directed)
+        kept = np.union1d(origin, pair_target)
+        ids = self._nodes.index
+        network = self._path_subnetwork(rows, kept, directed)
+        if simplify:
+            links = rows[self._edges["kind"].iloc[rows].isin(_GAP_KINDS).to_numpy()]
+            pu, pv = self._edge_positions
+            keep = np.union1d(kept, np.concatenate([pu[links], pv[links]]))
+            network = network.simplify(keep=ids.take(keep), sum_columns=("length", weight or self._weight))
+        if not return_pairs:
+            return network
+        pairs = pd.DataFrame({"origin": ids.take(pair_origin), "target": ids.take(pair_target), "distance": distance})
+        return network, pairs
+
+    def _path_subnetwork(self, rows: np.ndarray, kept: np.ndarray, directed: bool) -> "SpatialNetwork":
+        """The network of the edges at ``rows``, with their ends and the nodes at ``kept``.
+
+        ``rows`` holds at most one edge per pair of nodes, so keys stay as they are.
+        """
+        pu, pv = self._edge_positions
+        a, b = pu[rows], pv[rows]
+        members = np.union1d(np.union1d(a, b), kept)
+        edges = self._edges.iloc[rows].reset_index(drop=True)
+        positions = (
+            as_positions(np.searchsorted(members, a), len(members)),
+            as_positions(np.searchsorted(members, b), len(members)),
+        )
+        return self._derive(self._nodes.iloc[members], edges, positions, directed=directed)
+
+
+# ----- nearest-targets helpers
+
+
+def _nearest_target_paths(
+    graph: Graph, origin: np.ndarray, target: np.ndarray, k: Optional[int], limit: float, directed: bool
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Edge rows on a shortest path from each origin to each of its nearest targets, and those pairs.
+
+    ``origin`` and ``target`` are sorted node positions, so a stable sort by
+    distance breaks ties by node order.
+
+    Returns:
+        The edge rows, and each pair's origin, target, and distance, by origin
+        and then nearest first.
+    """
+    empty = np.empty(0, dtype=np.int64)
+    steps, pairs = [empty], [(empty, empty, np.empty(0))]
+    for start, block, predecessors in _dijkstra_blocks(graph.matrix, origin, limit=limit, predecessors=True):
+        to_targets = block[:, target]
+        to_targets[origin[start : start + len(block), None] == target] = np.inf
+        nearest = np.argsort(to_targets, axis=1, kind="stable")[:, :k]
+        distance = np.take_along_axis(to_targets, nearest, axis=1)
+        row, rank = np.nonzero(np.isfinite(distance))
+        chosen = target[nearest[row, rank]]
+        pairs.append((origin[start + row], chosen, distance[row, rank]))
+        for i in np.unique(row):
+            # _forest_edges walks back from the targets, so it gives each edge's end before its start.
+            b, a = _forest_edges(predecessors[i], chosen[row == i])
+            if not directed:
+                # Either direction of a road is the same edge.
+                a, b = np.minimum(a, b), np.maximum(a, b)
+            steps.append(a.astype(np.int64) * graph.n + b)
+    entries = np.searchsorted(graph.entry_keys, np.unique(np.concatenate(steps)))
+    rows = np.unique(graph.entry_rows[entries])
+    return (rows, *(np.concatenate(column) for column in zip(*pairs)))
 
 
 # ----- simplify helpers
