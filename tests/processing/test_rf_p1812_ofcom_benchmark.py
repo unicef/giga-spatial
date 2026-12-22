@@ -731,6 +731,19 @@ def test_clutter_cli_flags_cache_isolation_and_explicit_zero_none_mode(
 ):
     import warnings
 
+    import geopandas as gpd
+    from shapely.geometry import box
+
+    from gigaspatial.handlers.ghsl import GHSLDataConfig
+
+    # Keep the GHSL handler offline: the test only checks config paths.
+    def _offline_tiles(self):
+        self.tiles_gdf = gpd.GeoDataFrame(
+            {"tile_id": ["R1_C1"]}, geometry=[box(0, 0, 10, 10)], crs="EPSG:4326"
+        )
+
+    monkeypatch.setattr(GHSLDataConfig, "_load_tiles", _offline_tiles)
+
     defaults = ofcom.parse_args([])
     assert defaults.clutter == "none"
     assert defaults.clutter_cache_dir is None

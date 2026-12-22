@@ -12,6 +12,7 @@ from enum import Enum
 import requests
 import tempfile
 import warnings
+import zipfile
 from pydantic import (
     HttpUrl,
     Field,
@@ -133,6 +134,14 @@ class GHSLDataConfig(BaseHandlerConfig):
         with tempfile.TemporaryDirectory() as temp_dir:
             zip_path = Path(temp_dir) / "tiles.zip"
             zip_path.write_bytes(response.content)
+            if not zipfile.is_zipfile(zip_path):
+                content_type = response.headers.get("content-type", "unknown")
+                raise ValueError(
+                    f"The GHSL tile grid download from {self.TILES_URL} did not "
+                    f"return a valid zip archive (final URL: {response.url}, "
+                    f"content-type: {content_type}). The JRC GHSL service may "
+                    "be temporarily unavailable; try again later."
+                )
             self.tiles_gdf = gpd.read_file(zip_path)
 
         write_dataset(self.tiles_gdf, self.data_store, tiles_cache)
