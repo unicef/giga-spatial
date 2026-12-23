@@ -11,6 +11,13 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
 from gigaspatial.processing.network._arrays import as_positions, next_keys
+from gigaspatial.processing.network._edge_columns import (
+    SPEED,
+    TRAVEL_TIME,
+    additive_columns,
+    average_speed,
+    travel_seconds,
+)
 from gigaspatial.processing.network.algorithms import Graph, _dijkstra_blocks
 from gigaspatial.processing.network.attributes import _BOOLEAN_RULES, normalize_attributes
 from gigaspatial.processing.network.editing import _concat_tables, _with_columns
@@ -38,7 +45,11 @@ class ReductionMixin:
 
         Joined edges get:
 
-        - the sum of ``sum_columns`` and of the network's weight column;
+        - the sum of ``sum_columns``, of the network's weight column, and of
+          ``travel_time`` (seconds), whether or not it is named;
+        - a ``speed_kph`` of their length divided by their time. Without a
+          ``travel_time`` column, the time comes from each part's length and
+          speed. Parts that all have zero length give the mean of their speeds;
         - one geometry along the joined edges;
         - text joined with ``;`` where values differ, without repeats;
         - ``osmid`` and other list columns concatenated, without repeats;
@@ -47,6 +58,10 @@ class ReductionMixin:
         - the length-weighted mean of other numeric columns;
         - the kind of their longest part.
 
+        If a part has no ``travel_time``, the joined edge has no ``travel_time``
+        or ``speed_kph``. Without a ``travel_time`` column, a part with no
+        ``speed_kph`` leaves the joined edge without one.
+
         Each direction of a two-way road is joined separately, so it stays
         two-way when both directions can be joined. Joined edges always get a
         geometry, as in osmnx, so a network without edge geometry gains a
@@ -54,7 +69,9 @@ class ReductionMixin:
 
         Args:
             keep: Node IDs to keep.
-            sum_columns: Edge columns to add up.
+            sum_columns: Edge columns to add up, besides ``length``,
+                ``travel_time``, and the weight. ``speed_kph`` is never added
+                up, even when named here.
 
         Returns:
             The simplified network, or the same network when no node can be removed.
@@ -101,7 +118,7 @@ class ReductionMixin:
         edges = normalize_attributes(edges, int_lists=int_lists, skip=("u", "v", "key", "length", "kind", "geometry"))
         if "geometry" not in edges.columns:
             edges = _with_columns(edges, {"geometry": np.full(m, None, dtype=object)})
-        summed = set(sum_columns) | {"length", self._weight}
+        summed = set(sum_columns) | additive_columns(self._weight)
 
         chain_rows = hrow[chain_edges]
         ends = np.r_[starts[1:], len(chain_edges)] - 1
@@ -122,6 +139,8 @@ class ReductionMixin:
                 )
             elif name == "kind":
                 joined[name] = _longest_value(edges[name], chain_rows, lengths, starts)
+            elif name == SPEED:
+                joined[name] = _joined_speed(edges, chain_rows, lengths, starts)
             else:
                 joined[name] = _aggregate(name, edges[name], chain_rows, lengths, starts, name in summed)
 
@@ -166,9 +185,9 @@ class ReductionMixin:
         The network of :meth:`ConnectionPlanner.plan`. Directions are ignored.
         The result is undirected; it keeps the terminals, the roots, and the
         nodes where paths branch, with joined edges as :meth:`simplify` makes
-        them, so lengths are added up and geometries joined. Use
-        :class:`ConnectionPlanner` for each terminal's status, its distance to
-        a root, and the plan's cost.
+        them, so lengths and ``travel_time`` are added up and geometries
+        joined. Use :class:`ConnectionPlanner` for each terminal's status, its
+        distance to a root, and the plan's cost.
 
         Args:
             terminals: Node IDs to join, such as schools.
@@ -235,9 +254,9 @@ class ReductionMixin:
                 result undirected. Paths run from origin to target.
             simplify: Contract the result to the origins, the selected targets,
                 the ends of component links and bridges, and the nodes where
-                paths branch, adding up lengths and the weight. Inserted
-                points and split nodes on the way also stay, as in
-                :meth:`simplify`. ``False`` keeps the edges as they are.
+                paths branch, adding up lengths, ``travel_time``, and the
+                weight. Inserted points and split nodes on the way also stay,
+                as in :meth:`simplify`. ``False`` keeps the edges as they are.
             return_pairs: Also return the selected pairs.
 
         Returns:
@@ -468,12 +487,25 @@ def _longest_value(column: pd.Series, rows: np.ndarray, lengths: np.ndarray, sta
     return pd.Categorical(column.to_numpy()[rows[first]])
 
 
+def _joined_speed(edges: pd.DataFrame, rows: np.ndarray, lengths: np.ndarray, starts: np.ndarray) -> np.ndarray:
+    """Each chain's length over its time in km/h, or the mean speed of a chain of zero length."""
+    speeds = edges[SPEED].to_numpy(dtype=np.float64, na_value=np.nan)[rows]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if TRAVEL_TIME in edges.columns:
+            seconds = edges[TRAVEL_TIME].to_numpy(dtype=np.float64, na_value=np.nan)[rows]
+        else:
+            seconds = travel_seconds(lengths, speeds)
+        length, time = np.add.reduceat(lengths, starts), np.add.reduceat(seconds, starts)
+        mean = np.add.reduceat(speeds, starts) / np.diff(np.r_[starts, len(rows)])
+        return np.where(length > 0, average_speed(length, time), np.where(np.isnan(time), np.nan, mean))
+
+
 def _aggregate(
     name: str, column: pd.Series, rows: np.ndarray, lengths: np.ndarray, starts: np.ndarray, summed: bool
 ) -> Any:
     dtype = column.dtype
     if summed:
-        return np.add.reduceat(column.to_numpy(dtype=np.float64)[rows], starts)
+        return np.add.reduceat(column.to_numpy(dtype=np.float64, na_value=np.nan)[rows], starts)
     if isinstance(dtype, pd.ArrowDtype) and pa.types.is_list(dtype.pyarrow_dtype):
         return _joined_lists(column, rows, starts)
     if pd.api.types.is_bool_dtype(dtype) and not pd.api.types.is_extension_array_dtype(dtype):

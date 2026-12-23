@@ -37,13 +37,13 @@ class EditingMixin:
     def _edge_tree(self) -> shapely.STRtree:
         return shapely.STRtree(self._filled_geometries)
 
-    def _derive(self, nodes, edges, positions, directed=None):
+    def _derive(self, nodes, edges, positions, directed=None, metadata=None):
         return type(self)._from_tables(
             nodes,
             edges,
             directed=self._directed if directed is None else directed,
             weight=self._weight,
-            metadata=self._metadata,
+            metadata=self._metadata if metadata is None else metadata,
             positions=positions,
         )
 

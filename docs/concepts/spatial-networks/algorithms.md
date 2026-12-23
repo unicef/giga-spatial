@@ -102,6 +102,8 @@ The straight line here is to the same clinic. The nearest clinic by road need no
 
 `shortest_paths` returns the routes themselves: lists of node IDs, or with `geometry=True` a GeoDataFrame with one line per route, drawn along the roads' geometries.
 
+With `geometry=True`, `length` is the route's length in meters, whichever weight chose it, and `distance` is the total of the weight. The two are equal when the weight is `length`.
+
 ```python
 first = nearest_clinic.head(3)
 routes = network.shortest_paths(first["origin"].tolist(), first["target"].tolist(), geometry=True)
@@ -118,6 +120,32 @@ LineString 48 nodes
 ```
 
 Routes come from the same Dijkstra runs, with their predecessor arrays, walked back for all pairs at once. Drawing them along the edges' geometries costs more than the paths themselves (1.2 s against 0.34 s for 1,000 routes on Rwanda), so ask for `geometry=True` only when you need the lines.
+
+## Travel times
+
+To route by time, give the edges speeds and travel times, then name the column:
+
+```python
+timed = network.add_edge_speeds(connection_speed=4.5).add_edge_travel_times()
+quickest = timed.nearest_by_network(school_ids, clinic_ids, weight="travel_time")
+within_15_minutes = timed.count_within(school_ids, clinic_ids, 900, weight="travel_time")
+```
+
+Every algorithm on this page that takes `weight=` accepts `travel_time`. `max_distance` and `distance` are then in seconds: 900 is 15 minutes. The nearest clinic by time need not be the nearest by length, since a longer way on faster roads can be quicker.
+
+**Where the speeds come from.** `add_edge_speeds` gives each edge the first of these that exists:
+
+1. the posted limit in its `maxspeed` tag;
+2. the speed you give its road type (its `highway` tag) in `hwy_speeds`;
+3. the mean `maxspeed` of the edges of its road type;
+4. `fallback`;
+5. the mean of the speeds that steps 2 and 3 give the road types.
+
+An edge with several road types, such as `residential;service`, gets the mean of their speeds. Connections have no road type; `connection_speed` sets their speed, here a walk of 4.5 km/h from each point to its road. Without it, they get `fallback`, or the mean of step 5. If an edge is left without a speed, the method raises an error that names its road type or kind.
+
+**Walking and cycling.** `use_maxspeed=False` leaves out steps 1, 3, and 5, so every speed is one you gave. `add_edge_speeds(fallback=4.5, use_maxspeed=False)` is a flat walking speed, and adding `hwy_speeds={"steps": 2}` slows it on steps. Route with `directed=False` to walk against one-way streets.
+
+**What the numbers assume.** Travel times are free-flow: they leave out traffic, turns, and waiting at signals, so real trips usually take longer. They also rest on imputed speeds wherever roads lack a `maxspeed` tag. In Rwanda's `drive_service` roads of 22 December 2026, 1.3% of edges have one, and nearly all the others get the mean of their road type. `timed.metadata["speeds"]["counts"]` gives the number of edges under each rule, and `["arguments"]` the speeds you passed. Report them with your results.
 
 ## Service areas: what a facility reaches
 

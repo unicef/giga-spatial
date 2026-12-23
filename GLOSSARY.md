@@ -80,6 +80,14 @@ _Avoid_: right, match, to-node
 A long table of reachable origin-to-target pairs and the network distance between them, used as the cost input to accessibility and facility-location models.
 _Avoid_: distance matrix, matches dataframe, cost matrix
 
+**Edge speed**:
+The speed assumed for travel along an edge of a spatial network, taken from a posted limit, a typical value for the type of road, or a walking or cycling pace. It is an assumption, not a measurement of traffic.
+_Avoid_: speed limit (unless it is the posted one), observed speed, maxspeed (for the assumed speed)
+
+**Travel time**:
+The time to cover an edge or a route at its edge speeds, without traffic, turns, or waiting at signals.
+_Avoid_: duration, drive time (for the general idea), cost
+
 **Great-circle distance**:
 The distance between two places along the Earth's surface, treating the Earth as a sphere. Contrasts with the distance along a spatial network, which follows its edges.
 _Avoid_: haversine distance, straight-line distance, as the crow flies, Euclidean distance

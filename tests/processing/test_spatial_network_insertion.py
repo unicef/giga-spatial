@@ -164,6 +164,51 @@ def test_weights_are_shared_by_the_pieces():
     assert edge(out, "p0", -1)["time"] == pytest.approx(edge(out, "p0", -1)["length"])
 
 
+def timed_road(weight="length", directed=True):
+    """The road a-b in 60 s towards b and 90 s towards a, with speeds set by hand."""
+    net = road(directed=directed)
+    seconds, speeds = ([60.0, 90.0], [66.0, 44.0]) if directed else ([60.0], [66.0])
+    edges = net.edges.assign(travel_time=seconds, speed_kph=speeds)
+    return SpatialNetwork(net.nodes, edges, directed=directed, weight=weight)
+
+
+def assert_untimed(edges):
+    assert len(edges) and edges["length"].gt(0).all()
+    assert edges[["speed_kph", "travel_time"]].isna().all(axis=None)
+
+
+@pytest.mark.parametrize("weight", ["length", "travel_time"])
+def test_pieces_share_travel_time_and_keep_speed(weight):
+    out = timed_road(weight).insert_points(points((-1.95 + 50 * M, 30.0025)))
+    # The foot is a quarter of the way from a to b.
+    assert edge(out, "a", -1)["travel_time"] == pytest.approx(15.0, rel=1e-4)
+    assert edge(out, -1, "b")["travel_time"] == pytest.approx(45.0, rel=1e-4)
+    assert edge(out, "b", -1)["travel_time"] == pytest.approx(67.5, rel=1e-4)
+    assert edge(out, -1, "a")["travel_time"] == pytest.approx(22.5, rel=1e-4)
+    assert edge(out, "a", -1)["speed_kph"] == edge(out, -1, "b")["speed_kph"] == 66.0
+    assert edge(out, "b", -1)["speed_kph"] == edge(out, -1, "a")["speed_kph"] == 44.0
+
+
+@pytest.mark.parametrize("directed", [True, False])
+@pytest.mark.parametrize("weight", ["length", "travel_time"])
+def test_inserted_connections_have_no_speed_or_time(weight, directed):
+    out = timed_road(weight, directed).insert_points(points((-1.95 + 50 * M, 30.004), (-1.95 + 20 * M, 30.00002)))
+    assert_untimed(out.edges[out.edges["kind"] == "connection"])
+    chained = timed_road(weight, directed).insert_points(stacked(), chain=True)
+    assert set(chained.edges["kind"]) == {"split", "connection", "point_link"}
+    assert_untimed(chained.edges[chained.edges["kind"] != "split"])
+
+
+@pytest.mark.parametrize("weight", ["length", "travel_time"])
+def test_kigali_insertion_keeps_total_travel_time(kigali, schools, weight):
+    speeds = np.where(np.arange(len(kigali.edges)) % 2, 50.0, 30.0)
+    timed = kigali.set_edge_attribute("speed_kph", speeds).add_edge_travel_times()
+    net = SpatialNetwork(timed.nodes, timed.edges, directed=timed.directed, weight=weight)
+    out = net.insert_points(schools, id_column="school")
+    assert (out.edges["kind"] == "split").any()
+    assert out.edges["travel_time"].sum() == pytest.approx(net.edges["travel_time"].sum())
+
+
 def test_points_join_roads_not_earlier_connections():
     first = road().insert_points(points((-1.95 + 200 * M, 30.005), ids=["p"]))
     second = first.insert_points(points((-1.95 + 100 * M, 30.005 + 5 * M), ids=["q"]))
@@ -344,6 +389,13 @@ def test_connect_points_custom_weight_and_attributes():
     conn = edge(out, 0, "a")
     assert conn["time"] == pytest.approx(conn["length"])
     assert out.total_length(by="kind")["road"] == pytest.approx(road().total_length())
+
+
+@pytest.mark.parametrize("weight", ["length", "travel_time"])
+def test_connect_points_adds_no_speed_or_time(weight):
+    out = timed_road(weight).connect_points(points((-1.95 + 50 * M, 30.0)))
+    assert_untimed(out.edges[out.edges["kind"] == "connection"])
+    assert out.edges.loc[out.edges["kind"] == "road", "travel_time"].tolist() == [60.0, 90.0]
 
 
 def test_connect_points_errors():

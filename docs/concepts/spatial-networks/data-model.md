@@ -91,6 +91,21 @@ where \(\varphi\) is latitude and \(\lambda\) longitude, in radians. An edge wit
 
 Algorithms minimise or add up a weight column, `length` by default. The network's `weight` field names the default, and every algorithm takes `weight=` to use another edge column for one call: a travel time, a cost of laying fibre, or a risk score. Weights must be present and not negative on every edge.
 
+## Edge speeds and travel times
+
+Two optional edge columns have rules of their own:
+
+- `speed_kph` is the edge speed in km/h: the speed assumed for travel along the edge, not a measurement of traffic.
+- `travel_time` is the time in seconds to cover the edge at that speed, without traffic, turns, or waiting at signals.
+
+`add_edge_speeds` and `add_edge_travel_times` write them (see [Travel times](algorithms.md#travel-times)), or you can set them yourself. They do not change the network's `weight`.
+
+`travel_time` always adds up, as `length` does, whichever column is the weight. Joining edges sums it, and splitting a road shares it between the pieces by length. An edge the library adds to join points or separate parts has no speed or travel time, because its length in meters does not say how fast anyone travels it. The one exception is a bridge in a [connection plan](reduction.md#connection-plans): when the plan's weight is `travel_time`, the bridge's `travel_time` is `bridge_cost` times its length.
+
+The name `travel_time` is reserved: a column of your own with that name is treated as seconds.
+
+Both columns are saved with the network. If you load it with `columns=`, include `"travel_time"` to route by time.
+
 ## Kinds and the library's terms
 
 A node's or edge's `kind` records where it came from, so a result can always be traced back. The library's own terms:

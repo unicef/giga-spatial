@@ -73,6 +73,8 @@ Roads and split pieces after: 106,227,700 m
 
 A connection's length is the great-circle distance from the point to its foot, measured with the same formula as the roads. When the network's weight is not `length`, connections get a weight equal to their length, and each road piece gets its share of the road's weight, in proportion to its length.
 
+The pieces also share the road's `travel_time` by length, whatever the weight is, and keep its `speed_kph`, so a route along the road takes as long as before. Connections have neither, even when `travel_time` is the weight: their length in meters is not a time. Routing by time then raises an error until you run `add_edge_speeds` and `add_edge_travel_times` again, so insert points before computing travel times where you can.
+
 Every other attribute of the road is copied to both pieces unchanged. That is right for a road's name, class, speed limit, or cost per metre, and wrong for a total such as a cost per edge, which would then be counted twice. Compute totals after inserting points, from the pieces' lengths, as the `with_fibre_cost` function from [Editing](editing.md#attributes-and-weights) does. Connection edges have no road attributes at all.
 
 ## The options
@@ -126,7 +128,7 @@ Only step 4 loops in Python, and it loops over affected edges, not points. `chai
 
 When a network has no road edges (such as a network built with [`from_points`](getting-a-network.md#points-joined-to-their-neighbours-from_points) or `add_nodes`), or when you want to join points directly to existing nodes without splitting road edges, use `connect_points`.
 
-Each point becomes a node of kind `point`, joined by straight-line edges to its `k` nearest nodes (`connect="knn"`, `k=1` by default) or to every node within `max_distance` metres (`connect="distance"`), using the spherical KD-tree on the network's nodes. Edges to nodes of kind `point` get kind `point_link`; edges to other nodes (such as `road` or `split`) get kind `connection`. No existing edge is split.
+Each point becomes a node of kind `point`, joined by straight-line edges to its `k` nearest nodes (`connect="knn"`, `k=1` by default) or to every node within `max_distance` metres (`connect="distance"`), using the spherical KD-tree on the network's nodes. Edges to nodes of kind `point` get kind `point_link`; edges to other nodes (such as `road` or `split`) get kind `connection`. No existing edge is split. As with `insert_points`, the new edges have no `speed_kph` or `travel_time`.
 
 - **`connect` and `k`.** `connect="knn"` (the default, with `k=1`) joins each point to its `k` nearest candidate nodes. `connect="distance"` joins each point to every candidate node within `max_distance` metres.
 - **`max_distance` and `return_skipped`.** With `connect="knn"`, links longer than `max_distance` are dropped; with `connect="distance"`, `max_distance` is required. Points with no candidate node within `max_distance` are skipped, with a warning, and `return_skipped=True` returns `(network, skipped_points)`.

@@ -6,17 +6,27 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   Added `SpatialNetwork.add_edge_speeds()` and `SpatialNetwork.add_edge_travel_times()`, which write each edge's speed (`speed_kph`, in km/h) and travel time (`travel_time`, in seconds) without osmnx or networkx. Pass `weight="travel_time"` to a routing method to route by time; the default weight stays `length`. Speeds come from the `maxspeed` tag, or are filled in by road type. `use_maxspeed=False` uses only the speeds you give, for walking or cycling, and `connection_speed` sets the speed of the links from points to roads and between separate parts. The rules are in [Travel times](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/algorithms/#travel-times), and the reasons in [ADR 0019](https://unicef.github.io/giga-spatial/latest/adr/0019-edge-speeds-and-travel-times/).
+
+-   `SpatialNetwork.add_edge_speeds` reads country-specific `maxspeed` values as the limit they stand for, such as 50 km/h for `DE:urban`. The 147 limits are copied from osmnx 2.2.0, whose MIT licence is now in `NOTICE`. Codes without a limit in the table, such as `RW:urban`, count as missing.
+
 -   Verified the 19 P.1812-8 SG3 validation fixtures against ITU-R WP 3M's v8.0 validation archive (recorded in `NOTICE` and `docs/concepts/terrain-and-rf/accuracy-and-pitfalls.md`), added two offline synthetic delta-Bullington regression tests covering three branch combinations from ITU's v13.2 examples, and added a Step 2a reconciliation note at the top of `benchmarks/rf_p1812/results.md`. ([#124](https://github.com/unicef/giga-spatial/issues/124))
 
 -   Added `SpatialNetwork.nearest_targets_subnetwork(origins, targets, k=1, max_distance=None, weight=None, directed=None, simplify=True, return_pairs=False)`, the union of one shortest path from each origin to each of its `k` nearest targets, so every selected pair keeps its network distance. `k=None` selects every target within `max_distance`, `return_pairs=True` also returns an `origin`, `target`, `distance` table, and one-way roads count unless `directed=False`. Existing methods and defaults are unchanged. The contract is in ADR 0018. ([#122](https://github.com/unicef/giga-spatial/pull/122))
 
 ### Changed
 
+-   `SpatialNetwork.simplify` now adds up an edge column named `travel_time` (seconds) without it being named in `sum_columns`; it used to take the length-weighted mean unless `travel_time` was the network's weight. A joined edge's `speed_kph` is now its length divided by its time, not the mean of the speeds. Without a `travel_time` column, the time comes from each part's length and speed. If a part has no time, the joined edge has no time or speed. `connecting_subnetwork`, `nearest_targets_subnetwork`, and connection plans contract their results the same way. The reasons are in ADR 0019.
+
+-   `SpatialNetwork.insert_points` shares a split road's `travel_time` between its pieces in proportion to length, whatever the network's weight is; each piece used to get the whole road's time unless `travel_time` was the weight. Edges added by `insert_points`, `connect_points`, and `connect_components` no longer get a `travel_time` or `speed_kph` equal to their length in meters when that column is the network's weight. They have neither, so routing by time raises until they are given a `travel_time`.
+
 -   `build_road_network(..., simplify=True)` cuts each OSM way where ways meet, end, or turn back before it builds the network, instead of building the raw network with every OSM node and simplifying that. On Rwanda's extract, `drive_service` takes 6.2 s instead of 15.3 s and `walk` 10.4 s instead of 27.0 s. The network is the same, including edge order and keys; lengths can differ in their last digits (at most 1.5e-11 m on Rwanda and Guyana), so stored networks are not rebuilt.
 
 -   `OSMRoadsHandler` no longer saves an extract's `-raw` network when it builds the `-simplified` one. The raw network is built and saved the first time a load needs it: a cropped load, one that combines several extracts, or `simplify=False`. That first load reads the extract again. A raw network that is already stored is still used to make the simplified one.
 
 ### Fixed
+
+-   `SpatialNetwork.shortest_paths(geometry=True)` gives `length` in meters for every weight. Before, `length` held the total of the weight, so `length` changes for routes found with a weight other than `length`. That total is now in a new `distance` column, between `length` and `nodes`. For routes found by `length`, the values stay the same and the two columns are equal.
 
 -   `SpatialNetwork.to_networkx()` now mirrors `metadata["build"]["simplified"]` to top-level `G.graph["simplified"]` when not already set, so `osmnx.simplify_graph` raises `GraphSimplificationError` on already-simplified exports instead of failing with `TypeError`.
 

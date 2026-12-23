@@ -23,6 +23,7 @@ from gigaspatial.processing.network.algorithms import AlgorithmsMixin
 from gigaspatial.processing.network.editing import EditingMixin, _concat_tables
 from gigaspatial.processing.network.insertion import InsertionMixin
 from gigaspatial.processing.network.reduction import ReductionMixin
+from gigaspatial.processing.network.speeds import SpeedsMixin
 from gigaspatial.processing.network.kinds import EDGE_KINDS, NODE_KINDS, as_kinds
 from gigaspatial.processing.network.points import (
     RESERVED_NODE_COLUMNS,
@@ -37,7 +38,7 @@ _EDGE_ID_COLUMNS = ("u", "v", "key")
 _WITHIN_MODES = ("none", "origins", "targets", "both")
 
 
-class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMixin):
+class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMixin, SpeedsMixin):
     """A spatial network held as a nodes table and an edges table.
 
     Nodes carry coordinates in EPSG:4326, and edges carry a length in meters
