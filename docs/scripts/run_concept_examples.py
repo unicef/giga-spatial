@@ -38,6 +38,7 @@ PAGES = [
     "algorithms.md",
     "storage.md",
     "use-cases.md",
+    "osmnx.md",
     "performance.md",
 ]
 BLOCK = re.compile(r"```python\n(.*?)```(\n\n```text\n.*?```)?", re.DOTALL)

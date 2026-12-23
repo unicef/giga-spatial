@@ -257,5 +257,6 @@ A saved network is a folder of three files: `nodes.parquet`, `edges.parquet` as 
 - `simplify()` removes nodes that only continue a road, as osmnx does. `clip(area)` keeps the roads in an area.
 - `connected_components()`, `largest_component()`, and `connect_components()` find and join the disconnected parts.
 - `nodes_gdf` and `edges_gdf` are GeoDataFrames; `to_networkx()` and `to_pandana()` convert the network for other libraries.
+- [SpatialNetwork and OSMnx](../concepts/spatial-networks/osmnx.md) explains when to use each, and how to pass a network between them.
 
 The [spatial network API](../api/network.md) lists every method.
