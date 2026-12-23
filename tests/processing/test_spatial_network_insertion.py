@@ -202,8 +202,8 @@ def test_inserted_connections_have_no_speed_or_time(weight, directed):
 @pytest.mark.parametrize("weight", ["length", "travel_time"])
 def test_kigali_insertion_keeps_total_travel_time(kigali, schools, weight):
     speeds = np.where(np.arange(len(kigali.edges)) % 2, 50.0, 30.0)
-    edges = kigali.edges.assign(speed_kph=speeds, travel_time=kigali.edges["length"] / 1000 / speeds * 3600)
-    net = SpatialNetwork(kigali.nodes, edges, directed=kigali.directed, weight=weight)
+    timed = kigali.set_edge_attribute("speed_kph", speeds).add_edge_travel_times()
+    net = SpatialNetwork(timed.nodes, timed.edges, directed=timed.directed, weight=weight)
     out = net.insert_points(schools, id_column="school")
     assert (out.edges["kind"] == "split").any()
     assert out.edges["travel_time"].sum() == pytest.approx(net.edges["travel_time"].sum())

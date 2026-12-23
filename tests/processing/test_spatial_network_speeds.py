@@ -406,31 +406,63 @@ def two_ways_to_the_clinic():
     return net.add_edge_speeds(hwy_speeds={"track": 10, "primary": 60, "trunk": 90}).add_edge_travel_times()
 
 
-def test_every_routing_method_works_by_travel_time(two_ways_to_the_clinic):
-    net, by_time = two_ways_to_the_clinic, {"weight": "travel_time"}
-    clinics = ["clinic A", "clinic B"]
+CLINICS = ["clinic A", "clinic B"]
 
-    assert net.shortest_path_lengths(["home"], ["clinic A"], pairwise=True) == pytest.approx([1000.0])
-    assert net.shortest_path_lengths(["home"], ["clinic A"], pairwise=True, **by_time) == pytest.approx([120.0])
-    assert net.shortest_paths(["home"], ["clinic A"], **by_time) == [["home", "junction", "clinic A"]]
 
-    assert set(net.reachable(["home"], 90, **by_time)["node_id"]) == {"home", "junction", "clinic B"}
+def lengths_to_clinics(net, **weight):
+    return net.shortest_path_lengths(["home"], CLINICS, **weight).loc["home"].to_dict()
 
-    assert net.nearest_by_network(["home"], clinics)["target"].tolist() == ["clinic A"]
-    nearest = net.nearest_by_network(["home"], clinics, **by_time)
-    assert nearest["target"].tolist() == ["clinic B"]
-    assert nearest["distance"].tolist() == pytest.approx([60.0])
 
-    assert net.count_within(["home"], clinics, 90, **by_time).tolist() == [1]
-    assert net.count_within(["home"], clinics, 150, **by_time).tolist() == [2]
+def path_to_clinic_a(net, **weight):
+    return net.shortest_paths(["home"], ["clinic A"], **weight)[0]
 
-    table = net.distance_table(["home"], clinics, max_distance=150, **by_time)
-    assert dict(zip(table["target"], table["distance"])) == pytest.approx({"clinic A": 120.0, "clinic B": 60.0})
 
-    part, pairs = net.nearest_targets_subnetwork(["home"], ["clinic A"], return_pairs=True, **by_time)
-    assert pairs["distance"].tolist() == pytest.approx([120.0])
-    assert part.edges["length"].tolist() == [2000.0]
-    assert part.edges["travel_time"].tolist() == pytest.approx([120.0])
+def reached_within_90(net, **weight):
+    return net.reachable(["home"], 90, **weight).set_index("node_id")["distance"].to_dict()
+
+
+def nearest_clinic(net, **weight):
+    return net.nearest_by_network(["home"], CLINICS, **weight).set_index("target")["distance"].to_dict()
+
+
+def clinics_within_90_and_150(net, **weight):
+    return [net.count_within(["home"], CLINICS, limit, **weight).item() for limit in (90, 150)]
+
+
+def table_within_150(net, **weight):
+    return net.distance_table(["home"], CLINICS, max_distance=150, **weight).set_index("target")["distance"].to_dict()
+
+
+def subnetwork_to_clinic_a(net, **weight):
+    part, pairs = net.nearest_targets_subnetwork(["home"], ["clinic A"], return_pairs=True, **weight)
+    return {**part.edges[["length", "travel_time"]].sum().to_dict(), "distance": pairs["distance"].item()}
+
+
+@pytest.mark.parametrize(
+    "answer, by_length, by_time",
+    [
+        pytest.param(
+            lengths_to_clinics,
+            {"clinic A": 1000, "clinic B": 1500},
+            {"clinic A": 120, "clinic B": 60},
+            id="shortest_path_lengths",
+        ),
+        pytest.param(path_to_clinic_a, ["home", "clinic A"], ["home", "junction", "clinic A"], id="shortest_paths"),
+        pytest.param(reached_within_90, {"home": 0}, {"home": 0, "junction": 60, "clinic B": 60}, id="reachable"),
+        pytest.param(nearest_clinic, {"clinic A": 1000}, {"clinic B": 60}, id="nearest_by_network"),
+        pytest.param(clinics_within_90_and_150, [0, 0], [1, 2], id="count_within"),
+        pytest.param(table_within_150, {}, {"clinic A": 120, "clinic B": 60}, id="distance_table"),
+        pytest.param(
+            subnetwork_to_clinic_a,
+            {"length": 1000, "travel_time": 360, "distance": 1000},
+            {"length": 2000, "travel_time": 120, "distance": 120},
+            id="nearest_targets_subnetwork",
+        ),
+    ],
+)
+def test_routing_by_length_and_by_travel_time(two_ways_to_the_clinic, answer, by_length, by_time):
+    assert answer(two_ways_to_the_clinic) == pytest.approx(by_length)
+    assert answer(two_ways_to_the_clinic, weight="travel_time") == pytest.approx(by_time)
 
 
 # ----- routing by time after inserting points

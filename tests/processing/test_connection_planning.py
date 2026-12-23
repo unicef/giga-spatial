@@ -344,8 +344,7 @@ def test_a_bridge_in_length_has_no_travel_time(two_parts, default):
 def test_a_plans_travel_time_adds_up(connected, chosen, weight):
     terminals, roots = chosen
     speeds = np.where(np.arange(len(connected.edges)) % 2, 50.0, 30.0)
-    seconds = connected.edges["length"].to_numpy() / 1000 / speeds * 3600
-    timed = connected.set_edge_attribute("speed_kph", speeds).set_edge_attribute("travel_time", seconds)
+    timed = connected.set_edge_attribute("speed_kph", speeds).add_edge_travel_times()
     plan = ConnectionPlanner(timed, terminals, roots=roots, weight=weight).plan()
     assert len(plan.network.edges) < len(plan.edges)
     assert plan.network.edges["travel_time"].sum() == pytest.approx(plan.edges["travel_time"].sum())

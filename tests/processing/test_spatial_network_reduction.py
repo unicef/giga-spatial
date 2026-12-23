@@ -176,8 +176,9 @@ def with_speeds(net):
 
 
 def with_times(net, weight="length"):
-    seconds = net.edges["length"] / 1000 / net.edges["speed_kph"] * 3600
-    return SpatialNetwork(net.nodes, net.edges.assign(travel_time=seconds), directed=net.directed, weight=weight)
+    """Travel times from the speeds, and the given weight."""
+    timed = net.add_edge_travel_times()
+    return SpatialNetwork(timed.nodes, timed.edges, directed=timed.directed, weight=weight)
 
 
 @pytest.mark.parametrize("directed", [True, False])
@@ -196,8 +197,8 @@ def test_simplify_keeps_kigalis_total_travel_time(raw, weight):
     simple = net.simplify()
     assert len(simple.edges) < len(net.edges)
     assert simple.edges["travel_time"].sum() == pytest.approx(net.edges["travel_time"].sum())
-    recomputed = with_times(simple, weight)
-    assert recomputed.edges["travel_time"].to_numpy() == pytest.approx(simple.edges["travel_time"].to_numpy())
+    meters = simple.edges["travel_time"] * simple.edges["speed_kph"] / 3.6
+    assert meters.to_numpy() == pytest.approx(simple.edges["length"].to_numpy())
 
 
 def test_simplifying_before_or_after_computing_times_gives_the_same_times(raw):
