@@ -168,7 +168,7 @@ insert_points(points, id_column=None, max_distance=None, snap_to_node=5.0,
 
 - Points join road edges only: edges of kind `connection` and `point_link` from earlier insertions are never split.
 - In a directed network, the other direction of a two-way road is the row from `v` to `u` whose geometry is the reverse (or both straight). One-way roads are split in their one direction only; connections still run both ways.
-- When the network's weight is not `length`, road pieces get their share of the road's weight in proportion to length, and connection edges get the weight equal to their length.
+- When the network's weight is not `length`, road pieces get their share of the road's weight in proportion to length, and connection edges get the weight equal to their length. From v0.15.0, `travel_time` is an exception (see [Edge speeds and travel times](#edge-speeds-and-travel-times)).
 - The UTM projection of the road edges and its STRtree are cached per network (`_projected_roads`), built on the first insertion. The EPSG:4326 STRtree used by `clip` is not used here: in degrees, a road 100 m east looks farther than one 150 m north at 60° latitude.
 
 The work is done in one batch:
@@ -208,7 +208,7 @@ Also in `gigaspatial/processing/network/insertion.py`:
 
 - Removes nodes that only continue a road: nodes with two neighbours in an undirected network, or the osmnx rule for directed networks.
 - Never removes nodes of kind `point` or `split`, or nodes in `keep`.
-- Joins the edges across each removed node. Columns in `sum_columns` are added up, and so are any columns the user names as weights. Geometries are joined. Text attributes are `;`-joined when they differ. `osmid` lists are concatenated. Other numeric columns take the length-weighted mean. That last rule is a default set in this spec; revisit it in the sub-task 6 pull request if it surprises anyone.
+- Joins the edges across each removed node. Columns in `sum_columns` are added up, and so are any columns the user names as weights. Geometries are joined. Text attributes are `;`-joined when they differ. `osmid` lists are concatenated. Other numeric columns take the length-weighted mean, except `travel_time` and `speed_kph` from v0.15.0 (see [Edge speeds and travel times](#edge-speeds-and-travel-times)). The length-weighted mean is a default set in this spec; revisit it in the sub-task 6 pull request if it surprises anyone.
 - A two-way road stays two-way only when both directions can be joined.
 - Removable nodes follow osmnx's rule, with two deliberate differences. osmnx also removes nodes between duplicated parallel ways and keeps one way; here such nodes stay. osmnx deletes rings without any junction (`remove_rings=True`); here a ring keeps one node, so no road is lost. On the unsimplified Kigali fixture and on unsimplified Rwanda, the result has the same nodes, edges, and edge lengths as `ox.simplify_graph`.
 - Joined edges always get a geometry, as in osmnx, so a network without edge geometry gains a `geometry` column, missing for edges left as they were. Edges without geometry contribute their two node positions.
@@ -234,7 +234,7 @@ Every algorithm uses scipy by default. `backend="pandana"` is available where no
 - Dijkstra runs in blocks of sources of at most `CHUNK_BYTES` (256 MiB) of distances, and `shortest_path_lengths` refuses result matrices over `MAX_MATRIX_BYTES` (1 GiB). Both are module constants.
 - Weights must be present and non-negative on every edge; zero weights are allowed. scipy's minimum spanning tree drops zero-weight entries, so they are replaced by the smallest positive float for that call only.
 - pandana reports unreachable pairs as 4294967.295; the library returns `inf`. pandana stores weights with limited precision (differences of about 0.02 m on the Kigali fixture). `to_pandana` refuses node IDs that mix integers and text; `backend="pandana"` indexes pandana's network by node position instead, so it works on any network.
-- `connect_components` uses Borůvka's method: each round, every component finds its nearest node outside it (a KD-tree on all nodes with a growing k for small components, a KD-tree on the component's own nodes for large ones). When the network's weight is not `length`, the links get that weight equal to their length.
+- `connect_components` uses Borůvka's method: each round, every component finds its nearest node outside it (a KD-tree on all nodes with a growing k for small components, a KD-tree on the component's own nodes for large ones). When the network's weight is not `length`, the links get that weight equal to their length, except `travel_time` from v0.15.0.
 
 | Method | Result |
 |---|---|
@@ -248,7 +248,74 @@ Every algorithm uses scipy by default. `backend="pandana"` is available where no
 | `connect_components(max_distance=None)` | a network with `component_link` edges from an MST over components, using the nearest node pairs from a KD-tree |
 | `minimum_spanning_tree(weight=None)` | an undirected network |
 
-Deferred: isochrone polygons, centrality (available through `to_networkx()`), and travel speeds (osmnx's `add_edge_speeds`).
+Deferred: isochrone polygons, centrality (available through `to_networkx()`), and slope-adjusted speeds.
+
+### Edge speeds and travel times
+
+Agreed on 23 December 2026 for v0.15.0, not implemented yet. The reasons and rejected alternatives are in [ADR 0019](../adr/0019-edge-speeds-and-travel-times.md).
+
+```
+add_edge_speeds(hwy_speeds=None, fallback=None, use_maxspeed=True,
+                connection_speed=None) -> SpatialNetwork
+add_edge_travel_times() -> SpatialNetwork
+```
+
+Both return a new network, in a new mixin, `gigaspatial/processing/network/speeds.py`. osmnx is not imported.
+
+```python
+timed = roads.add_edge_speeds(fallback=30).add_edge_travel_times()
+timed.reachable(origins, max_distance=900, weight="travel_time")  # within 15 minutes
+```
+
+**Columns.** `speed_kph` is in km/h and `travel_time` in seconds, both float64, as in osmnx. `travel_time = length / 1000 / speed_kph * 3600`. It is free-flow: no traffic, turns, or signals. Both columns pass through `to_networkx`, `from_networkx`, `save`, and `load` as they are. `load(columns=...)` must name them, unless one is the network's weight.
+
+**Reading `maxspeed`.**
+
+- A plain number is km/h. `km/h`, `kmh`, `kph`, `mph`, and `knots` are recognised, and `mph` and `knots` are converted.
+- Values joined with `;` (several ways) or `|` (several lanes) are read one by one, each with its own unit. The readable ones are averaged.
+- Country-specific values such as `DE:urban` are looked up in a table copied from osmnx 2.2.0 (147 entries). Codes it lacks, such as `RW:urban`, count as missing.
+- `signals`, `walk`, `none`, `variable`, 0, and anything else that cannot be read count as missing. One log line gives the number of edges whose tag could not be read.
+
+**Speed of an edge with a `highway` type.** The first of these that exists:
+
+1. its `maxspeed`, unless `use_maxspeed=False`;
+2. `hwy_speeds[type]`;
+3. the mean `maxspeed` of the edges of that type, unless `use_maxspeed=False`;
+4. `fallback`;
+5. the mean of the speeds that steps 2 and 3 give the types, unless `use_maxspeed=False`.
+
+An edge with a joined type, such as `residential;service`, gets the mean of the speeds steps 2 to 5 give each of its types, so both directions of a road match. Its own `maxspeed` counts towards the mean of each of its types.
+
+**Walking and cycling.** `use_maxspeed=False` ignores the tags. `add_edge_speeds(fallback=4.5, use_maxspeed=False)` is a flat walking speed, and `hwy_speeds={"steps": 2}` with a `fallback` varies it by type. On a network built for driving, walk with `directed=False`.
+
+**Edges without a `highway` type.** `connection_speed` applies to edges of kind `connection`, `point_link`, and `component_link`. Without it, and for every other edge without a type, the speed is `fallback`, then the mean of step 5.
+
+**Errors.** Both methods raise `ValueError`:
+
+- `add_edge_speeds`, when a given speed is not a positive, finite number, or when an edge is left without a speed. The message names the road types and edge kinds concerned. With `use_maxspeed=False`, that is every type covered by neither `hwy_speeds` nor `fallback`. Types in `hwy_speeds` that the network does not have are ignored, so one dictionary can serve several networks.
+- `add_edge_travel_times`, when `speed_kph` is absent, or is missing or not positive on some edge.
+
+**Running them again** overwrites `speed_kph` and `travel_time`. To set speeds by hand, use `set_edge_attribute` or `update_edges` between the two calls. Changing `speed_kph` does not update `travel_time` until `add_edge_travel_times` runs again.
+
+**After edits**, whichever column is the network's weight:
+
+- `simplify` adds `travel_time` up, and so do the methods that contract with it. A joined edge's `speed_kph` is its length divided by its time. Without a `travel_time` column, the time is worked out from each part's speed. A chain of zero length keeps the length-weighted mean of its speeds. If a part has no speed or time, the joined edge has none.
+- `insert_points` shares `travel_time` between the pieces of a split road in proportion to length. The pieces keep `speed_kph`.
+- Edges added by `insert_points`, `connect_points`, and `connect_components` have no `speed_kph` or `travel_time`, even when `travel_time` is the network's weight. Routing by time then raises, and the message says to run both methods again. Insert points first where possible.
+- `to_undirected` keeps one row per pair of nodes, with that row's speed and time. Pass `weight="travel_time"` to keep the fastest.
+
+**Weight.** `network.weight` does not change. Every algorithm takes `weight="travel_time"`, and `max_distance` and the `distance` column are then in seconds. `shortest_paths(geometry=True)` returns `length` in meters for every weight, and a new `distance` column in the weight's units; until now, `length` held the total weight.
+
+**Provenance.** `metadata["speeds"]` holds the arguments and the number of edges by rule: `maxspeed`, `hwy_speeds`, `type_mean`, `fallback`, `overall_mean`, and `connection_speed`. An edge with a joined type counts under the last rule any of its types needed. The counts are logged too. They describe the last run of `add_edge_speeds`, not later edits.
+
+**Slope-adjusted speeds later.** `travel_time` depends only on `length` and `speed_kph`, so a later step can rewrite `speed_kph` from elevation. It will need a directed network, where uphill and downhill are separate rows. Elevation data and slope are out of scope for v0.15.0.
+
+**For the implementation pull request:**
+
+- Tests compare speeds and times with osmnx's on the Kigali fixture, for tags and road types that are not joined, from a stored result so that the tests do not need osmnx. Separate tests cover each difference listed in ADR 0019, both directions of joined roads, and total time before and after `simplify` and `insert_points`.
+- Parse each distinct `maxspeed` value once, not once per edge, and report the time on simplified Rwanda.
+- `NOTICE` gets osmnx's MIT licence text and copyright line, the version the table was copied from, and the file that holds it.
+- Update the user guide, the API and concepts pages (`editing.md`, `reduction.md`, and `inserting-points.md` describe the old rules for totals), and the changelog. The changelog lists the changes to `simplify` and to `shortest_paths` separately.
 
 ## 7. Storage (ADR 0005)
 
@@ -353,5 +420,5 @@ Each sub-task is its own chat and pull request, with tests, in this order. The f
   - It reads extracts with pyosmium (`osmium`), added to `giga-spatial[roads]`; pyosmium has wheels for Python 3.11 to 3.14 on macOS, Linux, and Windows (at the time of design, pyrosm needed 3.11 or newer while the library still supported 3.10). It builds the node and edge tables directly, without osmnx or networkx, and uses `simplify`. The benchmark's route through OSM XML and osmnx took 300 s for Rwanda, most of it in osmnx; pyosmium filtered the extract in 22.5 s, and `simplify` takes 9 s.
   - Open questions for its design round: the class name; whether it returns exactly what `OSMRoadsFetcher` returns for the same area, which means reproducing osmnx's network-type filters and one-way rules; clipping to admin areas smaller than an extract; Geofabrik's split and combined countries (its `index-v1.json` lists ISO codes); and keeping stored extracts up to date.
   - The road networks guide says country-scale networks from Geofabrik are planned.
-- Isochrone polygons, centrality measures, and travel speeds.
+- Isochrone polygons, centrality measures, and slope-adjusted speeds. Edge speeds and travel times were deferred here until v0.15.0; their design is in section 6.
 - Dropping Python 3.10 (end of life in October 2026) was decided for v0.12.

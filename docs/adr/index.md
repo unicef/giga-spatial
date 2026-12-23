@@ -22,5 +22,6 @@ These records explain decisions that are hard to reverse or surprising without c
 | [0016](0016-rf-p1812-clutter-and-viewshed.md) | Phase 2b promotes pure-NumPy ITU-R P.1812-8 into `processing.rf` and `LinkBudgetAnalyzer`, adds a WorldCover 2020 + ETH + GHSL `ANBH` clutter stack with `>= 3 GHz` warnings, and keeps single-observer Fresnel viewsheds in pure NumPy under `processing.elevation`. |
 | [0017](0017-shared-geodesy-and-earth-radii.md) | Geodesy helpers live in internal `processing.geodesy`; distances use osmnx's 6,371,009 m radius, ITU-R code keeps 6,371 km, and nearest neighbours use a KD-tree on 3D unit vectors. |
 | [0018](0018-nearest-targets-subnetwork.md) | `SpatialNetwork.nearest_targets_subnetwork` returns the union of shortest paths from each origin to its `k` nearest targets within `max_distance`, not a Steiner tree, so each selected pair keeps its network distance. |
+| [0019](0019-edge-speeds-and-travel-times.md) | `SpatialNetwork` computes `speed_kph` and `travel_time` itself, following osmnx's names and imputation order. `travel_time` always adds up like `length`, and the default weight stays `length`. |
 
 For the longer spatial networks and OSM roads write-up, see [Spatial networks and OSM roads: design and algorithms](../design/spatial-networks-decisions.md).
