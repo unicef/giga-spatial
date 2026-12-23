@@ -6,7 +6,7 @@ others. Parquet cannot store a column that mixes the two.
 """
 
 from itertools import chain
-from typing import Any, Iterable
+from typing import Any, Dict, Iterable
 
 import numpy as np
 import pandas as pd
@@ -15,6 +15,17 @@ import pyarrow as pa
 _LIST_LIKE = (list, tuple, np.ndarray)
 _SCALARS = (str, bool, int, float, np.generic)
 _BOOLEAN_RULES = {"oneway": all, "reversed": any}
+# Edge columns with rules of their own in edits (ADR 0019): seconds, and km/h.
+TRAVEL_TIME = "travel_time"
+SPEED = "speed_kph"
+
+
+def weight_of_new_edges(weight: str, length: np.ndarray) -> Dict[str, np.ndarray]:
+    """The weight column of edges an edit adds: their length, unless the weight is a speed or a time.
+
+    A length in metres is not a time in seconds, so those stay missing.
+    """
+    return {} if weight in ("length", TRAVEL_TIME, SPEED) else {weight: length}
 
 
 def normalize_attributes(

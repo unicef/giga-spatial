@@ -105,6 +105,15 @@ def test_the_result_is_contracted_and_adds_up_the_weight():
     assert whole.edges["surface"].tolist() == ["paved", "gravel"]
 
 
+@pytest.mark.parametrize("weight", ["length", "travel_time"])
+def test_the_contracted_result_adds_up_travel_time(weight):
+    net = network([("o", "m", 1000.0), ("m", "t", 1000.0)], speed_kph=[60.0, 30.0], travel_time=[60.0, 120.0])
+    sub, pairs = net.nearest_targets_subnetwork(["o"], ["t"], weight=weight, return_pairs=True)
+    assert sub.edges[["length", "travel_time"]].values.tolist() == [[2000.0, 180.0]]
+    assert sub.edges["speed_kph"].tolist() == pytest.approx([40.0])
+    assert pairs["distance"].tolist() == [{"length": 2000.0, "travel_time": 180.0}[weight]]
+
+
 @pytest.mark.parametrize("kind", ["component_link", "bridge"])
 def test_a_link_across_a_gap_stays_an_edge_of_its_kind(kind):
     net = network(

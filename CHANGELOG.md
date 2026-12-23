@@ -14,11 +14,17 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+-   `SpatialNetwork.simplify` now adds up an edge column named `travel_time` (seconds) without it being named in `sum_columns`; it used to take the length-weighted mean unless `travel_time` was the network's weight. A joined edge's `speed_kph` is now its length divided by its time, not the mean of the speeds. Without a `travel_time` column, the time comes from each part's length and speed. If a part has no time, the joined edge has no time or speed. `connecting_subnetwork`, `nearest_targets_subnetwork`, and connection plans contract their results the same way. The reasons are in ADR 0019.
+
+-   `SpatialNetwork.insert_points` shares a split road's `travel_time` between its pieces in proportion to length, whatever the network's weight is; each piece used to get the whole road's time unless `travel_time` was the weight. Edges added by `insert_points`, `connect_points`, and `connect_components` no longer get a `travel_time` or `speed_kph` equal to their length in metres when that column is the network's weight. They have neither, so routing by time raises until they are given a `travel_time`.
+
 -   `build_road_network(..., simplify=True)` cuts each OSM way where ways meet, end, or turn back before it builds the network, instead of building the raw network with every OSM node and simplifying that. On Rwanda's extract, `drive_service` takes 6.2 s instead of 15.3 s and `walk` 10.4 s instead of 27.0 s. The network is the same, including edge order and keys; lengths can differ in their last digits (at most 1.5e-11 m on Rwanda and Guyana), so stored networks are not rebuilt.
 
 -   `OSMRoadsHandler` no longer saves an extract's `-raw` network when it builds the `-simplified` one. The raw network is built and saved the first time a load needs it: a cropped load, one that combines several extracts, or `simplify=False`. That first load reads the extract again. A raw network that is already stored is still used to make the simplified one.
 
 ### Fixed
+
+-   `SpatialNetwork.shortest_paths(geometry=True)` gives `length` in meters for every weight. Before, `length` held the total of the weight, so `length` changes for routes found with a weight other than `length`. That total is now in a new `distance` column, between `length` and `nodes`. For routes found by `length`, the values stay the same and the two columns are equal.
 
 -   `SpatialNetwork.to_networkx()` now mirrors `metadata["build"]["simplified"]` to top-level `G.graph["simplified"]` when not already set, so `osmnx.simplify_graph` raises `GraphSimplificationError` on already-simplified exports instead of failing with `TypeError`.
 

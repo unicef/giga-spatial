@@ -134,7 +134,7 @@ def test_paths_have_the_networkx_length(kigali, graph, sample):
 def test_path_geometry(kigali, sample):
     origins, destinations = sample
     routes = kigali.shortest_paths(origins, destinations[:6], geometry=True)
-    assert list(routes.columns) == ["origin", "destination", "length", "nodes", "geometry"]
+    assert list(routes.columns) == ["origin", "destination", "length", "distance", "nodes", "geometry"]
     reached = routes[np.isfinite(routes["length"])]
     assert line_lengths(reached.geometry) == pytest.approx(reached["length"].to_numpy(), rel=1e-9)
     for route in reached.itertuples():
@@ -153,6 +153,44 @@ def test_path_edge_cases():
     assert reverse["nodes"].iloc[0] == [3, 2, 1]
     assert list(reverse.geometry.iloc[0].coords) == [(30.002, -1.95), (30.001, -1.95), (30.0, -1.95)]
     assert net.shortest_paths([1], [3, 4], pairwise=False) == [[1, 2, 3], [1, 2, 3, 4]]
+
+
+def timed_roads(weight="length"):
+    """One-way roads 1 -> 2 -> 3 and a quicker 3 -> 2, where the shorter of two parallel edges 1 -> 2 is the slower."""
+    nodes = pd.DataFrame({"x": [30.0, 30.001, 30.002, 30.003], "y": [-1.95] * 4}, index=[1, 2, 3, 4])
+    edges = pd.DataFrame(
+        {
+            "u": [1, 1, 2, 3],
+            "v": [2, 2, 3, 2],
+            "length": [100.0, 150.0, 200.0, 250.0],
+            "seconds": [30.0, 10.0, 20.0, 5.0],
+        }
+    )
+    return SpatialNetwork(nodes, edges, directed=True, weight=weight)
+
+
+@pytest.mark.parametrize("net, weight", [(timed_roads(), "seconds"), (timed_roads("seconds"), None)])
+def test_routes_by_another_weight_report_meters_and_the_weight_total(net, weight):
+    # 1 -> 3 takes the quicker 150 m edge; 4 is not connected.
+    pairs = [1, 3, 2, 1], [3, 1, 2, 4]
+    routes = net.shortest_paths(*pairs, weight=weight, geometry=True)
+    assert routes["length"].tolist() == [350.0, np.inf, 0.0, np.inf]
+    assert routes["distance"].tolist() == [30.0, np.inf, 0.0, np.inf]
+    assert net.shortest_path_lengths(*pairs, pairwise=True, weight=weight).tolist() == routes["distance"].tolist()
+
+    # Ignoring one-way roads, 2 to 3 is quicker along the 250 m edge 3 -> 2.
+    both_ways = net.shortest_paths(*pairs, weight=weight, geometry=True, directed=False)
+    assert both_ways["length"].tolist() == [400.0, 400.0, 0.0, np.inf]
+    assert both_ways["distance"].tolist() == [15.0, 15.0, 0.0, np.inf]
+
+
+def test_routes_by_length_have_equal_length_and_distance(kigali, sample):
+    origins, destinations = sample
+    routes = kigali.shortest_paths(origins, destinations, pairwise=False, geometry=True)
+    expected = kigali.shortest_path_lengths(origins, destinations).to_numpy().ravel()
+    assert np.isfinite(expected).any()
+    assert routes["length"].tolist() == expected.tolist()
+    assert routes["distance"].tolist() == expected.tolist()
 
 
 # ----- reachable, nearest, counts
@@ -267,6 +305,17 @@ def test_connect_components_joins_nearest_pairs():
     assert joined.connected_components().nunique() == 1
     close = clusters().connect_components(max_distance=2000)
     assert close.connected_components().nunique() == 2
+
+
+@pytest.mark.parametrize("weight", ["length", "travel_time", "cost"])
+def test_component_links_have_no_speed_or_time(weight):
+    net = clusters()
+    edges = net.edges.assign(speed_kph=40.0, travel_time=1.0, cost=2.0)
+    joined = SpatialNetwork(net.nodes, edges, directed=False, weight=weight).connect_components()
+    links = joined.edges[joined.edges["kind"] == "component_link"]
+    assert len(links) == 2 and links[["speed_kph", "travel_time"]].isna().all(axis=None)
+    if weight == "cost":
+        assert links["cost"].tolist() == links["length"].tolist()
 
 
 def test_connect_components_directed(kigali):

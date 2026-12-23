@@ -19,6 +19,7 @@ from gigaspatial.processing.geodesy import (
     unit_vectors,
 )
 from gigaspatial.processing.network._arrays import next_keys
+from gigaspatial.processing.network.attributes import SPEED, TRAVEL_TIME, weight_of_new_edges
 from gigaspatial.processing.network.editing import LOGGER, _concat_tables, _with_columns
 from gigaspatial.processing.network.points import check_connect, cross_set_links, points_table
 
@@ -90,7 +91,9 @@ class InsertionMixin:
             negative integer IDs, continuing below the lowest existing one.
             When the network's weight is not ``length``, new connection edges
             get that weight equal to their length, and road pieces get their
-            share of the road's weight.
+            share of the road's weight. Whatever the weight is, road pieces
+            get their share of the road's ``travel_time`` by length and keep
+            its ``speed_kph``, and new connection edges have neither.
 
         Raises:
             ValueError: If point IDs repeat or are already node IDs, or a
@@ -165,7 +168,8 @@ class InsertionMixin:
         Returns:
             The new network, or ``(network, skipped_points)``. When the
             network's weight is not ``length``, new edges get that weight equal
-            to their length.
+            to their length, except ``travel_time`` and ``speed_kph``, which
+            new edges never have.
 
         Raises:
             ValueError: If point IDs repeat or are already node IDs, a point
@@ -247,8 +251,7 @@ class InsertionMixin:
             connections = pd.concat(
                 [connections, connections.rename(columns={"u": "v", "v": "u"})[connections.columns]], ignore_index=True
             )
-        if self._weight != "length":
-            connections[self._weight] = connections["length"]
+        connections = connections.assign(**weight_of_new_edges(self._weight, connections["length"]))
         edges = _concat_tables([self._edges, connections], ignore_index=True)
         return type(self)(nodes, edges, directed=self._directed, weight=self._weight, metadata=self._metadata)
 
@@ -321,8 +324,7 @@ class InsertionMixin:
             connections = pd.concat(
                 [connections, connections.rename(columns={"u": "v", "v": "u"})[connections.columns]], ignore_index=True
             )
-        if self._weight != "length":
-            connections[self._weight] = connections["length"]
+        connections = connections.assign(**weight_of_new_edges(self._weight, connections["length"]))
         edges = _concat_tables([self._edges[~removed], pieces, connections], ignore_index=True)
         edges = self._fresh_keys(edges, int((~removed).sum()))
         return type(self)(nodes, edges, directed=self._directed, weight=self._weight, metadata=self._metadata)
@@ -433,8 +435,10 @@ class InsertionMixin:
             "kind": np.full(len(source), "split", dtype=object),
             "geometry": np.array([shapely.LineString(p) for p in lines], dtype=object),
         }
-        if self._weight != "length":
-            updates[self._weight] = self._edges[self._weight].to_numpy(dtype=np.float64)[source_rows] * fraction
+        for name in {self._weight, TRAVEL_TIME} - {"length", SPEED}:
+            if name in self._edges.columns:
+                values = self._edges[name].to_numpy(dtype=np.float64, na_value=np.nan)
+                updates[name] = values[source_rows] * fraction
         pieces = _with_columns(base, updates)
         pieces.index = pd.RangeIndex(len(pieces))
         return pieces
