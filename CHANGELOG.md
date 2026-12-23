@@ -28,6 +28,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   `PoiViewGenerator.map_zonal_stats` accepts polygon `GeoDataFrame` inputs with `map_radius_meters=None`. `predicate` now defaults to `None` and is resolved by `map_polygons`: bare points of interest read the polygon they sit on (`"at_point"`), and a call with `map_radius_meters` still defaults to `"intersects"`. Point `GeoDataFrame` inputs still require `map_radius_meters`.
+
 -   `SpatialNetwork.shortest_paths(geometry=True)` gives `length` in meters for every weight. Before, `length` held the total of the weight, so `length` changes for routes found with a weight other than `length`. That total is now in a new `distance` column, between `length` and `nodes`. For routes found by `length`, the values stay the same and the two columns are equal.
 
 -   `SpatialNetwork.to_networkx()` now mirrors `metadata["build"]["simplified"]` to top-level `G.graph["simplified"]` when not already set, so `osmnx.simplify_graph` raises `GraphSimplificationError` on already-simplified exports instead of failing with `TypeError`.

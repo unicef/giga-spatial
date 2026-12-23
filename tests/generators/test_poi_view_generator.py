@@ -45,6 +45,20 @@ def _make_polygon_data() -> gpd.GeoDataFrame:
     )
 
 
+def _make_covering_polygon_data() -> gpd.GeoDataFrame:
+    """Polygons for point sampling: poi_1 sits in the first, poi_2 in neither."""
+    return gpd.GeoDataFrame(
+        {
+            "tests": [10.0, 99.0],
+            "geometry": [
+                Polygon([(-0.01, -0.01), (0.01, -0.01), (0.01, 0.01), (-0.01, 0.01)]),
+                Polygon([(0.1, -0.01), (0.12, -0.01), (0.12, 0.01), (0.1, 0.01)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+
+
 def test_map_zonal_stats_point_data_with_value_column_and_custom_output(tmp_path):
     gen = _make_pois(tmp_path)
     result = gen.map_zonal_stats(
@@ -191,6 +205,82 @@ def test_map_zonal_stats_polygon_data_ignores_poi_attribute_collision(tmp_path):
     assert by_poi.loc["poi_1", "tests"] == pytest.approx(999.0)
     assert by_poi.loc["poi_1", "nearby_poly_tests"] == pytest.approx(30.0)
     assert pd.isna(by_poi.loc["poi_2", "nearby_poly_tests"])
+
+
+def test_map_zonal_stats_polygon_data_without_radius_samples_at_point(tmp_path):
+    gen = _make_pois(tmp_path)
+    result = gen.map_zonal_stats(
+        _make_covering_polygon_data(),
+        stat="mean",
+        output_column="poly_at_point",
+        value_column="tests",
+    )
+
+    by_poi = result.set_index("poi_id")["poly_at_point"]
+    assert by_poi["poi_1"] == pytest.approx(10.0)
+    assert pd.isna(by_poi["poi_2"])
+
+
+def test_map_zonal_stats_polygon_data_without_radius_explicit_at_point(tmp_path):
+    default = _make_pois(tmp_path).map_zonal_stats(
+        _make_covering_polygon_data(),
+        stat="mean",
+        output_column="poly_at_point",
+        value_column="tests",
+    )
+    explicit = _make_pois(tmp_path).map_zonal_stats(
+        _make_covering_polygon_data(),
+        stat="mean",
+        predicate="at_point",
+        output_column="poly_at_point",
+        value_column="tests",
+    )
+
+    by_poi = explicit.set_index("poi_id")["poly_at_point"]
+    assert by_poi["poi_1"] == pytest.approx(10.0)
+    assert pd.isna(by_poi["poi_2"])
+    pd.testing.assert_frame_equal(default, explicit)
+
+
+def test_map_zonal_stats_polygon_data_invalid_predicates_raise(tmp_path):
+    gen = _make_pois(tmp_path)
+    polys = _make_covering_polygon_data()
+
+    with pytest.raises(ValueError, match="Unsupported predicate"):
+        gen.map_zonal_stats(
+            polys,
+            stat="mean",
+            predicate="touches",
+            value_column="tests",
+        )
+
+    for predicate in ("within", "fractional"):
+        with pytest.raises(ValueError, match="map_radius_meters must be provided"):
+            _make_pois(tmp_path).map_zonal_stats(
+                polys,
+                stat="mean",
+                predicate=predicate,
+                value_column="tests",
+            )
+
+    with pytest.raises(ValueError, match="cannot be used with map_radius_meters"):
+        gen.map_zonal_stats(
+            polys,
+            stat="mean",
+            predicate="at_point",
+            map_radius_meters=500,
+            value_column="tests",
+        )
+
+
+def test_map_zonal_stats_point_data_without_radius_raises(tmp_path):
+    gen = _make_pois(tmp_path)
+    with pytest.raises(ValueError, match="map_radius_meters must be provided"):
+        gen.map_zonal_stats(
+            _make_point_data(),
+            stat="sum",
+            value_column="tests",
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
