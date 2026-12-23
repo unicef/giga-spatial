@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from gigaspatial.config import config
+from gigaspatial.processing.network._country_limits import COUNTRY_LIMITS
 from gigaspatial.processing.network.editing import _with_columns
 
 LOGGER = config.get_logger("SpatialNetwork")
@@ -39,6 +40,10 @@ class SpeedsMixin:
         ``maxspeed`` is read as km/h unless it ends in ``mph`` or ``knots``.
         Values joined with ``;`` or ``|`` are averaged. Values without a speed,
         such as ``signals``, ``none``, or 0, count as missing.
+
+        Country-specific values such as ``DE:urban`` are read as the limit they
+        stand for (50 km/h), from a table copied from osmnx 2.2.0. Codes that
+        the table lacks, such as ``RW:urban``, count as missing.
 
         An edge with several road types, such as ``residential;service``, gets
         the mean of their speeds under rules 2 to 5. An edge without a road
@@ -290,7 +295,7 @@ def _read_speed(text: str) -> Optional[float]:
     """One speed in km/h, or None if it cannot be read or is 0."""
     match = _MAXSPEED.fullmatch(text)
     if match is None:
-        return None
+        return COUNTRY_LIMITS.get(text)
     number, unit = match.groups()
     speed = float(number.replace(",", ".")) * _UNITS[(unit or "km/h").lower()]
     return speed if 0 < speed < np.inf else None
