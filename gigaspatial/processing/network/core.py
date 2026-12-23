@@ -585,7 +585,10 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
 
         Missing values are left out of the attribute dictionaries, so straight
         edges have no ``geometry``, as in osmnx. ``G.graph`` holds the metadata
-        and ``crs``. The graph is built on every call and not cached.
+        and ``crs``; when ``metadata["build"]["simplified"]`` is a boolean and
+        no top-level ``simplified`` key is set, it is mirrored to
+        ``G.graph["simplified"]`` so osmnx recognises already-simplified
+        graphs. The graph is built on every call and not cached.
 
         Args:
             directed: ``True`` gives a ``MultiDiGraph``; from an undirected
@@ -602,6 +605,9 @@ class SpatialNetwork(EditingMixin, AlgorithmsMixin, ReductionMixin, InsertionMix
         G = nx.MultiDiGraph() if directed else nx.MultiGraph()
         G.graph.update(copy.deepcopy(self._metadata))
         G.graph["crs"] = WGS84
+        build = G.graph.get("build")
+        if "simplified" not in G.graph and isinstance(build, dict) and isinstance(build.get("simplified"), bool):
+            G.graph["simplified"] = build["simplified"]
 
         with _collector_paused():
             G.add_nodes_from(zip(self._nodes.index.tolist(), _records(self._nodes)))

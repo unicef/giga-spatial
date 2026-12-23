@@ -208,6 +208,68 @@ def test_undirected_to_directed_networkx_adds_reversed_edges():
     assert "geometry" not in G.edges[3, 2, 0]
 
 
+@pytest.mark.parametrize("simplified", [True, False])
+def test_to_networkx_mirrors_build_simplified_flag(simplified):
+    build = {"network_type": "drive", "simplified": simplified}
+    net = SpatialNetwork(small_nodes(), small_edges(), metadata={"build": build})
+    G = net.to_networkx()
+    assert G.graph["simplified"] is simplified
+    assert G.graph["build"] == build
+
+
+def test_to_networkx_simplified_flag_without_build_or_with_explicit_override():
+    synthetic = SpatialNetwork(small_nodes(), small_edges())
+    assert "simplified" not in synthetic.to_networkx().graph
+
+    origins, targets = origin_and_target_points()
+    bipartite = SpatialNetwork.from_point_sets(
+        origins, targets, origin_id="school", target_id="fibre"
+    )
+    assert "simplified" not in bipartite.to_networkx().graph
+
+    build_without_flag = SpatialNetwork(
+        small_nodes(), small_edges(), metadata={"build": {"network_type": "drive"}}
+    )
+    assert "simplified" not in build_without_flag.to_networkx().graph
+
+    explicit_false = SpatialNetwork(
+        small_nodes(),
+        small_edges(),
+        metadata={"simplified": False, "build": {"simplified": True}},
+    )
+    G_false = explicit_false.to_networkx()
+    assert G_false.graph["simplified"] is False
+    assert G_false.graph["build"]["simplified"] is True
+
+    explicit_true = SpatialNetwork(
+        small_nodes(), small_edges(), metadata={"simplified": True}
+    )
+    assert explicit_true.to_networkx().graph["simplified"] is True
+
+
+def test_to_networkx_osmnx_simplify_graph_regression():
+    ox = pytest.importorskip("osmnx")
+    nodes = small_nodes().iloc[:3]
+
+    simplified_edges = pd.DataFrame(
+        {"u": [1, 2], "v": [2, 3], "osmid": [[10, 11], [12, 13]]}
+    )
+    simplified_net = SpatialNetwork(
+        nodes, simplified_edges, metadata={"build": {"simplified": True}}
+    )
+    with pytest.raises(ox._errors.GraphSimplificationError):
+        ox.simplify_graph(simplified_net.to_networkx())
+
+    unsimplified_edges = pd.DataFrame({"u": [1, 2], "v": [2, 3], "osmid": [10, 11]})
+    unsimplified_net = SpatialNetwork(
+        nodes, unsimplified_edges, metadata={"build": {"simplified": False}}
+    )
+    simplified_graph = ox.simplify_graph(unsimplified_net.to_networkx())
+    assert simplified_graph.graph["simplified"] is True
+    assert set(simplified_graph.nodes) == {1, 3}
+    assert simplified_graph.number_of_edges() == 1
+
+
 # ----- from_points
 
 
