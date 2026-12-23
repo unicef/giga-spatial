@@ -1,0 +1,307 @@
+import logging
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from gigaspatial.processing.network import SpatialNetwork
+
+DATA = Path(__file__).resolve().parents[1] / "data" / "spatial_network"
+OSMNX = DATA / "kigali_osmnx_speeds.parquet"
+
+
+def road(lengths, **columns):
+    """A one-way road of consecutive edges, one per length, with the given edge columns."""
+    n = len(lengths)
+    nodes = pd.DataFrame({"x": 30.0 + 0.01 * np.arange(n + 1), "y": [-1.95] * (n + 1)}, index=range(n + 1))
+    edges = pd.DataFrame({"u": range(n), "v": range(1, n + 1), "length": lengths, **columns})
+    return SpatialNetwork(nodes, edges)
+
+
+@pytest.fixture
+def log(caplog):
+    """Messages of the network's logger, which does not propagate to the root logger."""
+    logger = logging.getLogger("SpatialNetwork")
+    logger.addHandler(caplog.handler)
+    yield caplog
+    logger.removeHandler(caplog.handler)
+
+
+def speeds(network):
+    return network.edges["speed_kph"].tolist()
+
+
+# ----- units
+
+
+def test_one_kilometre_at_60_kmh_takes_60_seconds():
+    timed = road([1000.0, 500.0], highway="primary", maxspeed=["60", "30"]).add_edge_speeds().add_edge_travel_times()
+    assert speeds(timed) == [60.0, 30.0]
+    assert timed.edges["travel_time"].tolist() == pytest.approx([60.0, 60.0])
+    assert timed.edges["speed_kph"].dtype == timed.edges["travel_time"].dtype == np.float64
+
+
+# ----- reading maxspeed
+
+
+def test_units_of_maxspeed():
+    in_kmh = {"50": 50, "50 km/h": 50, "50km/h": 50, "50 kmh": 50, "50 kph": 50, "50 KM/H": 50, " 50 ": 50}
+    others = {"7.5": 7.5, "7,5": 7.5, "30 mph": 48.2802, "30mph": 48.2802, "10 knots": 18.52}
+    expected = {**in_kmh, **others}
+    net = road([100.0] * len(expected), maxspeed=list(expected)).add_edge_speeds()
+    assert dict(zip(expected, speeds(net))) == pytest.approx(expected)
+
+
+def test_joined_maxspeed_values_are_averaged_each_with_its_own_unit():
+    tags = ["50;60", "50|60", "50|60;70", "30 mph;50", "50;30 mph", "50; 60", "40;signals", "none|80", "0;30"]
+    net = road([100.0] * len(tags), maxspeed=tags).add_edge_speeds()
+    expected = [55, 55, 60, 49.1401, 49.1401, 55, 40, 80, 30]
+    assert dict(zip(tags, speeds(net))) == pytest.approx(dict(zip(tags, expected)))
+
+
+def test_unreadable_maxspeed_counts_as_missing_and_is_logged(log):
+    tags = ["signals", "walk", "none", "variable", "0", "fast", "-30", "50 furlongs", "signals", None, "90"]
+    net = road([100.0] * len(tags), maxspeed=tags).add_edge_speeds(fallback=20)
+    assert speeds(net) == [20.0] * 10 + [90.0]
+    unread = [m for m in log.messages if "could not be read" in m]
+    assert len(unread) == 1 and unread[0].startswith("9 ")
+
+
+def test_no_message_about_unreadable_tags_when_all_are_read(log):
+    road([100.0, 100.0], maxspeed=["50", None]).add_edge_speeds(fallback=20)
+    assert not [m for m in log.messages if "could not be read" in m]
+
+
+# ----- filling in missing speeds
+
+
+def test_missing_speeds_follow_the_order_of_the_rules():
+    highway = ["primary", "primary", "primary", "secondary", "secondary", "track"]
+    maxspeed = ["80", "60", None, "50", None, None]
+    net = road([100.0] * 6, highway=highway, maxspeed=maxspeed)
+
+    assert speeds(net.add_edge_speeds()) == [80, 60, 70, 50, 50, 60]  # track: mean of 70 and 50
+    assert speeds(net.add_edge_speeds(fallback=10)) == [80, 60, 70, 50, 50, 10]
+    assert speeds(net.add_edge_speeds(hwy_speeds={"primary": 40})) == [80, 60, 40, 50, 50, 45]
+    given = net.add_edge_speeds(hwy_speeds={"primary": 40, "track": 5}, fallback=10)
+    assert speeds(given) == [80, 60, 40, 50, 50, 5]
+
+
+def test_road_types_the_network_lacks_are_ignored():
+    net = road([100.0] * 3, highway=["primary", "primary", "track"], maxspeed=["80", None, None])
+    assert speeds(net.add_edge_speeds(hwy_speeds={"motorway": 120})) == [80, 80, 80]
+
+
+def test_joined_road_type_gets_the_mean_of_its_types():
+    highway = ["residential", "service", "residential;service", "service;residential", "track;residential"]
+    net = road([100.0] * 5, highway=highway, maxspeed=["30", "10", None, None, None])
+    assert speeds(net.add_edge_speeds()) == [30, 10, 20, 20, 25]  # track: mean of 30 and 10
+    assert speeds(net.add_edge_speeds(fallback=6)) == [30, 10, 20, 20, 18]
+
+
+def test_both_directions_of_a_joined_road_get_the_same_speed():
+    simple = SpatialNetwork.load(DATA / "kigali_raw").simplify().add_edge_speeds()
+    edges = simple.edges.assign(metres=lambda e: e["length"].round(3))
+    joined = edges[edges["highway"].astype(object).str.contains(";")]
+    back = joined.merge(edges, left_on=["u", "v", "metres"], right_on=["v", "u", "metres"])
+    assert (back["highway_x"].astype(object) != back["highway_y"].astype(object)).any()
+    assert back["speed_kph_x"].to_numpy() == pytest.approx(back["speed_kph_y"].to_numpy())
+
+
+def test_tagged_edge_with_a_joined_type_counts_towards_each_type():
+    highway = ["residential", "residential;service", "residential", "service"]
+    net = road([100.0] * 4, highway=highway, maxspeed=["30", "50", None, None])
+    assert speeds(net.add_edge_speeds()) == [30, 50, 40, 50]
+
+
+def test_edges_without_a_road_type():
+    net = road([100.0] * 4, highway=["primary", "secondary", None, None], maxspeed=["80", "40", None, "15"])
+    assert speeds(net.add_edge_speeds()) == [80, 40, 60, 15]
+    assert speeds(net.add_edge_speeds(fallback=5)) == [80, 40, 5, 15]
+
+
+def test_network_without_osm_tags_gets_the_fallback():
+    assert speeds(road([100.0, 200.0]).add_edge_speeds(fallback=4.5)) == [4.5, 4.5]
+
+
+def test_list_attributes_from_an_osmnx_graph():
+    graph = road([100.0] * 3).to_networkx()
+    tags = [("residential", "30"), ("service", "10"), (["residential", "service"], ["50", "60"])]
+    for (_, _, data), (highway, maxspeed) in zip(graph.edges(data=True), tags):
+        data.update(highway=highway, maxspeed=maxspeed)
+    graph.add_edge(3, 0, length=100.0, highway=["residential", "service"])
+    net = SpatialNetwork.from_networkx(graph).add_edge_speeds()
+    # residential is the mean of 30 and 55, and service of 10 and 55
+    assert speeds(net) == pytest.approx([30, 10, 55, 37.5])
+
+
+# ----- against osmnx
+
+
+@pytest.mark.parametrize(
+    "run, arguments",
+    [("default", {}), ("given", {"hwy_speeds": {"residential": 30, "primary": 70}, "fallback": 25})],
+)
+def test_speeds_and_times_match_osmnx_where_tags_are_not_joined(kigali, run, arguments):
+    osmnx = pd.read_parquet(OSMNX)  # made by benchmarks/spatial_network/make_fixture.py speeds
+    joined = kigali.edges["highway"].astype(object).str.contains(";")
+    assert len(osmnx) == (~joined).sum() == 2795
+    timed = kigali.add_edge_speeds(**arguments).add_edge_travel_times()
+    both = osmnx.merge(timed.edges, on=["u", "v", "key"], validate="one_to_one")
+    assert len(both) == len(osmnx)
+    assert both["speed_kph"].to_numpy() == pytest.approx(both[f"speed_kph_{run}"].to_numpy(), rel=1e-12)
+    assert both["travel_time"].to_numpy() == pytest.approx(both[f"travel_time_{run}"].to_numpy(), rel=1e-12)
+
+
+# ----- errors
+
+
+def test_network_without_any_speed_raises_and_names_what_is_uncovered():
+    net = road([100.0] * 3, highway=["track", "service;path", None], maxspeed=["signals", None, None])
+    with pytest.raises(ValueError, match="hwy_speeds.*fallback") as error:
+        net.add_edge_speeds()
+    for name in ("track", "service", "path", "road"):
+        assert name in str(error.value)
+    with pytest.raises(ValueError, match="fallback"):
+        net.add_edge_speeds(hwy_speeds={"motorway": 120})
+
+
+@pytest.mark.parametrize("bad", [0, -5, np.nan, np.inf, None, "fast"])
+def test_speeds_given_must_be_positive_and_finite(bad):
+    net = road([100.0], highway="primary", maxspeed="50")
+    with pytest.raises(ValueError, match="'motorway'.*positive"):
+        net.add_edge_speeds(hwy_speeds={"motorway": bad})
+    if bad is not None:
+        with pytest.raises(ValueError, match="fallback.*positive"):
+            net.add_edge_speeds(fallback=bad)
+
+
+def test_travel_times_need_a_speed_on_every_edge():
+    net = road([100.0, 100.0])
+    with pytest.raises(ValueError, match="add_edge_speeds"):
+        net.add_edge_travel_times()
+    for bad in (np.nan, 0.0, -10.0):
+        with pytest.raises(ValueError, match="1 edges.*speed_kph"):
+            net.set_edge_attribute("speed_kph", [50.0, bad]).add_edge_travel_times()
+
+
+# ----- running again, and speeds set by hand
+
+
+def test_second_call_overwrites_the_first():
+    net = road([1000.0, 1000.0], highway="primary", maxspeed=["50", None])
+    first = net.add_edge_speeds(fallback=20, hwy_speeds={"primary": 100}).add_edge_travel_times()
+    again = first.add_edge_speeds().add_edge_travel_times()
+    pd.testing.assert_frame_equal(again.edges, net.add_edge_speeds().add_edge_travel_times().edges)
+    assert again.metadata == net.add_edge_speeds().metadata
+    assert speeds(again) == [50, 50]
+
+
+def test_speeds_set_by_hand_are_used_for_travel_times():
+    net = road([1000.0, 1000.0], highway="primary", maxspeed="50").add_edge_speeds()
+    timed = net.set_edge_attribute("speed_kph", {(1, 2, 0): 10.0}).add_edge_travel_times()
+    assert timed.edges["travel_time"].tolist() == pytest.approx([72.0, 360.0])
+
+
+# ----- provenance
+
+
+def test_metadata_records_the_arguments_and_the_edges_by_rule(log):
+    highway = ["primary", "primary", "secondary", "track", "primary;secondary", "secondary;track", None]
+    maxspeed = ["80", None, None, None, None, None, None]
+    net = road([100.0] * 7, highway=highway, maxspeed=maxspeed)
+
+    imputed = net.add_edge_speeds(hwy_speeds={"secondary": np.int64(40), "motorway": 120})
+    assert imputed.metadata["speeds"] == {
+        "arguments": {"hwy_speeds": {"secondary": 40.0, "motorway": 120.0}, "fallback": None},
+        # primary;secondary needed the mean of primary, and secondary;track the overall mean.
+        "counts": {"maxspeed": 1, "hwy_speeds": 1, "type_mean": 2, "fallback": 0, "overall_mean": 3},
+    }
+    assert "type_mean 2" in log.text and "overall_mean 3" in log.text
+
+    given = net.add_edge_speeds(fallback=20)
+    assert given.metadata["speeds"]["arguments"] == {"hwy_speeds": None, "fallback": 20.0}
+    counts = {"maxspeed": 1, "hwy_speeds": 0, "type_mean": 1, "fallback": 5, "overall_mean": 0}
+    assert given.metadata["speeds"]["counts"] == counts
+
+
+def test_metadata_keeps_other_entries_and_counts_every_edge(kigali):
+    metadata = kigali.add_edge_speeds(hwy_speeds={"service": 15}).metadata
+    assert metadata["source"] == kigali.metadata["source"]
+    assert sum(metadata["speeds"]["counts"].values()) == len(kigali.edges)
+    assert metadata["speeds"]["counts"]["maxspeed"] == kigali.edges["maxspeed"].notna().sum()
+
+
+# ----- the network around the new columns
+
+
+def test_original_network_and_default_weight_do_not_change(kigali):
+    edges, metadata = kigali.edges.copy(deep=True), kigali.metadata
+    timed = kigali.add_edge_speeds().add_edge_travel_times()
+    timed.shortest_path_lengths(timed.node_index[:2], weight="travel_time")
+    pd.testing.assert_frame_equal(kigali.edges, edges)
+    assert kigali.metadata == metadata
+    assert timed.weight == "length"
+    pd.testing.assert_frame_equal(timed.edges[edges.columns], edges)
+
+
+def test_columns_survive_saving_and_networkx(kigali, tmp_path):
+    timed = kigali.add_edge_speeds(hwy_speeds={"service": 15}).add_edge_travel_times()
+    timed.save(tmp_path / "timed")
+    for copy in (SpatialNetwork.load(tmp_path / "timed"), SpatialNetwork.from_networkx(timed.to_networkx())):
+        keys = ["u", "v", "key"]
+        columns = [*keys, "speed_kph", "travel_time"]
+        expected = timed.edges[columns].sort_values(keys, ignore_index=True)
+        pd.testing.assert_frame_equal(copy.edges[columns].sort_values(keys, ignore_index=True), expected)
+        assert copy.metadata["speeds"] == timed.metadata["speeds"]
+
+
+# ----- routing by time
+
+
+@pytest.fixture
+def two_ways_to_the_clinic():
+    """A slow 1 km track from home to clinic A, a 2 km road to it over a junction, and clinic B 1.5 km away.
+
+    The track takes 360 s, the road 120 s, and the road to clinic B 60 s.
+    """
+    nodes = pd.DataFrame({"x": [30.0, 30.005, 30.009, 29.99], "y": [-1.95, -1.945, -1.95, -1.95]})
+    nodes.index = ["home", "junction", "clinic A", "clinic B"]
+    edges = pd.DataFrame(
+        {
+            "u": ["home", "home", "junction", "home"],
+            "v": ["clinic A", "junction", "clinic A", "clinic B"],
+            "length": [1000.0, 1000.0, 1000.0, 1500.0],
+            "highway": ["track", "primary", "primary", "trunk"],
+        }
+    )
+    net = SpatialNetwork(nodes, edges, directed=False)
+    return net.add_edge_speeds(hwy_speeds={"track": 10, "primary": 60, "trunk": 90}).add_edge_travel_times()
+
+
+def test_every_routing_method_works_by_travel_time(two_ways_to_the_clinic):
+    net, by_time = two_ways_to_the_clinic, {"weight": "travel_time"}
+    clinics = ["clinic A", "clinic B"]
+
+    assert net.shortest_path_lengths(["home"], ["clinic A"], pairwise=True) == pytest.approx([1000.0])
+    assert net.shortest_path_lengths(["home"], ["clinic A"], pairwise=True, **by_time) == pytest.approx([120.0])
+    assert net.shortest_paths(["home"], ["clinic A"], **by_time) == [["home", "junction", "clinic A"]]
+
+    assert set(net.reachable(["home"], 90, **by_time)["node_id"]) == {"home", "junction", "clinic B"}
+
+    assert net.nearest_by_network(["home"], clinics)["target"].tolist() == ["clinic A"]
+    nearest = net.nearest_by_network(["home"], clinics, **by_time)
+    assert nearest["target"].tolist() == ["clinic B"]
+    assert nearest["distance"].tolist() == pytest.approx([60.0])
+
+    assert net.count_within(["home"], clinics, 90, **by_time).tolist() == [1]
+    assert net.count_within(["home"], clinics, 150, **by_time).tolist() == [2]
+
+    table = net.distance_table(["home"], clinics, max_distance=150, **by_time)
+    assert dict(zip(table["target"], table["distance"])) == pytest.approx({"clinic A": 120.0, "clinic B": 60.0})
+
+    part, pairs = net.nearest_targets_subnetwork(["home"], ["clinic A"], return_pairs=True, **by_time)
+    assert pairs["distance"].tolist() == pytest.approx([120.0])
+    assert part.edges["length"].tolist() == [2000.0]
+    assert part.edges["travel_time"].tolist() == pytest.approx([120.0])
