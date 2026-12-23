@@ -95,7 +95,7 @@ class SpeedsMixin:
                 ``hwy_speeds`` lacks a road type. The message lists the road
                 types and edge kinds without a speed.
 
-        Example:
+        Examples:
             >>> timed = roads.add_edge_speeds(fallback=30).add_edge_travel_times()
             >>> timed.metadata["speeds"]["counts"]
             >>> timed.reachable(schools, max_distance=900, weight="travel_time")  # within 15 minutes
@@ -170,7 +170,7 @@ class SpeedsMixin:
             ValueError: If the network has no ``speed_kph``, or it is missing
                 or not positive on some edge.
 
-        Example:
+        Examples:
             >>> timed = roads.add_edge_speeds(hwy_speeds={"residential": 30}).add_edge_travel_times()
             >>> timed.nearest_by_network(schools, clinics, weight="travel_time")  # distance in seconds
         """
