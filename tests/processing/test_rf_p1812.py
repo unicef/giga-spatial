@@ -1710,6 +1710,103 @@ class TestP1812UpstreamGoldenAndEdgeCases:
                 f"{hemisphere}: {key} mismatch"
             )
 
+    def test_low_tx_and_high_rx_height_gain_beyond_horizon(self):
+        # The TX stands on the fitted smooth surface (h'ts = 20 m) and the RX about 113 m
+        # above it (h'rs = 132.8 m), so the spherical-Earth height gain (Eq. 34) takes the
+        # B <= 2 form at the TX and the B > 2 form at the RX. ITU's delta-Bullington v13.2
+        # cases 6, 8 and 9 do this; none of the 63 SG3 or 6 golden cases do.
+        # Expected values generated from eeveetza/Py1812 at commit
+        # 6c9061dd022e93c84169059a016643926ce89964.
+        d = np.linspace(0.0, 120.0, 241)
+        h = (
+            100.0
+            + 40.0 * np.sin(np.pi * d / 120.0) ** 2
+            + 160.0 * np.exp(-(((d - 120.0) / 6.0) ** 2))
+        )
+
+        res, intermediates = p1812_mod._p1812_with_intermediates(
+            distances_km=d,
+            elevations_m=h,
+            tx_height_m=20.0,
+            rx_height_m=20.0,
+            frequency_mhz=600.0,
+            tx_lat=47.0,
+            tx_lon=7.0,
+            rx_lat=47.9,
+            rx_lon=7.9,
+            time_pct=50.0,
+            polarization="V",
+            dn=40.0,
+            n0=325.0,
+        )
+
+        assert res.path_type == "transhorizon"
+        expected = {
+            "Lb": 180.37101921743312,
+            "Ep": 14.552005790239775,
+            "Lbfs": 129.54665764940933,
+            "Lb0p": 129.54665764940933,
+            "Ld50": 57.121426365840904,
+            "Lbd": 186.66808401525023,
+            "Lbam": 186.66808401525023,
+            "dlt": 22.5,
+            "dlr": 52.5,
+            "theta_t": -1.65608650351609,
+            "theta_r": -5.76609262437891,
+            "hm": 17.846020910105167,
+        }
+        for key in _GOLDEN_INTERMEDIATE_KEYS:
+            assert intermediates[key] == pytest.approx(expected[key], abs=1e-6), key
+
+    def test_obstructed_path_with_rx_in_valley_and_line_of_sight_smooth_profile(self):
+        # The RX sits in a valley below the fitted smooth surface, so on this obstructed
+        # path only the RX smooth-surface height is clamped to the terrain (Eq. 91). The
+        # real profile is transhorizon while the smooth one is line of sight with non-zero
+        # loss. ITU's delta-Bullington v13.2 cases 1-5 and 11 have the first property and
+        # cases 4 and 15 the second; none of the 63 SG3 or 6 golden cases have either.
+        # Expected values generated from eeveetza/Py1812 at commit
+        # 6c9061dd022e93c84169059a016643926ce89964.
+        d = np.linspace(0.0, 40.0, 161)
+        h = (
+            300.0
+            + 50.0 * np.exp(-((d / 3.0) ** 2))
+            - 100.0 * np.exp(-(((d - 40.0) / 3.0) ** 2))
+        )
+
+        res, intermediates = p1812_mod._p1812_with_intermediates(
+            distances_km=d,
+            elevations_m=h,
+            tx_height_m=40.0,
+            rx_height_m=30.0,
+            frequency_mhz=300.0,
+            tx_lat=46.5,
+            tx_lon=7.5,
+            rx_lat=46.8,
+            rx_lon=7.78,
+            time_pct=10.0,
+            polarization="H",
+            dn=40.0,
+            n0=325.0,
+        )
+
+        assert res.path_type == "transhorizon"
+        expected = {
+            "Lb": 138.97635226619462,
+            "Ep": 49.92607282819864,
+            "Lbfs": 113.98369440751372,
+            "Lb0p": 112.21019366440578,
+            "Ld50": 28.11586397422388,
+            "Lbd": 138.9766585013983,
+            "Lbam": 138.9766585013983,
+            "dlt": 33.0,
+            "dlr": 4.25,
+            "theta_t": -4.670353689093406,
+            "theta_r": 13.058959633964873,
+            "hm": 79.62897067198054,
+        }
+        for key in _GOLDEN_INTERMEDIATE_KEYS:
+            assert intermediates[key] == pytest.approx(expected[key], abs=1e-6), key
+
 
 # ---------------------------------------------------------------------------
 # No-Bundled-ITU-Maps Repository and Packaging Compliance Guard

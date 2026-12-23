@@ -31,6 +31,30 @@ follows:
 
 No restricted ITU digital map products are bundled with GigaSpatial.
 
+Validation Fixture Provenance (checked 2026-12-23)
+--------------------------------------------------
+The 19 CSV files in tests/data/p1812_validation_profiles/ are byte-identical to
+tests/validation_profiles/ in eeveetza/Py1812 at commit
+6c9061dd022e93c84169059a016643926ce89964.
+
+They were also compared with the P.1812-8 validation examples, version 8.0,
+published by ITU-R Working Party 3M:
+https://www.itu.int/en/ITU-R/study-groups/rsg3/rwp3m/Software%20Products/P_1812_8.zip
+(SHA-256 dfe941f79c07e2fc485c43947fb9ca1a0c0903aa20573480f0268c20c7025a5f)
+
+- 15 of the 19 files are byte-identical.
+- rburg_rural_with_clutter.csv and rburg_urban_with_clutter_vertical.csv differ
+  only in trailing empty CSV cells.
+- b2iseac.csv and b2iseac_vertical.csv differ in trailing empty CSV cells, the
+  final newline, and the TX and RX coordinates, which the ITU copies give with
+  one or two fewer digits (at most 3.3e-9 degrees apart). This changes computed
+  loss and field strength by less than 2e-10 dB.
+
+Terrain, clutter, zones, link parameters, and reference values are the same in
+both sets for all 63 cases. The ITU archive is not redistributed here. This
+comparison does not imply endorsement of GigaSpatial by Ivica Stevanovic, OFCOM,
+or the ITU.
+
 Upstream License Notice (eeveetza/Py1812)
 -----------------------------------------
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
