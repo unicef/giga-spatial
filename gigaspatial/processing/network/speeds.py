@@ -7,13 +7,17 @@ import numpy as np
 import pandas as pd
 
 from gigaspatial.config import config
+from gigaspatial.processing.network.attributes import SPEED, TRAVEL_TIME
 from gigaspatial.processing.network.editing import _with_columns
 
 LOGGER = config.get_logger("SpatialNetwork")
 
-# Where an edge's speed can come from, in order of precedence.
-_RULES = ("maxspeed", "hwy_speeds", "type_mean", "fallback", "overall_mean")
+# Where an edge's speed can come from. The first five are in order of precedence for a road type;
+# the last is for connections without one.
+_RULES = ("maxspeed", "hwy_speeds", "type_mean", "fallback", "overall_mean", "connection_speed")
 _NO_RULE = -1
+# Edges that join points or separate parts to the network, which connection_speed applies to.
+_CONNECTION_KINDS = ("connection", "point_link", "component_link")
 
 # km/h per unit of maxspeed. The factor for mph is osmnx's, so that speeds agree with it.
 _UNITS = {"km/h": 1.0, "kmh": 1.0, "kph": 1.0, "mph": 1.60934, "knots": 1.852}
@@ -24,7 +28,11 @@ class SpeedsMixin:
     """Edge speeds and travel times of ``SpatialNetwork``."""
 
     def add_edge_speeds(
-        self, hwy_speeds: Optional[Dict[str, float]] = None, fallback: Optional[float] = None
+        self,
+        hwy_speeds: Optional[Dict[str, float]] = None,
+        fallback: Optional[float] = None,
+        use_maxspeed: bool = True,
+        connection_speed: Optional[float] = None,
     ) -> "SpatialNetwork":
         """Give every edge a speed in ``speed_kph`` (km/h), from its OSM tags or from speeds you choose.
 
@@ -44,11 +52,19 @@ class SpeedsMixin:
         the mean of their speeds under rules 2 to 5. An edge without a road
         type uses rules 1, 4, and 5.
 
+        For walking or cycling, ``use_maxspeed=False`` leaves out rules 1, 3,
+        and 5, so every speed is one you gave. On a network built for driving,
+        route with ``directed=False`` to walk against one-way streets.
+
+        ``connection_speed`` comes before all of these rules on edges of kind
+        ``connection``, ``point_link``, or ``component_link`` that have no road
+        type. Use it to walk from a school to the road and drive from there.
+
         ``metadata["speeds"]`` records how the speeds were chosen:
         ``"arguments"`` holds the arguments, and ``"counts"`` the number of
         edges under each rule: ``maxspeed``, ``hwy_speeds``, ``type_mean``,
-        ``fallback``, and ``overall_mean``. An edge with several road types
-        counts under the last rule that any of them needed.
+        ``fallback``, ``overall_mean``, and ``connection_speed``. An edge with
+        several road types counts under the last rule that any of them needed.
 
         Running it again replaces ``speed_kph`` but not ``travel_time``; run
         :meth:`add_edge_travel_times` again to update that.
@@ -58,32 +74,52 @@ class SpeedsMixin:
                 ``{"residential": 30}``. Types that the network does not have
                 are ignored.
             fallback: Speed in km/h for edges that rules 1 to 3 leave without one.
+            use_maxspeed: ``False`` ignores the ``maxspeed`` tags and the
+                averages taken from them.
+            connection_speed: Speed in km/h for connections without a road
+                type. Without it, they are treated like any other edge.
 
         Returns:
             A new network with the ``speed_kph`` column.
 
         Raises:
             ValueError: If a given speed is not a positive, finite number, or
-                an edge is left without a speed, as when the network has no
-                readable ``maxspeed`` and neither argument is given.
+                an edge is left without a speed. That happens when the network
+                has no readable ``maxspeed`` and you give no speeds, or, with
+                ``use_maxspeed=False``, when there is no ``fallback`` and
+                ``hwy_speeds`` lacks a road type. The message lists the road
+                types and edge kinds without a speed.
 
         Example:
             >>> timed = roads.add_edge_speeds(fallback=30).add_edge_travel_times()
             >>> timed.metadata["speeds"]["counts"]
             >>> timed.reachable(schools, max_distance=900, weight="travel_time")  # within 15 minutes
+
+            Everything within a 15-minute walk of each school, at 4.5 km/h:
+
+            >>> walk = roads.insert_points(schools, id_column="school_id")
+            >>> walk = walk.add_edge_speeds(fallback=4.5, use_maxspeed=False).add_edge_travel_times()
+            >>> walk.reachable(schools["school_id"], 900, weight="travel_time", directed=False)
         """
         if hwy_speeds is not None:
             hwy_speeds = {str(name): _checked_speed(f"hwy_speeds[{name!r}]", v) for name, v in hwy_speeds.items()}
         if fallback is not None:
             fallback = _checked_speed("fallback", fallback)
+        if connection_speed is not None:
+            connection_speed = _checked_speed("connection_speed", connection_speed)
         types = _RoadTypes(self._edges)
-        speeds = _Speeds(self._posted_speeds(), "maxspeed")
+        posted = self._posted_speeds() if use_maxspeed else np.full(len(self._edges), np.nan)
+        speeds = _Speeds(np.full(len(self._edges), np.nan))
+        if connection_speed is not None:
+            connections = self._edges["kind"].isin(_CONNECTION_KINDS).to_numpy() & ~types.typed
+            speeds.fill("connection_speed", np.where(connections, connection_speed, np.nan))
+        speeds.fill("maxspeed", posted)
 
         by_type = _Speeds(np.full(len(types.names), np.nan))
         by_type.fill("hwy_speeds", [(hwy_speeds or {}).get(name, np.nan) for name in types.names])
-        by_type.fill("type_mean", types.means(speeds.values))
+        by_type.fill("type_mean", types.means(posted))
         known = by_type.values[~np.isnan(by_type.values)]
-        overall_mean = known.mean() if len(known) else None
+        overall_mean = known.mean() if use_maxspeed and len(known) else None
         by_type.fill("fallback", fallback)
         by_type.fill("overall_mean", overall_mean)
 
@@ -95,15 +131,18 @@ class SpeedsMixin:
         counts = speeds.counts()
         by_rule = ", ".join(f"{rule} {n:,}" for rule, n in counts.items())
         LOGGER.info(f"Speeds of {len(self._edges):,} edges by rule: {by_rule}")
+        arguments = {
+            "hwy_speeds": hwy_speeds,
+            "fallback": fallback,
+            "use_maxspeed": bool(use_maxspeed),
+            "connection_speed": connection_speed,
+        }
         return type(self)._from_tables(
             self._nodes,
-            _with_columns(self._edges, {"speed_kph": speeds.values}),
+            _with_columns(self._edges, {SPEED: speeds.values}),
             directed=self._directed,
             weight=self._weight,
-            metadata={
-                **self._metadata,
-                "speeds": {"arguments": {"hwy_speeds": hwy_speeds, "fallback": fallback}, "counts": counts},
-            },
+            metadata={**self._metadata, "speeds": {"arguments": arguments, "counts": counts}},
             positions=self._edge_positions,
         )
 
@@ -130,32 +169,35 @@ class SpeedsMixin:
             >>> timed = roads.add_edge_speeds(hwy_speeds={"residential": 30}).add_edge_travel_times()
             >>> timed.nearest_by_network(schools, clinics, weight="travel_time")  # distance in seconds
         """
-        if "speed_kph" not in self._edges.columns:
-            raise ValueError("The network has no 'speed_kph' column; run add_edge_speeds() first")
-        speed = pd.to_numeric(self._edges["speed_kph"], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+        if SPEED not in self._edges.columns:
+            raise ValueError(f"The network has no {SPEED!r} column; run add_edge_speeds() first")
+        speed = pd.to_numeric(self._edges[SPEED], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
         unusable = int((~(speed > 0)).sum())
         if unusable:
             raise ValueError(
-                f"{unusable:,} edges have a 'speed_kph' that is missing or not positive; "
+                f"{unusable:,} edges have a {SPEED!r} that is missing or not positive; "
                 f"run add_edge_speeds(), or set it with set_edge_attribute()"
             )
         seconds = self._edges["length"].to_numpy(dtype=np.float64) / 1000 / speed * 3600
-        return self._derive(self._nodes, _with_columns(self._edges, {"travel_time": seconds}), self._edge_positions)
+        return self._derive(self._nodes, _with_columns(self._edges, {TRAVEL_TIME: seconds}), self._edge_positions)
 
     def _check_all_have_speeds(self, speeds: "_Speeds", types: "_RoadTypes", by_type: "_Speeds") -> None:
         missing = np.isnan(speeds.values)
         if not missing.any():
             return
-        without = []
+        without, options = [], ["fallback"]
         names = sorted(name for name, speed in zip(types.names, by_type.values) if np.isnan(speed))
         if names:
             without.append(f"road types {', '.join(names)}")
-        kinds = self._edges["kind"][missing & ~types.typed].unique()
-        if len(kinds):
-            without.append(f"edges without a road type, of kind {', '.join(sorted(map(str, kinds)))}")
+            options.insert(0, "hwy_speeds")
+        kinds = sorted(map(str, self._edges["kind"][missing & ~types.typed].unique()))
+        if kinds:
+            without.append(f"edges without a road type, of kind {', '.join(kinds)}")
+        if not set(kinds).isdisjoint(_CONNECTION_KINDS):
+            options.append("connection_speed")
         raise ValueError(
             f"{int(missing.sum()):,} edges have no speed: {'; '.join(without)}. "
-            f"Pass hwy_speeds or fallback to give them one"
+            f"Pass {' or '.join(options)} to give them one"
         )
 
     def _posted_speeds(self) -> np.ndarray:
