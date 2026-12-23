@@ -6,12 +6,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from gigaspatial.config import config
 from gigaspatial.processing.network._country_limits import COUNTRY_LIMITS
 from gigaspatial.processing.network._edge_columns import SPEED, TRAVEL_TIME, travel_seconds
-from gigaspatial.processing.network.editing import _with_columns
-
-LOGGER = config.get_logger("SpatialNetwork")
+from gigaspatial.processing.network.editing import LOGGER, _with_columns
 
 # Where an edge's speed can come from. The first five are in order of precedence for a road type;
 # the last is for connections without one.
@@ -142,13 +139,11 @@ class SpeedsMixin:
             "use_maxspeed": bool(use_maxspeed),
             "connection_speed": connection_speed,
         }
-        return type(self)._from_tables(
+        return self._derive(
             self._nodes,
             _with_columns(self._edges, {SPEED: speeds.values}),
-            directed=self._directed,
-            weight=self._weight,
+            self._edge_positions,
             metadata={**self._metadata, "speeds": {"arguments": arguments, "counts": counts}},
-            positions=self._edge_positions,
         )
 
     def add_edge_travel_times(self) -> "SpatialNetwork":
@@ -250,35 +245,35 @@ class _RoadTypes:
         parts = [_split_types(value) if in_use else [] for value, in_use in zip(values, used)]
         self.names = list(dict.fromkeys(name for names in parts for name in names))
         position = {name: i for i, name in enumerate(self.names)}
-        self._size = len(values)
-        self._count = np.array([len(names) for names in parts], dtype=np.int64)
-        # One entry for each road type of each distinct highway value.
-        self._value = np.repeat(np.arange(self._size), self._count)
-        self._type = np.array([position[name] for names in parts for name in names], dtype=np.int64)
+        self._n_values = len(values)
+        self._types_per_value = np.array([len(names) for names in parts], dtype=np.int64)
+        # One entry for each road type of each distinct highway value: which value, and which type.
+        self._entry_value = np.repeat(np.arange(self._n_values), self._types_per_value)
+        self._entry_type = np.array([position[name] for names in parts for name in names], dtype=np.int64)
 
     @property
     def typed(self) -> np.ndarray:
         """Whether each edge has a road type."""
-        return np.append(self._count > 0, False)[self._codes]
+        return np.append(self._types_per_value > 0, False)[self._codes]
 
     def means(self, speeds: np.ndarray) -> np.ndarray:
         """The mean speed of the edges of each type, NaN where none has a speed."""
         present = (self._codes >= 0) & ~np.isnan(speeds)
         codes = self._codes[present]
-        totals = np.bincount(codes, weights=speeds[present], minlength=self._size)
-        counts = np.bincount(codes, minlength=self._size)
+        totals = np.bincount(codes, weights=speeds[present], minlength=self._n_values)
+        counts = np.bincount(codes, minlength=self._n_values)
         n = len(self.names)
         return _ratio(
-            np.bincount(self._type, weights=totals[self._value], minlength=n),
-            np.bincount(self._type, weights=counts[self._value], minlength=n),
+            np.bincount(self._entry_type, weights=totals[self._entry_value], minlength=n),
+            np.bincount(self._entry_type, weights=counts[self._entry_value], minlength=n),
         )
 
     def edge_speeds(self, by_type: _Speeds) -> _Speeds:
         """Each edge's mean over its types, under the last rule any of them needed."""
-        totals = np.bincount(self._value, weights=by_type.values[self._type], minlength=self._size)
-        rules = np.full(self._size + 1, _NO_RULE, dtype=np.int8)
-        np.maximum.at(rules, self._value, by_type.rules[self._type])
-        speeds = _Speeds(_take(_ratio(totals, self._count), self._codes))
+        totals = np.bincount(self._entry_value, weights=by_type.values[self._entry_type], minlength=self._n_values)
+        rules = np.full(self._n_values + 1, _NO_RULE, dtype=np.int8)
+        np.maximum.at(rules, self._entry_value, by_type.rules[self._entry_type])
+        speeds = _Speeds(_take(_ratio(totals, self._types_per_value), self._codes))
         speeds.rules = rules[self._codes]
         return speeds
 

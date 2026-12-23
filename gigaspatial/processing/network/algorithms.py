@@ -97,14 +97,13 @@ class AlgorithmsMixin:
         return cache[key]
 
     def _edge_weights(self, weight: str) -> np.ndarray:
-        run_both = "run add_edge_speeds() and then add_edge_travel_times()"
+        run_both = "run add_edge_speeds() and then add_edge_travel_times()" if weight == TRAVEL_TIME else None
         if weight not in self._edges.columns:
-            hint = f"; {run_both}" if weight == TRAVEL_TIME else ""
-            raise ValueError(f"The weight column {weight!r} is not an edge column{hint}")
+            raise ValueError(f"The weight column {weight!r} is not an edge column" + (f"; {run_both}" if run_both else ""))
         values = pd.to_numeric(self._edges[weight], errors="coerce").to_numpy(dtype=np.float64)
         missing = np.isnan(values)
         if missing.any():
-            hint = run_both if weight == TRAVEL_TIME else "set it before using it as a weight"
+            hint = run_both or "set it before using it as a weight"
             raise ValueError(f"{int(missing.sum())} edges have no {weight!r}; {hint}")
         if (values < 0).any():
             raise ValueError(f"Weights must not be negative; {int((values < 0).sum())} edges have a negative {weight!r}")
