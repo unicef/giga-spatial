@@ -2,7 +2,7 @@
 
 ## What things cost
 
-The costs below are for Rwanda's simplified road network (125,058 nodes, 332,535 edges) on one laptop, from the library's benchmarks. They show how costs compare and grow; your machine will differ.
+The costs below are for Rwanda's simplified road network (125,058 nodes, 332,535 edges) on one laptop, from the library's benchmarks. They show how costs compare and grow; your machine will differ. For timings beside OSMnx's, measured on another machine, see [Comparison with OSMnx](osmnx.md#benchmarks).
 
 **Paid once per network.** These are built on first use and cached, so the second call is free. Since a network never changes, a cache never goes stale; but every edit makes a new network with empty caches.
 

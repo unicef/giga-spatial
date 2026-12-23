@@ -93,6 +93,7 @@ nav:
           - Algorithms: concepts/spatial-networks/algorithms.md
           - Storage and interoperability: concepts/spatial-networks/storage.md
           - Worked use cases: concepts/spatial-networks/use-cases.md
+          - Comparison with OSMnx: concepts/spatial-networks/osmnx.md
           - Performance and pitfalls: concepts/spatial-networks/performance.md
       - Terrain and RF:
           - concepts/terrain-and-rf/index.md

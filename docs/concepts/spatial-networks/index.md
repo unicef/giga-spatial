@@ -31,7 +31,8 @@ A few principles run through every method:
 7. [Algorithms](algorithms.md): shortest paths, travel times, service areas, nearest facilities, counts within a distance, components, spanning trees.
 8. [Storage and interoperability](storage.md): saving, loading, and converting.
 9. [Worked use cases](use-cases.md): fibre planning and accessibility, end to end.
-10. [Performance and pitfalls](performance.md).
+10. [Comparison with OSMnx](osmnx.md): when to use each, and how to use them together.
+11. [Performance and pitfalls](performance.md).
 
 ## Use cases
 
@@ -47,6 +48,6 @@ Five applications come back throughout the note. Each method's section says whic
 
 ## The example
 
-Every snippet in the note runs on the same example: Rwanda's roads from OpenStreetMap, with 200 schools, 5 fibre nodes, and 10 clinics placed at random around Kigali with a fixed seed. The points are made up, so anyone can run the note without data access or credentials. Snippets build on each other, page after page, and every output shown was produced by running them in order (`docs/scripts/run_concept_examples.py` reruns them all).
+Every snippet in the note, except the one in [Comparison with OSMnx](osmnx.md), runs on the same example: Rwanda's roads from OpenStreetMap, with 200 schools, 5 fibre nodes, and 10 clinics placed at random around Kigali with a fixed seed. The points are made up, so anyone can run the note without data access or credentials. Snippets build on each other, page after page, and every output shown was produced by running them in order (`docs/scripts/run_concept_examples.py` reruns them all).
 
 The timings shown come from one laptop (an Apple M1 Pro), and are a guide to how costs compare rather than a promise.

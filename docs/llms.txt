@@ -36,6 +36,7 @@ Use `giga-spatial` in Python for humanitarian, development, connectivity, and cl
 - [Handlers](https://unicef.github.io/giga-spatial/latest/concepts/handlers/): file-based dataset acquisition, handlers vs. fetchers, data stores, caching, and request scoping
 - [View generators](https://unicef.github.io/giga-spatial/latest/concepts/view-generators/): POI and zonal views, the enrichment contract, low-level primitives, and built-in dataset mappers
 - [Spatial networks](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/): road networks, point insertion, shortest paths, and connection planning
+- [SpatialNetwork and OSMnx](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/osmnx/): when to use each, converting between them, and benchmarks
 
 ## Reference
 
