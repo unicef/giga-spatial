@@ -60,6 +60,23 @@ def test_joined_maxspeed_values_are_averaged_each_with_its_own_unit():
     assert dict(zip(tags, speeds(net))) == pytest.approx(dict(zip(tags, expected)))
 
 
+def test_country_specific_maxspeed_is_read_as_the_limit_it_stands_for(log):
+    expected = {"DE:urban": 50, "DE:urban;30": 40, "DE:urban|DE:rural": 65, "UK:nsl_single": 96.56, "BE-VLG:rural": 70}
+    net = road([100.0] * len(expected), maxspeed=list(expected)).add_edge_speeds()
+    assert dict(zip(expected, speeds(net))) == pytest.approx(expected)
+    assert net.metadata["speeds"]["counts"]["maxspeed"] == len(expected)
+    assert not [m for m in log.messages if "could not be read" in m]
+
+
+def test_country_codes_without_a_known_limit_count_as_missing_and_are_logged(log):
+    net = road([100.0] * 4, maxspeed=["RW:urban", "RW:urban", "DE:unknown", "DE:urban"]).add_edge_speeds(fallback=20)
+    assert speeds(net) == [20, 20, 20, 50]
+    counts = net.metadata["speeds"]["counts"]
+    assert (counts["maxspeed"], counts["fallback"]) == (1, 3)
+    unread = [m for m in log.messages if "could not be read" in m]
+    assert len(unread) == 1 and unread[0].startswith("3 ")
+
+
 def test_unreadable_maxspeed_counts_as_missing_and_is_logged(log):
     tags = ["signals", "walk", "none", "variable", "0", "fast", "-30", "50 furlongs", "signals", None, "90"]
     net = road([100.0] * len(tags), maxspeed=tags).add_edge_speeds(fallback=20)
