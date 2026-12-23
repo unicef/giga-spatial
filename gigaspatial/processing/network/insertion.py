@@ -19,7 +19,7 @@ from gigaspatial.processing.geodesy import (
     unit_vectors,
 )
 from gigaspatial.processing.network._arrays import next_keys
-from gigaspatial.processing.network.attributes import SPEED, TRAVEL_TIME, weight_of_new_edges
+from gigaspatial.processing.network._edge_columns import additive_columns, weight_of_new_edges
 from gigaspatial.processing.network.editing import LOGGER, _concat_tables, _with_columns
 from gigaspatial.processing.network.points import check_connect, cross_set_links, points_table
 
@@ -435,7 +435,7 @@ class InsertionMixin:
             "kind": np.full(len(source), "split", dtype=object),
             "geometry": np.array([shapely.LineString(p) for p in lines], dtype=object),
         }
-        for name in {self._weight, TRAVEL_TIME} - {"length", SPEED}:
+        for name in additive_columns(self._weight) - {"length"}:
             if name in self._edges.columns:
                 values = self._edges[name].to_numpy(dtype=np.float64, na_value=np.nan)
                 updates[name] = values[source_rows] * fraction

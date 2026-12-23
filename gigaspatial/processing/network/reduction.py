@@ -11,8 +11,15 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
 from gigaspatial.processing.network._arrays import as_positions, next_keys
+from gigaspatial.processing.network._edge_columns import (
+    SPEED,
+    TRAVEL_TIME,
+    additive_columns,
+    average_speed,
+    travel_seconds,
+)
 from gigaspatial.processing.network.algorithms import Graph, _dijkstra_blocks
-from gigaspatial.processing.network.attributes import _BOOLEAN_RULES, SPEED, TRAVEL_TIME, normalize_attributes
+from gigaspatial.processing.network.attributes import _BOOLEAN_RULES, normalize_attributes
 from gigaspatial.processing.network.editing import _concat_tables, _with_columns
 from gigaspatial.processing.network.planning import ConnectionPlanner, _forest_edges
 
@@ -110,7 +117,7 @@ class ReductionMixin:
         edges = normalize_attributes(edges, int_lists=int_lists, skip=("u", "v", "key", "length", "kind", "geometry"))
         if "geometry" not in edges.columns:
             edges = _with_columns(edges, {"geometry": np.full(m, None, dtype=object)})
-        summed = set(sum_columns) | {"length", TRAVEL_TIME, self._weight}
+        summed = set(sum_columns) | additive_columns(self._weight)
 
         chain_rows = hrow[chain_edges]
         ends = np.r_[starts[1:], len(chain_edges)] - 1
@@ -486,10 +493,10 @@ def _joined_speed(edges: pd.DataFrame, rows: np.ndarray, lengths: np.ndarray, st
         if TRAVEL_TIME in edges.columns:
             seconds = edges[TRAVEL_TIME].to_numpy(dtype=np.float64, na_value=np.nan)[rows]
         else:
-            seconds = lengths / speeds * 3.6
+            seconds = travel_seconds(lengths, speeds)
         length, time = np.add.reduceat(lengths, starts), np.add.reduceat(seconds, starts)
         mean = np.add.reduceat(speeds, starts) / np.diff(np.r_[starts, len(rows)])
-        return np.where(length > 0, length / time * 3.6, np.where(np.isnan(time), np.nan, mean))
+        return np.where(length > 0, average_speed(length, time), np.where(np.isnan(time), np.nan, mean))
 
 
 def _aggregate(

@@ -13,7 +13,7 @@ from scipy.sparse.csgraph import minimum_spanning_tree as _minimum_spanning_tree
 from scipy.spatial import cKDTree
 
 from gigaspatial.processing.geodesy import WGS84, chord_to_meters, haversine, unit_vectors
-from gigaspatial.processing.network.attributes import TRAVEL_TIME, weight_of_new_edges
+from gigaspatial.processing.network._edge_columns import TRAVEL_TIME, weight_of_new_edges
 from gigaspatial.processing.network.editing import _with_columns
 
 # Largest result matrix shortest_path_lengths builds before asking the caller to batch.

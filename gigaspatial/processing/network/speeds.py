@@ -8,7 +8,7 @@ import pandas as pd
 
 from gigaspatial.config import config
 from gigaspatial.processing.network._country_limits import COUNTRY_LIMITS
-from gigaspatial.processing.network.attributes import SPEED, TRAVEL_TIME
+from gigaspatial.processing.network._edge_columns import SPEED, TRAVEL_TIME, travel_seconds
 from gigaspatial.processing.network.editing import _with_columns
 
 LOGGER = config.get_logger("SpatialNetwork")
@@ -183,7 +183,7 @@ class SpeedsMixin:
                 f"{unusable:,} edges have a {SPEED!r} that is missing or not positive; "
                 f"run add_edge_speeds(), or set it with set_edge_attribute()"
             )
-        seconds = self._edges["length"].to_numpy(dtype=np.float64) / 1000 / speed * 3600
+        seconds = travel_seconds(self._edges["length"].to_numpy(dtype=np.float64), speed)
         return self._derive(self._nodes, _with_columns(self._edges, {TRAVEL_TIME: seconds}), self._edge_positions)
 
     def _check_all_have_speeds(self, speeds: "_Speeds", types: "_RoadTypes", by_type: "_Speeds") -> None:
