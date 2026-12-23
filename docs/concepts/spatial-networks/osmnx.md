@@ -6,7 +6,7 @@ The two work together. `OSMRoadsFetcher` downloads roads through OSMnx, `OSMRoad
 
 ## When to use SpatialNetwork
 
-- **Whole countries and regions.** `OSMRoadsHandler` builds a road network from a Geofabrik `.osm.pbf` extract, with no Overpass queries (see [Whole countries](../../user-guide/road-networks.md#whole-countries)).
+- **Whole countries and regions.** `OSMRoadsHandler` builds a road network from a Geofabrik `.osm.pbf` extract, with no Overpass queries (see [Whole countries](../../user-guide/road-networks.md#whole-countries)). OSMnx reads these files too, with `ox.graph.graph_from_pbf`; the [benchmarks](#benchmarks) compare the time and memory each needs.
 - **Networks you reload often.** `save` writes Parquet files that geopandas, DuckDB, and QGIS also read, and `load` can read only the columns you need (see [Storage and interoperability](storage.md)).
 - **Routing between many points.** One call gives the distances from many origins to many destinations, the nearest targets, or the counts within a distance (see [Algorithms](algorithms.md)).
 - **Your own points on the roads.** `insert_points` splits each point's nearest road at the closest place and joins the point to it (see [Inserting points](inserting-points.md)).
@@ -91,7 +91,7 @@ The networks are nearly the same size, but not identical:
 - **The shortest paths agree.** Both found the same 12,620,800 finite distances, with a mean of 113,189.55 m.
 - **The speeds ran on slightly different graphs.** OSMnx's Rwanda graph has 4 fewer edges, too few to matter for the time.
 
-**Setup.** GigaSpatial at commit `ebd0f70` against OSMnx 2.2.0, on Linux 6.12 with an 8-vCPU Intel Xeon and 15.6 GiB of RAM. Python 3.13.5, networkx 3.7, pandas 3.1.2, numpy 2.5.5, geopandas 1.2.1, shapely 2.2.0, scipy 1.18.1, pyarrow 27.0.0, and osmium 4.4.0. The Geofabrik extracts are Djibouti (6.71 MiB), Rwanda (66.25 MiB), and Senegal and Gambia (100.75 MiB), with `network_type="drive_service"`, `simplify=True`, and `retain_all=True` in OSMnx.
+**Setup.** GigaSpatial at commit `ebd0f70` against OSMnx 2.2.0, on Linux 6.12 with an 8-vCPU Intel Xeon and 15.6 GiB of RAM. Python 3.13.5, networkx 3.7, pandas 3.1.2, numpy 2.5.5, geopandas 1.2.1, shapely 2.2.0, scipy 1.18.1, pyarrow 27.0.0, and osmium 4.4.0. The Geofabrik extracts are Djibouti (6.71 MiB), Rwanda (66.25 MiB), and Senegal and Gambia (100.75 MiB). Both libraries read the same `.osm.pbf` files directly, with `network_type="drive_service"` and `simplify=True`. The OSMnx call was `ox.graph.graph_from_pbf(pbf, network_type="drive_service", simplify=True, retain_all=True)`.
 
 **Runs.** Every run used a fresh process. GigaSpatial's times are the median of 3 runs for builds, reloading, and routing, and the mean of 5 for speeds and travel times. OSMnx's are the median of 3 for the Djibouti build and a single run for everything else, so treat those as less certain.
 
