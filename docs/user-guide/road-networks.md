@@ -53,7 +53,7 @@ rwanda = handler.load_data("RWA")
 around_schools = handler.load_data(schools, buffer=2000)
 ```
 
-The first call downloads Rwanda's extract (65 MiB), builds its network (about 15 s), and saves both. Later calls read the saved network: the whole country in under a second, the area around a set of schools in about a second. The options are the fetcher's, plus those that choose the extract:
+The first call downloads Rwanda's extract (65 MiB), builds its network (about 7 s), and saves both. Later calls read the saved network: the whole country in under a second, the area around a set of schools in about a second. The options are the fetcher's, plus those that choose the extract:
 
 - `network_type`, `simplify`, `retain_all`, `truncate_by_edge`, `buffer`, and `area` work as in the fetcher. `tags={"highway": ["primary", "secondary"]}` replaces `network_type` with the allowed values of each OSM key.
 - A country uses its own extract, whole. `regions=True` uses its regional extracts instead, such as Brazil's five, which are smaller downloads. A country without an extract of its own, such as Singapore inside `malaysia-singapore-brunei`, is cut from the extract that holds it along its boundary.

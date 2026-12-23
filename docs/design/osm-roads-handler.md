@@ -17,7 +17,7 @@ This page is not in the docs site navigation. Why each part was built the way it
 
 - Overpass is a shared service. A country-scale fetch takes many queries (osmnx splits areas above 2,500 km²), can take hours, runs into fair-use limits (roughly 10,000 queries and 1 GB a day), and needs osmnx's networkx graph in memory: about 2.3 GB for unsimplified Rwanda. Every public Overpass server was unreachable on 26–27 October 2026.
 - An extract is a file kept in a data store and reused, which the glossary calls a handler. Users need both small areas (the fetcher) and whole countries or provinces (this handler).
-- The handler reads extracts with pyosmium and builds the node and edge tables directly, without osmnx or networkx. On Rwanda, the handler builds the simplified `drive_service` network in 15 s; the route through OSM XML and osmnx took 300 s.
+- The handler reads extracts with pyosmium and builds the node and edge tables directly, without osmnx or networkx. On Rwanda, the handler builds the simplified `drive_service` network in 6.2 s; the route through OSM XML and osmnx took 300 s.
 
 ## 2. Names, modules, and dependencies
 
@@ -83,16 +83,16 @@ osm/geofabrik/2026-10-27/south-america/brazil/nordeste.networks/drive_service-si
 The same network as osmnx for every `network_type`, tested against osmnx on the Kigali test extract: the same nodes, `street_count`, and node tags; the same `(u, v, key)` edges with the same lengths, way IDs, `oneway`, `reversed`, kept tags, and simplified geometries. The builder is `gigaspatial/handlers/osm/pbf.py` (`build_road_network`); `OSMRoadsReader.build_network` adds the extract's ID, date, and URL from its stored path.
 
 1. Read the file once, with pyosmium's node location index. pyosmium preselects ways by key in C++; Python applies the filter to each way, keeps its ID, node references, and kept tags, and has pyosmium write its line (every node, in order) as WKB. Nodes reach Python only when they carry a kept node tag.
-2. In numpy: drop consecutive repeated nodes, reverse ways that run against their node order, cut ways into edges, number parallel edges as networkx does, and compute lengths and `street_count`; build the `SpatialNetwork`; run `simplify` for the simplified variant.
+2. In numpy: drop consecutive repeated nodes, reverse ways that run against their node order, cut ways into edges, number parallel edges as networkx does, and compute lengths and `street_count`; build the `SpatialNetwork`. The simplified variant cuts ways only where they meet, end, or turn back, then runs `simplify` on that much smaller network. `simplify` compares a node's neighbours by ID, which cutting changes, so the builder first works out from the raw segments which nodes may be removed, `street_count`, and the largest part, and leaves rings without a junction and loop roads of two ways uncut. The result equals `simplify` on the raw network, edge order and keys included; only the last digits of lengths can differ.
 
 Two reads (ways, then their nodes) were measured against one (`benchmarks/osm_roads/read_strategies.py`, results in `benchmarks/osm_roads/results.md`). Reading the referenced nodes through an ID filter in Python takes 12.2 s in all and 2.4 GB; reading the ways again with the location index takes 7.5 s and 1.0 GB; one read with the index takes 7.3 s and 1.0 GB. The location index is what saves the time. One read is kept because it is simpler (the filter, tags, and line come from the same way) and reads the file once, not because it is faster.
 
 | Rwanda (68 MB extract) | Raw | Simplified |
 |---|---|---|
-| `drive_service` | 2.3 M nodes, 4.6 M edges, 8.9 s | 129 k nodes, 339 k edges, 15.4 s |
-| `walk` | 3.8 M nodes, 7.8 M edges, 15.0 s | 263 k nodes, 698 k edges, 27.3 s |
+| `drive_service` | 2.3 M nodes, 4.6 M edges, 8.3 s | 129 k nodes, 340 k edges, 6.2 s |
+| `walk` | 3.8 M nodes, 7.8 M edges, 13.3 s | 264 k nodes, 702 k edges, 10.4 s |
 
-`drive_service` peaks at 1.6 GB of memory (`benchmarks/osm_roads/build_rwanda.py`).
+Measured on the extract of 3 November 2026, which has slightly more roads than the one of 26 October used elsewhere on this page. A simplified `drive_service` build alone in a fresh process peaks at 1.5 GB of memory (`benchmarks/osm_roads/build_rwanda.py`).
 
 osmnx rules to reproduce exactly (osmnx 2.0.6):
 
@@ -119,7 +119,7 @@ These are the steps of osmnx's `graph_from_polygon` after its download (osmnx 2.
 **No crop** when the source is a country and every extract is its own file or one of its sub-region files (ADR 0007), accepting small leftovers across borders as ADR 0001 does. A single extract then uses its stored simplified network; several are combined raw and simplified. A country's boundary geometry as the source gives an exact crop. `crop_to_source=False` uses whole extracts for any source.
 
 - The decision needs the source and its units together, which the base's crop does not get, so `OSMRoadsReader.load` overrides the public entry (changing `crop_to_source`'s default to `True`, as the contract allows) and `units_match_country` stays `False`. `crop_to_geometry` clips a network; anything else goes to the base's version.
-- Network folders are named by variant: the network type, or `tags-` and a hash of the `tags` filter, then `-simplified` or `-raw`. Building reads the extract once for its raw network and simplifies that, saving both; a stored raw network is simplified without reading the extract again. A network saved by an older `BUILD_VERSION` of the builder is built again.
+- Network folders are named by variant: the network type, or `tags-` and a hash of the `tags` filter, then `-simplified` or `-raw`. Each is built and saved when a load first needs it: whole-extract simplified loads build only the simplified network, and cropped loads, combined extracts, and `simplify=False` build the raw one. A stored raw network is simplified without reading the extract again. A network saved by an older `BUILD_VERSION` of the builder is built again.
 - pyosmium cannot read Python file objects. With a remote data store, the reader copies the extract to a local temporary file, reads it, and deletes it; a `LocalDataStore` path is read in place. Built networks are saved back to the data store.
 - Path sources: a `.pbf` path loads that extract through its network folders, with the largest part unless `retain_all`; a network folder path loads that network as it is. The handler's availability check treats every path as a file, so a folder path source needs sub-task 6 (or `ensure_available=False`).
 - Metadata records the extract (or `extracts`, for several), the build, and the load: `cropped`, `area_bounds`, `retain_all`, `truncate_by_edge`.
@@ -128,7 +128,8 @@ These are the steps of osmnx's `graph_from_polygon` after its download (osmnx 2.
 |---|---|
 | Four school points, first load (builds the raw network) | 11.1 s |
 | Four school points; a 30 × 22 km box around Kigali | 1.4 s; 1.9 s |
-| The country, first load (simplifies the stored raw network) | 9.8 s |
+| The country, first load, with a stored raw network to simplify | 9.8 s |
+| The country, first load, with nothing stored (builds and saves the simplified network) | 7.3 s |
 | The country | 0.44 s |
 
 Parameters, matching the fetcher where they overlap: `network_type="drive_service"`, `tags=None`, `simplify=True`, `retain_all=False`, `truncate_by_edge=False`, `buffer=2000`, `area="hull"`, `regions=False`, `extracts=None`, `date=None`, `refresh=False`, `max_age_days=None`, `node_index=None`.
@@ -137,7 +138,7 @@ Parameters, matching the fetcher where they overlap: `network_type="drive_servic
 
 | Operation | Target |
 |---|---|
-| Build Rwanda's network from its extract | under 30 s (osmnx route: 300 s); `drive_service` 15.4 s |
+| Build Rwanda's network from its extract | under 30 s (osmnx route: 300 s); `drive_service` 6.2 s |
 | Nigeria (680 MiB) on a 16 GB machine | fits in memory with the default index |
 | Load a stored network | under 1 s for Rwanda (ADR 0005 load: 0.48 s); the country 0.44 s, a cropped area 1.4 to 1.9 s |
 | Extracts over 1 GiB | use the disk-backed index automatically |

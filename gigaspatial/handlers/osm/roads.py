@@ -602,21 +602,20 @@ class OSMRoadsReader(BaseHandlerReader):
         """
         The saved network of a stored extract for these options, built and saved first when missing.
 
-        Building reads the extract once for its raw network and simplifies
-        that, saving both. A network saved by an older build is built again.
+        Only the network asked for is built and saved. A simplified one is
+        built from the extract, or from the raw network when that is already
+        saved; the raw one is saved the first time a load needs it: a cropped
+        load, one that combines extracts, or ``simplify=False``. A network
+        saved by an older build is built again.
         """
         folder = self.network_folder(path, options, simplified)
         if self._is_current(folder):
             return SpatialNetwork.load(folder, data_store=self.data_store)
         raw_folder = self.network_folder(path, options, simplified=False)
-        if self._is_current(raw_folder):
-            raw = SpatialNetwork.load(raw_folder, data_store=self.data_store)
+        if simplified and self._is_current(raw_folder):
+            network = simplify_road_network(SpatialNetwork.load(raw_folder, data_store=self.data_store))
         else:
-            raw = self.build_network(path, dataclasses.replace(options, simplify=False))
-            raw.save(raw_folder, data_store=self.data_store)
-        if not simplified:
-            return raw
-        network = simplify_road_network(raw)
+            network = self.build_network(path, dataclasses.replace(options, simplify=simplified))
         network.save(folder, data_store=self.data_store)
         return network
 

@@ -321,7 +321,7 @@ Most of the cost of the first strategy is Python handling 3.8 million node objec
 
 I measured two reads first and expected one read to be faster. It is not, by much: the location index is what saves the time. I kept one read because it is simpler, with the filter, the tags, and the line coming from the same way, and because it reads the file once.
 
-The result on Rwanda's extract, current code:
+The result on Rwanda's extract, as first built in October 2026:
 
 | Network | Nodes | Edges | Time |
 |---|---|---|---|
@@ -331,6 +331,8 @@ The result on Rwanda's extract, current code:
 | `walk`, simplified | 262,964 | 698,444 | 24.4 s |
 
 That is 22 times faster than the osmnx route, and both network types are under my 30 s target. `walk` is the largest of osmnx's presets except `all`, which I did not time.
+
+Since December 2026 a simplified build cuts ways only where they meet, end, or turn back, instead of at every node, and simplifies that smaller network. On the extract of 3 November 2026, `drive_service` went from 15.3 s to 6.2 s (1.5 GB peak in a fresh process) and `walk` from 27.0 s to 10.4 s. The output is the same except for the last digits of some lengths, so `BUILD_VERSION` stayed at 2.
 
 **Consequences and limits.** The library now owns osmnx's rules, so a change in osmnx would not reach it automatically. Decision 18 describes the tests that guard them. When the builder's output changes, `BUILD_VERSION` in `pbf.py` must be raised so stored networks are built again. For example, updating `NETWORK_FILTERS` to match osmnx 2.0.6 (excluding `highway=rest_area` and `highway=services` across all six presets) raised `BUILD_VERSION` to 2 and the `roads` extra floor to `osmnx>=2.0.6`.
 
@@ -502,7 +504,7 @@ Differences from osmnx:
 
 Untested or unmeasured:
 
-- Memory for a large country. Rwanda's simplified `drive_service` build peaks at 2.5 GB; I have not built Nigeria (680 MiB) or larger extracts, so the 16 GB target for Nigeria is an estimate.
+- Memory for a large country. Rwanda's simplified `drive_service` build peaks at 1.5 GB; I have not built Nigeria (680 MiB) or larger extracts, so the 16 GB target for Nigeria is an estimate.
 - Remote data stores. Loading and building through Azure Blob Storage or another remote store is tested for correctness but not timed.
 - pyrosm and quackosm were compared by their requirements, not timed.
 - Every benchmark ran on one laptop with a fast SSD.
@@ -510,7 +512,7 @@ Untested or unmeasured:
 Open questions:
 
 - Whether the disk-backed node index should be the default for every extract size (decision 16).
-- `walk` is the slowest network type at 24 s for Rwanda, most of it in `simplify`. A larger country will take proportionally longer.
+- `walk` is the slowest network type I timed, at 10 s for Rwanda. A larger country will take proportionally longer.
 - How far the planner's plans are from the optimum at country scale: HiGHS solved Kigali-size instances exactly, but on Rwanda only the bound measures the gap (decision 24). SCIP-Jack would give exact optima there.
 - On dense random graphs, improved plans were up to 9% above the optimum (decision 22); key-vertex insertion is the next move to add if real data shows such gaps.
 - `SpatialNetwork.concat` keeps one edge per `(u, v, key)`. That is right for networks that share no ways, but OSM networks from overlapping areas should be combined like extracts are, and `concat` does not yet do that for networks from the fetcher.
