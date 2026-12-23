@@ -8,7 +8,7 @@ from gigaspatial import SpatialNetwork, OSMRoadsFetcher
 
 `to_pandana` and `backend="pandana"` need `pip install "giga-spatial[pandana]"`. Why the network is held as tables, and how a saved network is laid out, are in [ADR 0004](../adr/0004-columnar-spatial-network.md) and [ADR 0005](../adr/0005-spatial-network-storage.md).
 
-The methods below are in this order: building, saving, and converting; reading the tables; editing; inserting points; algorithms; and reducing.
+The methods below are in this order: building, saving, and converting; reading the tables; editing; inserting points; edge speeds and travel times; algorithms; and reducing.
 
 ::: gigaspatial.processing.network.core.SpatialNetwork
     options:
@@ -50,6 +50,8 @@ The methods below are in this order: building, saving, and converting; reading t
         - concat
         - insert_points
         - connect_points
+        - add_edge_speeds
+        - add_edge_travel_times
         - adjacency
         - shortest_path_lengths
         - shortest_paths

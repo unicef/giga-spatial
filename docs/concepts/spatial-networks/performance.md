@@ -31,6 +31,7 @@ So insert all your points in one call where you can, rather than in many calls o
 | `improve`, the same plan: one pass of local search; until it stops | about 6 s; about 25 s |
 | `lower_bound`, the same schools | 5 s |
 | `simplify` of the unsimplified network (4.5 million edges) | 7 s |
+| `add_edge_speeds`; `add_edge_travel_times` (on a later extract: 130,631 nodes, 342,244 edges) | 8 ms; 2 ms |
 | Build Rwanda from its extract, then load it from storage | about 14 s, then 0.4 s |
 
 **How costs grow.** Shortest path lengths grow with the number of origins, since each origin is one Dijkstra search over the whole network; destinations are almost free. Put the smaller set first, or swap origins and destinations on an undirected network. `nearest_by_network` with `k=1` and `count_within` do not grow with the number of origins in the same way, because they search from the targets. A plan by `steiner` costs about the same for 100 or 1,000 points, and one by `shortest_path` grows slowly with them: 4.4 s for 10,000 schools. `method="all_pairs"` grows with the square. `improve` and `lower_bound` take `time_limit=`.
@@ -47,7 +48,11 @@ So insert all your points in one call where you can, rather than in many calls o
 
 **Mixed node IDs.** Inserting points with text IDs into a road network with integer IDs gives a network with both. Everything works with that, including saving and `backend="pandana"`, except `to_pandana()`, which hands you pandana's network indexed by node ID and needs one kind. If you need pandana's own functions, give your points integer IDs (negative ones are taken by split nodes; use large positive numbers).
 
-**Totals on split and joined edges.** Only the weight column is shared between the pieces of a split road and added up when edges are joined. A total such as a cost per edge is copied to both pieces when a road is split. Keep a rate per metre beside it and compute totals after inserting points (see [Editing](editing.md#attributes-and-weights)).
+**Totals on split and joined edges.** Only `length`, `travel_time`, and the weight column are shared between the pieces of a split road and added up when edges are joined. A total such as a cost per edge is copied to both pieces when a road is split. Keep a rate per metre beside it and compute totals after inserting points (see [Editing](editing.md#attributes-and-weights)).
+
+**Seconds or metres.** `max_distance` and `distance` are in the units of the weight: metres by default, seconds with `weight="travel_time"`. The network's own weight stays `length` after you add travel times, so a call without `weight=` still measures metres.
+
+**Travel times after an edit.** Edges added by `insert_points`, `connect_points`, or `connect_components` have no travel time, and routing by time raises an error until you run `add_edge_speeds` and `add_edge_travel_times` again. Changing `speed_kph` does not update `travel_time` either, and that raises no error; run `add_edge_travel_times` again.
 
 **Do not change the tables in place.** `network.nodes`, `network.edges`, `network.nodes_gdf`, and `network.edges_gdf` share their underlying columns with the network or its cache. On pandas 2 without Copy-on-Write, assigning to a cell of them can change other networks or cached GeoDataFrames that share the column. Use `set_node_attribute`, `update_edges`, and the other editing methods.
 

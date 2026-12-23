@@ -28,7 +28,7 @@ A few principles run through every method:
 4. [Editing](editing.md): selecting, clipping, attributes, weights, combining networks.
 5. [Inserting points](inserting-points.md): joining schools and other points to the roads.
 6. [Reduction](reduction.md): simplifying a network, and keeping only the roads that connect a set of points.
-7. [Algorithms](algorithms.md): shortest paths, service areas, nearest facilities, counts within a distance, components, spanning trees.
+7. [Algorithms](algorithms.md): shortest paths, travel times, service areas, nearest facilities, counts within a distance, components, spanning trees.
 8. [Storage and interoperability](storage.md): saving, loading, and converting.
 9. [Worked use cases](use-cases.md): fibre planning and accessibility, end to end.
 10. [Performance and pitfalls](performance.md).

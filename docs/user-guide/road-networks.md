@@ -108,9 +108,101 @@ nearest = network.nearest_by_network(school_ids, ["fiber-1"], directed=False)
 routes = network.shortest_paths(school_ids, ["fiber-1"] * 3, geometry=True, directed=False)
 ```
 
-`lengths` is a table of meters, one row per school. `routes` is a GeoDataFrame with one line per route. A directed network follows one-way roads; `directed=False` ignores them, which suits a cable laid along a road. `reachable` lists every node within a distance, and `count_within` counts targets within a distance, such as clinics within 5 km by road.
+`lengths` is a table of meters, one row per school. `routes` is a GeoDataFrame with one line per route and its `length` in meters. A directed network follows one-way roads; `directed=False` ignores them, which suits a cable laid along a road. `reachable` lists every node within a distance, and `count_within` counts targets within a distance, such as clinics within 5 km by road.
 
 For very many origin-destination pairs, `backend="pandana"` is faster once its index is built (`pip install "giga-spatial[pandana]"`).
+
+## Travel times
+
+`add_edge_speeds` gives every edge a speed in km/h (`speed_kph`), and `add_edge_travel_times` works out the seconds each edge takes from its length and speed (`travel_time`). Pass `weight="travel_time"` to a routing method to route by time. Without it, routing still uses `length`.
+
+The times are free-flow: they leave out traffic, turns, and waiting at signals, so real trips usually take longer.
+
+Insert your points first. Edges added later have no speed or time, and routing by time raises an error until you run both methods again. Here, the schools and three made-up clinics join the roads:
+
+```python
+clinics = pd.DataFrame(
+    {
+        "clinic_id": ["clinic-1", "clinic-2", "clinic-3"],
+        "lat": [-1.9500, -1.9395, -1.9655],
+        "lon": [30.0640, 30.0560, 30.0830],
+    }
+)
+clinic_ids = clinics["clinic_id"].tolist()
+
+places = roads.insert_points(schools, id_column="giga_id", max_distance=1000)
+places = places.insert_points(clinics, id_column="clinic_id", max_distance=1000)
+```
+
+### Driving
+
+```python
+driving = places.add_edge_speeds(fallback=30, connection_speed=4.5).add_edge_travel_times()
+print(driving.nearest_by_network(school_ids, clinic_ids, weight="travel_time").round(0))
+```
+
+```text
+     origin    target  distance
+0  school-1  clinic-1     111.0
+1  school-2  clinic-1     134.0
+2  school-3  clinic-3     384.0
+```
+
+`distance` is in the units of the weight, so here it is in seconds.
+
+A road with a readable `maxspeed` tag gets that speed. Any other road gets the mean `maxspeed` of its road type (its `highway` tag), or `fallback` when no road of that type has one. To choose the speeds of untagged roads yourself, pass them by road type, such as `hwy_speeds={"residential": 25}`. `connection_speed` is for the link between each point and its road, walked here at 4.5 km/h.
+
+Many roads have no `maxspeed` tag, so check how many speeds were imputed before you rely on the times:
+
+```python
+print(driving.metadata["speeds"]["counts"])
+```
+
+```text
+{'maxspeed': 643, 'hwy_speeds': 0, 'type_mean': 3922, 'fallback': 104, 'overall_mean': 0, 'connection_speed': 12}
+```
+
+The counts are edges. Those under `maxspeed` have a posted limit; `type_mean` and `fallback` were filled in. [`add_edge_speeds`](../api/network.md#gigaspatial.processing.network.core.SpatialNetwork.add_edge_speeds) describes every rule.
+
+### Walking
+
+`use_maxspeed=False` ignores the tags, so `fallback` becomes the walking speed on every edge. `directed=False` lets people walk against one-way streets.
+
+```python
+walking = places.add_edge_speeds(fallback=4.5, use_maxspeed=False).add_edge_travel_times()
+print(walking.nearest_by_network(school_ids, clinic_ids, weight="travel_time", directed=False).round(0))
+```
+
+```text
+     origin    target  distance
+0  school-1  clinic-1     645.0
+1  school-2  clinic-1     767.0
+2  school-3  clinic-3    1987.0
+```
+
+These roads were fetched for driving, so footpaths are missing. Fetch with `network_type="walk"` to include them.
+
+### Within 15 minutes
+
+With `weight="travel_time"`, `max_distance` is in seconds too, so 15 minutes is 900. This counts the clinics within a 15-minute walk of each school, then lists every node within that walk:
+
+```python
+print(walking.count_within(school_ids, clinic_ids, max_distance=900, weight="travel_time", directed=False))
+nearby = walking.reachable(school_ids, max_distance=900, weight="travel_time", directed=False)
+print(nearby.head(3).round(0))
+```
+
+```text
+node_id
+school-1    1
+school-2    1
+school-3    0
+Name: count, dtype: int64
+     origin    node_id  distance
+0  school-1   school-1       0.0
+1  school-1         -1      35.0
+2  school-1  281375064      47.0
+```
 
 ## The roads that connect the schools
 

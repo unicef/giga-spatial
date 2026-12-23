@@ -21,7 +21,7 @@ This reverses the deferral of travel speeds in the [spatial networks design](../
 
 - `travel_time` is a reserved name for seconds. A user's own column with that name is now summed by `simplify()`, not averaged.
 - `simplify()` sets `speed_kph` on a joined edge to its length divided by its time, so the two columns agree. A length-weighted mean of speeds was up to 2.5 km/h off on the Kigali fixture.
-- Results can differ from osmnx for joined tags, joined road types, values in knots (osmnx 2.2.0 reads `"5 knots"` as 5 km/h), and a `maxspeed` of 0.
+- Results can differ from osmnx for joined tags, joined road types, values in knots (osmnx 2.2.0 reads `"5 knots"` as 5 km/h), a `maxspeed` of 0, and road types in `hwy_speeds` that the network does not have. osmnx counts those types in the overall mean; this library ignores them.
 - `travel_time` depends only on `length` and `speed_kph`. Slope-adjusted speeds can be added later by writing `speed_kph`. They will need a directed network, because an undirected one has a single row, and so a single speed, for both directions.
 - Travel times are free-flow and usually optimistic. On the Kigali fixture 87% of edges have no `maxspeed`, so `metadata["speeds"]` records how many speeds came from each rule.
 - The table of country-specific limits, such as `DE:urban`, is copied from osmnx, so `NOTICE` must carry its MIT licence and provenance in the pull request that adds the table.

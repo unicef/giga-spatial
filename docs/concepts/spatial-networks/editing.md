@@ -99,7 +99,9 @@ print(costed.edges[["highway", "length", "rate", "cost"]].head(4).round(1))
 
 Any algorithm can then minimise the new column with `weight="cost"`. Attribute edits keep a column's type when nothing is lost, and text stays categorical. `x`, `y`, `u`, `v`, and `key` cannot be set, because they define the network.
 
-**Rates and totals.** The function stores both a rate per metre and a total per edge, because they behave differently when edges are split or joined. A rate is like a speed limit: when [inserting points](inserting-points.md#lengths-are-kept) splits a road, both pieces keep it, and when [simplification](reduction.md) joins edges, their length-weighted mean is still the right rate, so `rate × length` gives a joined edge's total exactly. A total is added up when edges are joined only if it is the weight of the call or named in `simplify(sum_columns=...)`, and averaged otherwise; when a road is split, it is copied to both pieces, which counts it twice. So compute totals after inserting points, and keep a rate next to any total you will need to add up later.
+**Rates and totals.** The function stores both a rate per metre and a total per edge, because they behave differently when edges are split or joined. When [inserting points](inserting-points.md#lengths-are-kept) splits a road, both pieces keep its rate, and when [simplification](reduction.md) joins edges, their length-weighted mean is still the right rate, so `rate × length` gives a joined edge's total exactly. A total is added up when edges are joined only if it is the weight of the call or named in `simplify(sum_columns=...)`, and averaged otherwise; when a road is split, it is copied to both pieces, which counts it twice. So compute totals after inserting points, and keep a rate next to any total you will need to add up later.
+
+`travel_time` is a total that the library handles for you: it is added up when edges are joined and shared by length when a road is split, whatever the weight. `speed_kph` is not averaged like other rates. A joined edge's speed is its length divided by its time, because the mean of two speeds does not give the time to cover both parts (see [The data model](data-model.md#edge-speeds-and-travel-times)).
 
 ## Adding nodes and edges
 
@@ -120,7 +122,7 @@ A road already joins those two nodes, so the new edge gets key 1. When the weigh
 
 ## Directions
 
-`to_undirected` gives an undirected network with one edge per pair of nodes: the two directions of a two-way road, and any parallel edges, become the one with the smallest weight, which keeps its attributes and geometry.
+`to_undirected` gives an undirected network with one edge per pair of nodes: the two directions of a two-way road, and any parallel edges, become the one with the smallest weight, which keeps its attributes and geometry. On a network with travel times, `to_undirected(weight="travel_time")` keeps the fastest instead.
 
 ```python
 undirected = kigali_roads.to_undirected()

@@ -27,7 +27,8 @@ SpatialNetwork(nodes=23,722, edges=61,611, directed=True, weight='length') 0.36 
 
 | Attribute | Rule |
 |---|---|
-| `length`, the weight column, and columns in `sum_columns` | added up |
+| `length`, `travel_time`, the weight column, and columns in `sum_columns` | added up |
+| `speed_kph` | the joined edge's length divided by its time |
 | `geometry` | one line along the joined edges |
 | text, such as `highway` and `name` | joined with `;` where the parts differ, without repeats |
 | `osmid` and other lists | concatenated, without repeats |
@@ -52,6 +53,8 @@ Name: 17137, dtype: object
 ```
 
 Each direction of a two-way road is joined separately, so it stays two-way when both directions can be joined.
+
+**Speeds and travel times.** Simplifying keeps the total travel time. Once the edges have speeds, you can compute the times before or after simplifying: without a `travel_time` column, a joined edge's speed comes from the time each part takes. If a part has no time, the joined edge has no time and no speed.
 
 **How it works.** `simplify` never walks a chain of edges in Python. Each edge into a removable node is linked to the edge that continues it, which turns every chain into a linked list; pointer jumping ranks each edge's place in its chain in a logarithmic number of vectorised steps; and numpy's `reduceat` aggregates the attributes of every chain at once. On Rwanda's unsimplified network of 4.5 million edges this takes 7 s, against 148 s for osmnx, with the same nodes and edge lengths.
 
@@ -106,7 +109,7 @@ all pairs, 30 schools and the fibre nodes: 424.7 km, 748 edges, 0.84 s
 
 **`method="all_pairs"`.** The shortest path between every point and every other point or root, as Giga's earlier code computed it. It shows every route that might matter, but the number of paths grows with the square of the number of points, so keep it for small sets.
 
-In every case, the paths are collected from Dijkstra's predecessor arrays all at once, and the result is contracted with `simplify(keep=points and roots)`, so it keeps the points, the roots, and the branching nodes, with lengths added up and geometries joined. `weight="cost"` minimises another column, such as the cost of laying fibre (see [Worked use cases](use-cases.md)). A point that cannot be connected stays in the result as a node without edges.
+In every case, the paths are collected from Dijkstra's predecessor arrays all at once, and the result is contracted with `simplify(keep=points and roots)`, so it keeps the points, the roots, and the branching nodes, with lengths and travel times added up and geometries joined. `weight="cost"` minimises another column, such as the cost of laying fibre (see [Worked use cases](use-cases.md)). A point that cannot be connected stays in the result as a node without edges.
 
 ### Connection plans
 
@@ -189,11 +192,11 @@ roads, pairs = network.nearest_targets_subnetwork(
 
 **Why not a Steiner tree.** A tree shares roads to save total length, and can send a school to its clinic by a longer way, past `max_distance`. The union keeps every selected pair at its shortest distance, and can be longer in total. To connect points at the smallest shared cost, use `connecting_subnetwork` or `ConnectionPlanner`. The reasons are in [ADR 0018](../../adr/0018-nearest-targets-subnetwork.md).
 
-**Contracted by default.** As with `connecting_subnetwork`, roads are joined between the points and the places where paths branch, with lengths added up. Pass `simplify=False` to keep each road as it is in the network, with its own attributes.
+**Contracted by default.** As with `connecting_subnetwork`, roads are joined between the points and the places where paths branch, with lengths and travel times added up. Pass `simplify=False` to keep each road as it is in the network, with its own attributes.
 
 **One-way roads count,** unlike in `connecting_subnetwork`. Paths run from origin to target, so a two-way road that is only used one way is in the result in that direction only. Pass `directed=False` for cables and pipes, which gives an undirected result.
 
-**`max_distance` is in the units of the weight.** With `weight="cost"`, `max_distance=5000` is a cost of 5,000. Set it on large networks: each origin takes one search, which stops there.
+**`max_distance` is in the units of the weight.** With `weight="cost"`, `max_distance=5000` is a cost of 5,000; with `weight="travel_time"`, `max_distance=900` is 15 minutes. Set it on large networks: each origin takes one search, which stops there.
 
 **Gaps.** Only edges in the network are used. To cross gaps, run `connect_components(max_distance=...)` first; each link the paths use stays an edge of kind `component_link`.
 

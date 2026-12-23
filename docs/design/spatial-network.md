@@ -202,7 +202,7 @@ Also in `gigaspatial/processing/network/insertion.py`:
 - Candidate searches use a 3D unit-sphere `cKDTree` (reusing `_node_tree` when `nodes=None`), and lengths and `max_distance` thresholds are computed with haversine. Planar crossings with existing edges are not checked.
 - `nodes` optionally restricts candidate target nodes by node IDs, a boolean mask in node order, or a boolean Series indexed by node ID.
 - Points with no candidate node within `max_distance` are skipped, with a warning, and returned when `return_skipped=True`.
-- New edges get `kind="point_link"` when the target node has `kind == "point"`, and `kind="connection"` otherwise (such as `"road"` or `"split"`). In a directed network, edges are added in both directions; when `weight != "length"`, the weight column is set equal to `length`.
+- New edges get `kind="point_link"` when the target node has `kind == "point"`, and `kind="connection"` otherwise (such as `"road"` or `"split"`). In a directed network, edges are added in both directions; when `weight != "length"`, the weight column is set equal to `length`, except `travel_time` from v0.15.0.
 
 ### `simplify(keep=None, sum_columns=("length",))`
 
@@ -239,7 +239,7 @@ Every algorithm uses scipy by default. `backend="pandana"` is available where no
 | Method | Result |
 |---|---|
 | `shortest_path_lengths(origins, destinations=None, pairwise=False, weight=None, backend="scipy")` | a matrix DataFrame of origins by destinations, or a 1-D array when `pairwise=True`. Estimate the matrix size first and raise with advice to batch if it would exceed a limit. pandana is supported for the pairwise case. |
-| `shortest_paths(origins, destinations, pairwise=True, weight=None, geometry=False)` | lists of node IDs, or a GeoDataFrame with one LineString per route and its length when `geometry=True` |
+| `shortest_paths(origins, destinations, pairwise=True, weight=None, geometry=False)` | lists of node IDs, or a GeoDataFrame when `geometry=True`, with one LineString per route, its `length` in meters, and its `distance` in the weight's units |
 | `reachable(origins, max_distance, weight=None)` | a long table of origin, node ID, and distance, from `dijkstra(limit=...)` |
 | `nearest_by_network(origins, targets, k=1, max_distance=None)` | origin, target, and distance. `k=1` is one multi-source run from the targets (on the transposed matrix when directed). |
 | `count_within(origins, targets, max_distance)` | a Series of counts per origin, running from whichever side is smaller |
@@ -252,7 +252,7 @@ Deferred: isochrone polygons, centrality (available through `to_networkx()`), an
 
 ### Edge speeds and travel times
 
-Agreed on 23 December 2026 for v0.15.0, not implemented yet. The reasons and rejected alternatives are in [ADR 0019](../adr/0019-edge-speeds-and-travel-times.md).
+Agreed on 23 December 2026 and built for v0.15.0. The reasons and rejected alternatives are in [ADR 0019](../adr/0019-edge-speeds-and-travel-times.md).
 
 ```
 add_edge_speeds(hwy_speeds=None, fallback=None, use_maxspeed=True,
@@ -260,7 +260,7 @@ add_edge_speeds(hwy_speeds=None, fallback=None, use_maxspeed=True,
 add_edge_travel_times() -> SpatialNetwork
 ```
 
-Both return a new network, in a new mixin, `gigaspatial/processing/network/speeds.py`. osmnx is not imported.
+Both return a new network. They live in `gigaspatial/processing/network/speeds.py`, a mixin of `SpatialNetwork`, with the table of country-specific limits in `_country_limits.py`. osmnx is not imported.
 
 ```python
 timed = roads.add_edge_speeds(fallback=30).add_edge_travel_times()
@@ -288,7 +288,7 @@ An edge with a joined type, such as `residential;service`, gets the mean of the 
 
 **Walking and cycling.** `use_maxspeed=False` ignores the tags. `add_edge_speeds(fallback=4.5, use_maxspeed=False)` is a flat walking speed, and `hwy_speeds={"steps": 2}` with a `fallback` varies it by type. On a network built for driving, walk with `directed=False`.
 
-**Edges without a `highway` type.** `connection_speed` applies to edges of kind `connection`, `point_link`, and `component_link`. Without it, and for every other edge without a type, the speed is `fallback`, then the mean of step 5.
+**Edges without a `highway` type.** `connection_speed` applies to edges of kind `connection`, `point_link`, and `component_link`. Without it, and for every other edge without a type, the speed is `fallback`, then the mean of step 5. An edge without a type that has a readable `maxspeed` of its own uses it after `connection_speed` and before `fallback`.
 
 **Errors.** Both methods raise `ValueError`:
 
@@ -299,23 +299,22 @@ An edge with a joined type, such as `residential;service`, gets the mean of the 
 
 **After edits**, whichever column is the network's weight:
 
-- `simplify` adds `travel_time` up, and so do the methods that contract with it. A joined edge's `speed_kph` is its length divided by its time. Without a `travel_time` column, the time is worked out from each part's speed. A chain of zero length keeps the length-weighted mean of its speeds. If a part has no speed or time, the joined edge has none.
+- `simplify` adds `travel_time` up, and so do the methods that contract with it. A joined edge's `speed_kph` is its length divided by its time. Without a `travel_time` column, the time is worked out from each part's speed. A chain of zero length gets the mean of its parts' speeds. If a part has no speed or time, the joined edge has none.
 - `insert_points` shares `travel_time` between the pieces of a split road in proportion to length. The pieces keep `speed_kph`.
 - Edges added by `insert_points`, `connect_points`, and `connect_components` have no `speed_kph` or `travel_time`, even when `travel_time` is the network's weight. Routing by time then raises, and the message says to run both methods again. Insert points first where possible.
 - `to_undirected` keeps one row per pair of nodes, with that row's speed and time. Pass `weight="travel_time"` to keep the fastest.
 
-**Weight.** `network.weight` does not change. Every algorithm takes `weight="travel_time"`, and `max_distance` and the `distance` column are then in seconds. `shortest_paths(geometry=True)` returns `length` in meters for every weight, and a new `distance` column in the weight's units; until now, `length` held the total weight.
+**Weight.** `network.weight` does not change. Every algorithm takes `weight="travel_time"`, and `max_distance` and the `distance` column are then in seconds. `shortest_paths(geometry=True)` returns `length` in meters for every weight, and a new `distance` column in the weight's units; before v0.15.0, `length` held the total weight.
 
 **Provenance.** `metadata["speeds"]` holds the arguments and the number of edges by rule: `maxspeed`, `hwy_speeds`, `type_mean`, `fallback`, `overall_mean`, and `connection_speed`. An edge with a joined type counts under the last rule any of its types needed. The counts are logged too. They describe the last run of `add_edge_speeds`, not later edits.
 
 **Slope-adjusted speeds later.** `travel_time` depends only on `length` and `speed_kph`, so a later step can rewrite `speed_kph` from elevation. It will need a directed network, where uphill and downhill are separate rows. Elevation data and slope are out of scope for v0.15.0.
 
-**For the implementation pull request:**
+**Tests.** Speeds and times are compared with osmnx's on the Kigali fixture, for tags and road types that are not joined, from a stored result so that the tests do not need osmnx. `make_fixture.py speeds` makes that result. Other tests cover joined tags and types, both directions of joined roads, and total time before and after `simplify` and `insert_points`.
 
-- Tests compare speeds and times with osmnx's on the Kigali fixture, for tags and road types that are not joined, from a stored result so that the tests do not need osmnx. Separate tests cover each difference listed in ADR 0019, both directions of joined roads, and total time before and after `simplify` and `insert_points`.
-- Parse each distinct `maxspeed` value once, not once per edge, and report the time on simplified Rwanda.
-- `NOTICE` gets osmnx's MIT licence text and copyright line, the version the table was copied from, and the file that holds it.
-- Update the user guide, the API and concepts pages (`editing.md`, `reduction.md`, and `inserting-points.md` describe the old rules for totals), and the changelog. The changelog lists the changes to `simplify` and to `shortest_paths` separately.
+**Speed.** Each distinct `maxspeed` value is parsed once, not once per edge. On simplified Rwanda (130,631 nodes and 342,244 edges, from the extract of 22 December 2026), `add_edge_speeds` takes 8 ms and `add_edge_travel_times` 2 ms. The script is `benchmarks/spatial_network/speeds.py`.
+
+**Licence.** `NOTICE` has osmnx's MIT licence text and copyright line, the version the table was copied from, and the file that holds it.
 
 ## 7. Storage (ADR 0005)
 
