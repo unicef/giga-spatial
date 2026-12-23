@@ -13,6 +13,7 @@ from scipy.sparse.csgraph import minimum_spanning_tree as _minimum_spanning_tree
 from scipy.spatial import cKDTree
 
 from gigaspatial.processing.geodesy import WGS84, chord_to_meters, haversine, unit_vectors
+from gigaspatial.processing.network.attributes import weight_of_new_edges
 from gigaspatial.processing.network.editing import _with_columns
 
 # Largest result matrix shortest_path_lengths builds before asking the caller to batch.
@@ -523,7 +524,9 @@ class AlgorithmsMixin:
 
         The links form a minimum spanning tree over the components by
         great-circle distance, found with Borůvka's method. In a directed
-        network each link is added in both directions.
+        network each link is added in both directions. When the network's
+        weight is not ``length``, links get that weight equal to their length,
+        except ``travel_time`` and ``speed_kph``, which links never have.
 
         Args:
             max_distance: Meters. Parts farther apart than this stay apart.
@@ -546,7 +549,7 @@ class AlgorithmsMixin:
         y = self._nodes["y"].to_numpy()
         length = haversine(y[a], x[a], y[b], x[b])
         ids = self._nodes.index
-        new_weight = {} if self._weight == "length" else {self._weight: length}
+        new_weight = weight_of_new_edges(self._weight, length)
         return self.add_weighted_edges(ids.take(a), ids.take(b), length, kind="component_link", **new_weight)
 
 

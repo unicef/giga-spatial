@@ -269,6 +269,17 @@ def test_connect_components_joins_nearest_pairs():
     assert close.connected_components().nunique() == 2
 
 
+@pytest.mark.parametrize("weight", ["length", "travel_time", "cost"])
+def test_component_links_have_no_speed_or_time(weight):
+    net = clusters()
+    edges = net.edges.assign(speed_kph=40.0, travel_time=1.0, cost=2.0)
+    joined = SpatialNetwork(net.nodes, edges, directed=False, weight=weight).connect_components()
+    links = joined.edges[joined.edges["kind"] == "component_link"]
+    assert len(links) == 2 and links[["speed_kph", "travel_time"]].isna().all(axis=None)
+    if weight == "cost":
+        assert links["cost"].tolist() == links["length"].tolist()
+
+
 def test_connect_components_directed(kigali):
     joined = kigali.connect_components()
     assert joined.connected_components().nunique() == 1
