@@ -22,6 +22,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   `SpatialNetwork.shortest_paths(geometry=True)` gives `length` in meters for every weight. Before, `length` held the total of the weight, so `length` changes for routes found with a weight other than `length`. That total is now in a new `distance` column, between `length` and `nodes`. For routes found by `length`, the values stay the same and the two columns are equal.
+
 -   `SpatialNetwork.to_networkx()` now mirrors `metadata["build"]["simplified"]` to top-level `G.graph["simplified"]` when not already set, so `osmnx.simplify_graph` raises `GraphSimplificationError` on already-simplified exports instead of failing with `TypeError`.
 
 ## [v0.14.0] - 2026-12-21

@@ -256,8 +256,11 @@ class AlgorithmsMixin:
         Returns:
             A list of node ID lists, empty where there is no path. With
             ``geometry``, a GeoDataFrame with ``origin``, ``destination``,
-            ``length``, ``nodes``, and a LineString ``geometry`` (missing when
-            there is no path or the origin is the destination).
+            ``length``, ``distance``, ``nodes``, and a LineString ``geometry``
+            (missing when there is no path or the origin is the destination).
+            ``length`` is in meters, whichever weight chose the route.
+            ``distance`` is the total of the weight, in the weight's units.
+            Both are ``inf`` where there is no path.
         """
         origin = self._positions(origins)
         target = self._positions(destinations)
@@ -269,37 +272,43 @@ class AlgorithmsMixin:
         graph = self._graph(weight, directed)
         sources, inverse = np.unique(origin, return_inverse=True)
         paths: List[List[int]] = [[] for _ in origin]
-        lengths = np.full(len(origin), np.inf)
+        distances = np.full(len(origin), np.inf)
         for start, block, predecessors in _dijkstra_blocks(graph.matrix, sources, predecessors=True):
             for i in np.flatnonzero((inverse >= start) & (inverse < start + len(block))):
                 row = inverse[i] - start
-                lengths[i] = block[row, target[i]]
+                distances[i] = block[row, target[i]]
                 paths[i] = _walk(predecessors[row], sources[inverse[i]], target[i])
         ids = self._nodes.index
         node_paths = [list(ids.take(p)) for p in paths]
         if not geometry:
             return node_paths
-        lines = [self._path_line(graph, p) for p in paths]
+        edge_lengths = self._edges["length"].to_numpy(dtype=np.float64)
+        lengths = np.full(len(paths), np.inf)
+        lines: List[Optional[shapely.LineString]] = [None] * len(paths)
+        for i, path in enumerate(paths):
+            if len(path) == 1:
+                lengths[i] = 0.0
+            elif path:
+                rows = _path_rows(graph, path)
+                # Added in route order, as Dijkstra does, so length equals distance exactly when it is the weight.
+                lengths[i] = np.cumsum(edge_lengths[rows])[-1]
+                lines[i] = self._path_line(path, rows)
         return gpd.GeoDataFrame(
             {
                 "origin": ids.take(origin),
                 "destination": ids.take(target),
                 "length": lengths,
+                "distance": distances,
                 "nodes": node_paths,
             },
             geometry=lines,
             crs=WGS84,
         )
 
-    def _path_line(self, graph: Graph, path: List[int]) -> Optional[shapely.LineString]:
-        if len(path) < 2:
-            return None
-        a = np.asarray(path[:-1], dtype=np.int64)
-        b = np.asarray(path[1:], dtype=np.int64)
-        rows = graph.entry_rows[np.searchsorted(graph.entry_keys, a * graph.n + b)]
+    def _path_line(self, path: List[int], rows: np.ndarray) -> shapely.LineString:
         pu, _ = self._edge_positions
         pieces = []
-        for row, start in zip(rows, a):
+        for row, start in zip(rows, path):
             coords = shapely.get_coordinates(self._filled_geometries[row])
             if pu[row] != start:
                 coords = coords[::-1]
@@ -588,6 +597,12 @@ def _walk(predecessors: np.ndarray, source: int, target: int) -> List[int]:
         node = predecessors[node]
         path.append(int(node))
     return path[::-1]
+
+
+def _path_rows(graph: Graph, path: List[int]) -> np.ndarray:
+    """The edge row behind each step of a path, the one the search chose where edges are parallel."""
+    steps = np.asarray(path, dtype=np.int64)
+    return graph.entry_rows[np.searchsorted(graph.entry_keys, steps[:-1] * graph.n + steps[1:])]
 
 
 _OWN_TREE_SIZE = 2_000
