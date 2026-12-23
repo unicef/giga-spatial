@@ -152,6 +152,84 @@ def test_a_ring_keeps_one_node():
     assert ring.edges["u"].iloc[0] == ring.edges["v"].iloc[0]
 
 
+# ----- simplify, speeds and travel times
+
+
+WEIGHTS = ["length", "travel_time"]
+
+
+def timed_chain(lengths, weight="length", directed=True, **columns):
+    """A chain of roads a-b-c-... with the given lengths and hand-set columns."""
+    ids = list("abcdef"[: len(lengths) + 1])
+    edges = pd.DataFrame({"u": ids[:-1], "v": ids[1:], "length": lengths, **columns})
+    return SpatialNetwork(nodes_on_a_line(ids), edges, directed=directed, weight=weight)
+
+
+def only_edge(net):
+    assert len(net.edges) == 1
+    return net.edges.iloc[0]
+
+
+def with_speeds(net):
+    """Speeds of 30 and 50 km/h on alternate edges."""
+    return net.set_edge_attribute("speed_kph", np.where(np.arange(len(net.edges)) % 2, 50.0, 30.0))
+
+
+def with_times(net, weight="length"):
+    seconds = net.edges["length"] / 1000 / net.edges["speed_kph"] * 3600
+    return SpatialNetwork(net.nodes, net.edges.assign(travel_time=seconds), directed=net.directed, weight=weight)
+
+
+@pytest.mark.parametrize("directed", [True, False])
+@pytest.mark.parametrize("weight", WEIGHTS)
+def test_simplify_adds_up_travel_time(weight, directed):
+    # 1 km at 60 km/h and 1 km at 30 km/h: 2 km in 180 s is 40 km/h, not the mean of 45.
+    net = timed_chain([1000.0, 1000.0], weight, directed, speed_kph=[60.0, 30.0], travel_time=[60.0, 120.0])
+    edge = only_edge(net.simplify())
+    assert (edge["length"], edge["travel_time"]) == (2000.0, 180.0)
+    assert edge["speed_kph"] == pytest.approx(40.0)
+
+
+@pytest.mark.parametrize("weight", WEIGHTS)
+def test_simplify_keeps_kigalis_total_travel_time(raw, weight):
+    net = with_times(with_speeds(raw), weight)
+    simple = net.simplify()
+    assert len(simple.edges) < len(net.edges)
+    assert simple.edges["travel_time"].sum() == pytest.approx(net.edges["travel_time"].sum())
+    recomputed = with_times(simple, weight)
+    assert recomputed.edges["travel_time"].to_numpy() == pytest.approx(simple.edges["travel_time"].to_numpy())
+
+
+def test_simplifying_before_or_after_computing_times_gives_the_same_times(raw):
+    speeds = with_speeds(raw)
+    before = with_times(speeds.simplify())
+    after = with_times(speeds).simplify()
+    assert "travel_time" not in speeds.simplify().edges.columns
+    assert before.edges["travel_time"].to_numpy() == pytest.approx(after.edges["travel_time"].to_numpy())
+    assert before.edges["speed_kph"].to_numpy() == pytest.approx(after.edges["speed_kph"].to_numpy())
+
+
+def test_a_chain_of_zero_length_keeps_the_mean_of_its_speeds():
+    speeds = only_edge(timed_chain([0.0, 0.0], speed_kph=[30.0, 50.0]).simplify())
+    assert speeds["speed_kph"] == 40.0
+    timed = only_edge(timed_chain([0.0, 0.0], speed_kph=[30.0, 50.0], travel_time=[0.0, 0.0]).simplify())
+    assert (timed["speed_kph"], timed["travel_time"]) == (40.0, 0.0)
+
+
+@pytest.mark.parametrize("lengths", [[1000.0, 1000.0], [0.0, 1000.0], [0.0, 0.0]])
+@pytest.mark.parametrize("weight", WEIGHTS)
+def test_a_part_without_a_time_leaves_the_joined_edge_without_one(weight, lengths):
+    net = timed_chain(lengths, weight, speed_kph=[60.0, 30.0], travel_time=[np.nan, 120.0])
+    edge = only_edge(net.simplify())
+    assert np.isnan(edge["travel_time"]) and np.isnan(edge["speed_kph"])
+    assert edge["length"] == sum(lengths)
+
+
+@pytest.mark.parametrize("lengths", [[1000.0, 1000.0], [0.0, 1000.0], [0.0, 0.0]])
+def test_a_part_without_a_speed_leaves_the_joined_edge_without_one(lengths):
+    assert np.isnan(only_edge(timed_chain(lengths, speed_kph=[np.nan, 30.0]).simplify())["speed_kph"])
+
+
 # ----- connecting subnetwork
 
 
@@ -215,6 +293,14 @@ def test_connecting_subnetwork_edge_cases(kigali, connected, chosen):
     assert (len(single), len(single.edges)) == (1, 0)
     with pytest.raises(ValueError, match="method"):
         connected.connecting_subnetwork(terminals, method="kou")
+
+
+@pytest.mark.parametrize("weight", WEIGHTS)
+def test_connecting_subnetwork_adds_up_travel_time(weight):
+    net = timed_chain([1000.0, 1000.0], speed_kph=[60.0, 30.0], travel_time=[60.0, 120.0])
+    edge = only_edge(net.connecting_subnetwork(["a", "c"], weight=weight))
+    assert (edge["length"], edge["travel_time"]) == (2000.0, 180.0)
+    assert edge["speed_kph"] == pytest.approx(40.0)
 
 
 def test_connecting_subnetwork_with_a_line_geometry():

@@ -15,6 +15,9 @@ import pyarrow as pa
 _LIST_LIKE = (list, tuple, np.ndarray)
 _SCALARS = (str, bool, int, float, np.generic)
 _BOOLEAN_RULES = {"oneway": all, "reversed": any}
+# Edge columns with rules of their own in edits (ADR 0019): seconds, and km/h.
+TRAVEL_TIME = "travel_time"
+SPEED = "speed_kph"
 
 
 def normalize_attributes(

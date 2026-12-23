@@ -12,6 +12,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+-   `SpatialNetwork.simplify` now adds up an edge column named `travel_time` (seconds) without it being named in `sum_columns`; it used to take the length-weighted mean unless `travel_time` was the network's weight. A joined edge's `speed_kph` is now its length divided by its time, not the mean of the speeds. Without a `travel_time` column, the time comes from each part's length and speed. If a part has no time, the joined edge has no time or speed. `connecting_subnetwork`, `nearest_targets_subnetwork`, and connection plans contract their results the same way. The reasons are in ADR 0019.
+
 -   `build_road_network(..., simplify=True)` cuts each OSM way where ways meet, end, or turn back before it builds the network, instead of building the raw network with every OSM node and simplifying that. On Rwanda's extract, `drive_service` takes 6.2 s instead of 15.3 s and `walk` 10.4 s instead of 27.0 s. The network is the same, including edge order and keys; lengths can differ in their last digits (at most 1.5e-11 m on Rwanda and Guyana), so stored networks are not rebuilt.
 
 -   `OSMRoadsHandler` no longer saves an extract's `-raw` network when it builds the `-simplified` one. The raw network is built and saved the first time a load needs it: a cropped load, one that combines several extracts, or `simplify=False`. That first load reads the extract again. A raw network that is already stored is still used to make the simplified one.

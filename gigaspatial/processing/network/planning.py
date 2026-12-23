@@ -37,14 +37,15 @@ class ConnectionPlan:
     Attributes:
         network: The connecting subnetwork, undirected, contracted to the
             terminals, the roots, the ends of bridges, and the nodes where
-            paths branch, with lengths added up and geometries joined as
-            :meth:`SpatialNetwork.simplify` does. Unreachable terminals and
-            unused roots are kept without edges.
+            paths branch, with lengths and ``travel_time`` added up and
+            geometries joined as :meth:`SpatialNetwork.simplify` does.
+            Unreachable terminals and unused roots are kept without edges.
         edges: The chosen edges, uncontracted, one row per pair of nodes with
             the attributes of its cheapest edge and a geometry (a straight line
             where the network has none). Bridges have kind ``"bridge"``, their
             great-circle ``length``, and their weight in the weight column
-            unless the weight is ``length``.
+            unless the weight is ``length``. They have no ``speed_kph``, and a
+            ``travel_time`` only when it is the weight.
         terminals: One row per terminal, indexed by node ID: ``status``
             (``"connected"``, ``"root"`` for a terminal that is itself a root,
             or ``"unreachable"``); ``root``, the root its tree reaches nearest

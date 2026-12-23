@@ -321,6 +321,36 @@ def test_bridges_in_a_cost_weight(two_parts):
     assert plan.cost == pytest.approx(plan.edges["cost"].sum())
 
 
+@pytest.mark.parametrize("default", ["length", "travel_time"])
+def test_a_bridge_in_travel_time_weighs_bridge_cost_per_metre(two_parts, default):
+    edges = two_parts.edges.assign(speed_kph=36.0, travel_time=[0.1, 0.1, 1.0])
+    network = SpatialNetwork(two_parts.nodes, edges, directed=False, weight=default)
+    plan = ConnectionPlanner(network, ["A", "B"], roots=["R"], weight="travel_time", bridge_cost=0.5).plan()
+    bridge = plan.edges[plan.edges["kind"] == "bridge"].iloc[0]
+    assert bridge["travel_time"] == pytest.approx(0.5 * gap(two_parts, "A", "B"))
+    assert np.isnan(bridge["speed_kph"])
+    assert plan.cost == pytest.approx(0.1 + 0.5 * gap(two_parts, "A", "B"))
+
+
+@pytest.mark.parametrize("default", ["length", "travel_time"])
+def test_a_bridge_in_length_has_no_travel_time(two_parts, default):
+    edges = two_parts.edges.assign(travel_time=[0.1, 0.1, 1.0])
+    network = SpatialNetwork(two_parts.nodes, edges, directed=False, weight=default)
+    plan = ConnectionPlanner(network, ["A", "B"], roots=["R"], weight="length", bridge_cost=0.5).plan()
+    assert np.isnan(plan.edges.set_index("kind").loc["bridge", "travel_time"])
+
+
+@pytest.mark.parametrize("weight", ["length", "travel_time"])
+def test_a_plans_travel_time_adds_up(connected, chosen, weight):
+    terminals, roots = chosen
+    speeds = np.where(np.arange(len(connected.edges)) % 2, 50.0, 30.0)
+    seconds = connected.edges["length"].to_numpy() / 1000 / speeds * 3600
+    timed = connected.set_edge_attribute("speed_kph", speeds).set_edge_attribute("travel_time", seconds)
+    plan = ConnectionPlanner(timed, terminals, roots=roots, weight=weight).plan()
+    assert len(plan.network.edges) < len(plan.edges)
+    assert plan.network.edges["travel_time"].sum() == pytest.approx(plan.edges["travel_time"].sum())
+
+
 def test_bridge_options_are_checked(chain):
     with pytest.raises(ValueError, match="bridge_cost"):
         ConnectionPlanner(chain, ["A"], bridge_cost=-1)
