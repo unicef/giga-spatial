@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+-   Verified the 19 P.1812-8 SG3 validation fixtures against ITU-R WP 3M's v8.0 validation archive (recorded in `NOTICE` and `docs/concepts/terrain-and-rf/accuracy-and-pitfalls.md`), added two offline synthetic delta-Bullington regression tests covering three branch combinations from ITU's v13.2 examples, and added a Step 2a reconciliation note at the top of `benchmarks/rf_p1812/results.md`. ([#124](https://github.com/unicef/giga-spatial/issues/124))
+
 -   Added `SpatialNetwork.nearest_targets_subnetwork(origins, targets, k=1, max_distance=None, weight=None, directed=None, simplify=True, return_pairs=False)`, the union of one shortest path from each origin to each of its `k` nearest targets, so every selected pair keeps its network distance. `k=None` selects every target within `max_distance`, `return_pairs=True` also returns an `origin`, `target`, `distance` table, and one-way roads count unless `directed=False`. Existing methods and defaults are unchanged. The contract is in ADR 0018. ([#122](https://github.com/unicef/giga-spatial/pull/122))
 
 ### Fixed

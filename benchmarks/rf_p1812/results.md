@@ -1,5 +1,12 @@
 # ITU-R P.1812-8 Validation Spike Scorecard (Step 2a)
 
+> **Note added 2026-12-23.** The Step 2a text and measured numbers below are kept as recorded on 2026-12-13. Two points differ from current `main`:
+>
+> - **"Bare-earth"** in the Step 2a verdict, scorecard, and findings means that no clutter was added (`R = 0`). The terrain input was SRTM, a radar surface model that already includes part of the tree canopy and building height, so these were not runs on bare-earth terrain. See [Why `R = 0` is recommended on SRTM](../../docs/concepts/terrain-and-rf/p1812-and-clutter.md#why-r--0-is-recommended-on-srtm).
+> - **The `<= 1e-4 dB` SG3 gate** is now `<= 1e-6 dB` in `tests/processing/test_rf_p1812.py`. The maximum errors recorded below (`4.80e-9 dB` for `Ep`, `4.41e-8 dB` for `Lb`) pass both.
+>
+> The SG3 gate checks that the code reproduces ITU-R reference calculations. Accuracy against field measurements is a separate question, covered by the Ofcom results.
+
 ## Verdict: GO for Phase 2b
 
 All three hard Go/Stop gates pass with wide margins on real data, and the bare-earth UK Ofcom accuracy review targets pass at 915.95 MHz across every site and pass pooled across all three sites at 5850.00 MHz. Proceed to Phase 2b using pure-NumPy `p1812_path_loss` at native 30 m terrain spacing with optional `itur` refractivity and optional clutter height inputs for 5 GHz+ low-antenna links.
