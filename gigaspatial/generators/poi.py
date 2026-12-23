@@ -405,20 +405,32 @@ class PoiViewGenerator(BaseViewGenerator):
         map_radius_meters: Optional[float] = None,
         output_column: str = "zonal_stat",
         value_column: Optional[str] = None,
-        predicate: Literal["intersects", "within", "fractional"] = "intersects",
+        predicate: Optional[
+            Literal["at_point", "intersects", "within", "fractional"]
+        ] = None,
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
         """Enrich POIs with zonal statistics from raster, point, or polygon data and update ``self.view``.
 
+        Polygon GeoDataFrames may omit ``map_radius_meters``. ``map_polygons``
+        then resolves ``predicate``: ``None`` becomes ``"at_point"`` and reads
+        the polygon each point of interest sits on. Point GeoDataFrames still need
+        ``map_radius_meters``. With a radius, omitted ``predicate`` still
+        means ``"intersects"``.
+
         Args:
             data: Data source (TifProcessor(s) or GeoDataFrame).
             stat: Statistic to calculate (e.g., 'sum', 'mean', 'count'). Defaults to 'mean'.
             map_radius_meters: Radius for circular POI buffers. If None, samples
-                directly at point locations (raster only).
+                directly at each point of interest for rasters and polygon
+                GeoDataFrames.
             output_column: Destination column name. Defaults to "zonal_stat".
             value_column: Target column for point or polygon aggregation.
-            predicate: Spatial relationship for aggregation. Defaults to "intersects".
+            predicate: Spatial relationship for polygon aggregation. ``None``
+                resolves to ``"at_point"`` without a radius and to
+                ``"intersects"`` when ``map_radius_meters`` is set. Point
+                GeoDataFrames use ``"intersects"`` when this is omitted.
             overwrite: If True, replaces an existing column in the view.
             **kwargs: Extra parameters for raster sampling.
 
@@ -451,12 +463,11 @@ class PoiViewGenerator(BaseViewGenerator):
                     overwrite=overwrite,
                 )
 
-            if map_radius_meters is None:
-                raise ValueError(
-                    "map_radius_meters must be provided for GeoDataFrame data"
-                )
-
             if any(data.geom_type.isin(["MultiPoint", "Point"])):
+                if map_radius_meters is None:
+                    raise ValueError(
+                        "map_radius_meters must be provided for point GeoDataFrame data"
+                    )
                 if value_column is None:
                     actual_stat = "count"
                     self.logger.warning(
@@ -473,7 +484,7 @@ class PoiViewGenerator(BaseViewGenerator):
                     points=data,
                     value_columns=value_column,
                     aggregation=actual_stat,
-                    predicate=predicate,
+                    predicate="intersects" if predicate is None else predicate,
                     output_column=output_column,
                     map_radius_meters=map_radius_meters,
                     overwrite=overwrite,
