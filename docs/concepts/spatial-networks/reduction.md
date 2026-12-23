@@ -56,6 +56,8 @@ Each direction of a two-way road is joined separately, so it stays two-way when 
 
 **Speeds and travel times.** Simplifying keeps the total travel time. Once the edges have speeds, you can compute the times before or after simplifying: without a `travel_time` column, a joined edge's speed comes from the time each part takes. If a part has no time, the joined edge has no time and no speed.
 
+In a network with component links or inserted points, add speeds and travel times before simplifying. `simplify` can join a component link, or a point's connection at the end of a road, to the road it meets. The joined edge has the road's `highway` type, so a later `add_edge_speeds(connection_speed=...)` gives the whole edge the road's speed.
+
 **How it works.** `simplify` never walks a chain of edges in Python. Each edge into a removable node is linked to the edge that continues it, which turns every chain into a linked list; pointer jumping ranks each edge's place in its chain in a logarithmic number of vectorised steps; and numpy's `reduceat` aggregates the attributes of every chain at once. On Rwanda's unsimplified network of 4.5 million edges this takes 7 s, against 148 s for osmnx, with the same nodes and edge lengths.
 
 **Where it differs from osmnx.** osmnx also removes the nodes between two duplicated parallel ways and drops one of the ways, and it deletes rings that have no junction at all, such as a roundabout mapped on its own. `simplify` keeps both, so no road is lost. Neither occurs often; in Rwanda's roads, neither occurs at all.

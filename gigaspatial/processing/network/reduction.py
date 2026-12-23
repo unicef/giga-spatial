@@ -70,7 +70,8 @@ class ReductionMixin:
         Args:
             keep: Node IDs to keep.
             sum_columns: Edge columns to add up, besides ``length``,
-                ``travel_time``, and the weight.
+                ``travel_time``, and the weight. ``speed_kph`` is never added
+                up, even when named here.
 
         Returns:
             The simplified network, or the same network when no node can be removed.

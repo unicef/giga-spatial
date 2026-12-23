@@ -100,7 +100,9 @@ Two optional edge columns have rules of their own:
 
 `add_edge_speeds` and `add_edge_travel_times` write them (see [Travel times](algorithms.md#travel-times)), or you can set them yourself. They do not change the network's `weight`.
 
-`travel_time` always adds up, as `length` does, whichever column is the weight. Joining edges sums it, and splitting a road shares it between the pieces by length. An edge the library adds to join points or separate parts has no speed or travel time, because its length in metres does not say how fast anyone travels it. The name is therefore reserved: a column of your own called `travel_time` is treated as seconds.
+`travel_time` always adds up, as `length` does, whichever column is the weight. Joining edges sums it, and splitting a road shares it between the pieces by length. An edge the library adds to join points or separate parts has no speed or travel time, because its length in meters does not say how fast anyone travels it. The one exception is a bridge in a [connection plan](reduction.md#connection-plans): when the plan's weight is `travel_time`, the bridge's `travel_time` is `bridge_cost` times its length.
+
+The name `travel_time` is reserved: a column of your own with that name is treated as seconds.
 
 Both columns are saved with the network. If you load it with `columns=`, include `"travel_time"` to route by time.
 

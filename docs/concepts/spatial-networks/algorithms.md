@@ -102,7 +102,7 @@ The straight line here is to the same clinic. The nearest clinic by road need no
 
 `shortest_paths` returns the routes themselves: lists of node IDs, or with `geometry=True` a GeoDataFrame with one line per route, drawn along the roads' geometries.
 
-With `geometry=True`, `length` is the route's length in metres, whichever weight chose it, and `distance` is the total of the weight. The two are equal when the weight is `length`.
+With `geometry=True`, `length` is the route's length in meters, whichever weight chose it, and `distance` is the total of the weight. The two are equal when the weight is `length`.
 
 ```python
 first = nearest_clinic.head(3)

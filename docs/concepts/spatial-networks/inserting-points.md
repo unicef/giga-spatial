@@ -73,7 +73,7 @@ Roads and split pieces after: 106,227,700 m
 
 A connection's length is the great-circle distance from the point to its foot, measured with the same formula as the roads. When the network's weight is not `length`, connections get a weight equal to their length, and each road piece gets its share of the road's weight, in proportion to its length.
 
-The pieces also share the road's `travel_time` by length, whatever the weight is, and keep its `speed_kph`, so a route along the road takes as long as before. Connections have neither, even when `travel_time` is the weight: their length in metres is not a time. Routing by time then raises an error until you run `add_edge_speeds` and `add_edge_travel_times` again, so insert points before computing travel times where you can.
+The pieces also share the road's `travel_time` by length, whatever the weight is, and keep its `speed_kph`, so a route along the road takes as long as before. Connections have neither, even when `travel_time` is the weight: their length in meters is not a time. Routing by time then raises an error until you run `add_edge_speeds` and `add_edge_travel_times` again, so insert points before computing travel times where you can.
 
 Every other attribute of the road is copied to both pieces unchanged. That is right for a road's name, class, speed limit, or cost per metre, and wrong for a total such as a cost per edge, which would then be counted twice. Compute totals after inserting points, from the pieces' lengths, as the `with_fibre_cost` function from [Editing](editing.md#attributes-and-weights) does. Connection edges have no road attributes at all.
 

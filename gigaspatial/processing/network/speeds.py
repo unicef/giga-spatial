@@ -42,13 +42,15 @@ class SpeedsMixin:
         4. ``fallback``;
         5. the mean of the speeds that rules 2 and 3 give the road types.
 
-        ``maxspeed`` is read as km/h unless it ends in ``mph`` or ``knots``.
-        Values joined with ``;`` or ``|`` are averaged. Values without a speed,
-        such as ``signals``, ``none``, or 0, count as missing.
+        ``maxspeed`` is read as km/h unless it ends in ``mph`` or ``knots``. A
+        decimal comma is read too: ``50,5`` is 50.5. Values joined with ``;`` or
+        ``|`` are averaged. Values without a speed, such as ``signals``,
+        ``none``, or 0, count as missing.
 
         Country-specific values such as ``DE:urban`` are read as the limit they
-        stand for (50 km/h), from a table copied from osmnx 2.2.0. Codes that
-        the table lacks, such as ``RW:urban``, count as missing.
+        stand for (50 km/h), from a table copied from osmnx 2.2.0. Codes must
+        match the table exactly, capitals included: ``RW:urban``, which it
+        lacks, and ``de:urban`` count as missing.
 
         An edge with several road types, such as ``residential;service``, gets
         the mean of their speeds under rules 2 to 5. An edge without a road
@@ -61,6 +63,9 @@ class SpeedsMixin:
         ``connection_speed`` comes before all of these rules on edges of kind
         ``connection``, ``point_link``, or ``component_link`` that have no road
         type. Use it to walk from a school to the road and drive from there.
+        Add speeds and travel times before :meth:`simplify`, which can join a
+        connection or component link to the road it meets. The joined edge has
+        the road's type, so ``connection_speed`` no longer applies to it.
 
         ``metadata["speeds"]`` records how the speeds were chosen:
         ``"arguments"`` holds the arguments, and ``"counts"`` the number of
@@ -95,9 +100,10 @@ class SpeedsMixin:
         Examples:
             >>> timed = roads.add_edge_speeds(fallback=30).add_edge_travel_times()
             >>> timed.metadata["speeds"]["counts"]
-            >>> timed.reachable(schools, max_distance=900, weight="travel_time")  # within 15 minutes
+            >>> timed.reachable(school_ids, max_distance=900, weight="travel_time")  # within 15 minutes
 
-            Everything within a 15-minute walk of each school, at 4.5 km/h:
+            Everything within a 15-minute walk of each school in the table
+            ``schools``, at 4.5 km/h:
 
             >>> walk = roads.insert_points(schools, id_column="school_id")
             >>> walk = walk.add_edge_speeds(fallback=4.5, use_maxspeed=False).add_edge_travel_times()
@@ -167,7 +173,7 @@ class SpeedsMixin:
 
         Examples:
             >>> timed = roads.add_edge_speeds(hwy_speeds={"residential": 30}).add_edge_travel_times()
-            >>> timed.nearest_by_network(schools, clinics, weight="travel_time")  # distance in seconds
+            >>> timed.nearest_by_network(school_ids, clinic_ids, weight="travel_time")  # distance in seconds
         """
         if SPEED not in self._edges.columns:
             raise ValueError(f"The network has no {SPEED!r} column; run add_edge_speeds() first")

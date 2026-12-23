@@ -50,7 +50,7 @@ So insert all your points in one call where you can, rather than in many calls o
 
 **Totals on split and joined edges.** Only `length`, `travel_time`, and the weight column are shared between the pieces of a split road and added up when edges are joined. A total such as a cost per edge is copied to both pieces when a road is split. Keep a rate per metre beside it and compute totals after inserting points (see [Editing](editing.md#attributes-and-weights)).
 
-**Seconds or metres.** `max_distance` and `distance` are in the units of the weight: metres by default, seconds with `weight="travel_time"`. The network's own weight stays `length` after you add travel times, so a call without `weight=` still measures metres.
+**Seconds or meters.** `max_distance` and `distance` are in the units of the weight: meters by default, seconds with `weight="travel_time"`. The network's own weight stays `length` after you add travel times, so a call without `weight=` still measures meters.
 
 **Travel times after an edit.** Edges added by `insert_points`, `connect_points`, or `connect_components` have no travel time, and routing by time raises an error until you run `add_edge_speeds` and `add_edge_travel_times` again. Changing `speed_kph` does not update `travel_time` either, and that raises no error; run `add_edge_travel_times` again.
 
