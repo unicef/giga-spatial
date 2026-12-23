@@ -13,7 +13,7 @@ from scipy.sparse.csgraph import minimum_spanning_tree as _minimum_spanning_tree
 from scipy.spatial import cKDTree
 
 from gigaspatial.processing.geodesy import WGS84, chord_to_meters, haversine, unit_vectors
-from gigaspatial.processing.network.attributes import weight_of_new_edges
+from gigaspatial.processing.network.attributes import TRAVEL_TIME, weight_of_new_edges
 from gigaspatial.processing.network.editing import _with_columns
 
 # Largest result matrix shortest_path_lengths builds before asking the caller to batch.
@@ -97,12 +97,15 @@ class AlgorithmsMixin:
         return cache[key]
 
     def _edge_weights(self, weight: str) -> np.ndarray:
+        run_both = "run add_edge_speeds() and then add_edge_travel_times()"
         if weight not in self._edges.columns:
-            raise ValueError(f"The weight column {weight!r} is not an edge column")
+            hint = f"; {run_both}" if weight == TRAVEL_TIME else ""
+            raise ValueError(f"The weight column {weight!r} is not an edge column{hint}")
         values = pd.to_numeric(self._edges[weight], errors="coerce").to_numpy(dtype=np.float64)
         missing = np.isnan(values)
         if missing.any():
-            raise ValueError(f"{int(missing.sum())} edges have no {weight!r}; set it before using it as a weight")
+            hint = run_both if weight == TRAVEL_TIME else "set it before using it as a weight"
+            raise ValueError(f"{int(missing.sum())} edges have no {weight!r}; {hint}")
         if (values < 0).any():
             raise ValueError(f"Weights must not be negative; {int((values < 0).sum())} edges have a negative {weight!r}")
         return values
