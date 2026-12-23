@@ -10,6 +10,12 @@ All notable changes to this project will be documented in this file.
 
 -   Added `SpatialNetwork.nearest_targets_subnetwork(origins, targets, k=1, max_distance=None, weight=None, directed=None, simplify=True, return_pairs=False)`, the union of one shortest path from each origin to each of its `k` nearest targets, so every selected pair keeps its network distance. `k=None` selects every target within `max_distance`, `return_pairs=True` also returns an `origin`, `target`, `distance` table, and one-way roads count unless `directed=False`. Existing methods and defaults are unchanged. The contract is in ADR 0018. ([#122](https://github.com/unicef/giga-spatial/pull/122))
 
+### Changed
+
+-   `build_road_network(..., simplify=True)` cuts each OSM way where ways meet, end, or turn back before it builds the network, instead of building the raw network with every OSM node and simplifying that. On Rwanda's extract, `drive_service` takes 6.2 s instead of 15.3 s and `walk` 10.4 s instead of 27.0 s. The network is the same, including edge order and keys; lengths can differ in their last digits (at most 1.5e-11 m on Rwanda and Guyana), so stored networks are not rebuilt.
+
+-   `OSMRoadsHandler` no longer saves an extract's `-raw` network when it builds the `-simplified` one. The raw network is built and saved the first time a load needs it: a cropped load, one that combines several extracts, or `simplify=False`. That first load reads the extract again. A raw network that is already stored is still used to make the simplified one.
+
 ### Fixed
 
 -   `SpatialNetwork.to_networkx()` now mirrors `metadata["build"]["simplified"]` to top-level `G.graph["simplified"]` when not already set, so `osmnx.simplify_graph` raises `GraphSimplificationError` on already-simplified exports instead of failing with `TypeError`.

@@ -197,6 +197,38 @@ def test_crop_to_source_false_uses_whole_extracts(handler):
 # ----- network folders
 
 
+def folders_of(tmp_path):
+    root = tmp_path / "osm/geofabrik" / DATE / "africa/rwanda.networks"
+    return sorted(p.name for p in root.iterdir())
+
+
+def test_a_whole_extract_does_not_save_its_raw_network(handler, builds, tmp_path):
+    options = OSMRoadsReadOptions()
+    whole = handler.reader.stored_network(RWANDA, options, simplified=True)
+    assert whole.metadata["build"]["simplified"] and folders_of(tmp_path) == ["drive_service-simplified"]
+    handler.reader.load("RWA")
+    assert builds == ["rwanda.osm.pbf"] and folders_of(tmp_path) == ["drive_service-simplified"]
+
+
+@pytest.mark.parametrize("source, options", [(AREA, {}), ("RWA", {"simplify": False}), (AREA, {"simplify": False})])
+def test_the_raw_network_is_saved_when_a_load_needs_it(handler, builds, tmp_path, source, options):
+    handler.reader.load("RWA")
+    network = handler.reader.load(source, **options)
+    assert len(network.nodes) > 0 and network.metadata["build"]["simplified"] is options.get("simplify", True)
+    assert folders_of(tmp_path) == ["drive_service-raw", "drive_service-simplified"]
+    handler.reader.load(source, **options)
+    assert builds == ["rwanda.osm.pbf", "rwanda.osm.pbf"]
+
+
+def test_a_stored_raw_network_gives_the_same_simplified_network(handler, builds, same_network):
+    options = OSMRoadsReadOptions()
+    direct = handler.reader.build_network(RWANDA, options)
+    handler.reader.stored_network(RWANDA, options, simplified=False)
+    from_raw = handler.reader.stored_network(RWANDA, options, simplified=True)
+    assert len(builds) == 2  # the direct build and the raw one; simplifying reads no extract
+    same_network(from_raw, direct, exact_lengths=False)
+
+
 def test_networks_are_built_once_and_reused(handler, builds, tmp_path):
     handler.reader.load(AREA)
     handler.reader.load("RWA")
@@ -270,6 +302,7 @@ def test_path_sources(handler, tmp_path):
     every_part = handler.reader.load(RWANDA, retain_all=True)
     assert len(every_part.nodes) > len(from_path.nodes)
 
+    handler.reader.load(RWANDA, simplify=False)
     folder = tmp_path / "osm/geofabrik" / DATE / "africa/rwanda.networks/drive_service-raw"
     as_saved = handler.reader.load(folder)
     assert len(as_saved.nodes) == len(SpatialNetwork.load(folder).nodes) and not as_saved.metadata["build"]["simplified"]
