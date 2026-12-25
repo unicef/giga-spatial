@@ -1,11 +1,48 @@
 from pathlib import Path
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_serializer
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Optional, Union, Literal, Dict, Any
 import io
+import os
 import uuid
+import warnings
 from functools import lru_cache
 import logging
+
+ENV_FILE_VARIABLE = "GIGASPATIAL_ENV_FILE"
+
+# Masked in repr() and model_dump(). Add every new credential field here.
+_SECRET_FIELDS = frozenset(
+    {
+        "ADLS_CONNECTION_STRING",
+        "ADLS_SAS_TOKEN",
+        "MAPBOX_ACCESS_TOKEN",
+        "MAXAR_API_KEY",
+        "EARTHDATA_PASSWORD",
+        "OPENCELLID_ACCESS_TOKEN",
+        "GEOREPO_API_KEY",
+        "GIGA_SCHOOL_LOCATION_API_KEY",
+        "GIGA_SCHOOL_PROFILE_API_KEY",
+        "GIGA_SCHOOL_MEASUREMENTS_API_KEY",
+        "GIGA_COUNTRIES_API_KEY",
+        "HEALTHSITES_API_KEY",
+        "PEERINGDB_API_KEY",
+        "HDX_KEY",
+        "SNOWFLAKE_PASSWORD",
+        "DB_CONFIG",
+    }
+)
+
+
+def _env_file_from_environment() -> Optional[Path]:
+    """Return the file named by ``GIGASPATIAL_ENV_FILE``, or None when it is unset or empty."""
+    value = os.environ.get(ENV_FILE_VARIABLE)
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"{ENV_FILE_VARIABLE} names a missing file: {path}")
+    return path
 
 
 class Config(BaseSettings):
@@ -13,6 +50,13 @@ class Config(BaseSettings):
     Unified configuration with environment variable loading.
     Manages file system paths for different data tiers (bronze, silver, gold)
     and their subpaths. All paths can be overridden through environment variables.
+
+    A ``.env`` file is read only when ``GIGASPATIAL_ENV_FILE`` names it or it is
+    passed as ``_env_file``. Environment variables win over the file.
+
+    Credentials, and settings this class does not declare, show as ``***`` in
+    ``repr()``, ``model_dump()``, and ``model_dump_json()``. Reading the
+    attribute returns the value.
     """
 
     # Azure Data Lake Storage (ADLS) configuration
@@ -175,6 +219,24 @@ class Config(BaseSettings):
         description="Mapping of data types to directory names",
     )
 
+    def __init__(self, **values: Any) -> None:
+        if "_env_file" not in values:
+            values["_env_file"] = _env_file_from_environment()
+        super().__init__(**values)
+
+    def _mask(self, name: Optional[str], value: Any) -> Any:
+        """Return ``***`` for a set credential or undeclared setting, else the value."""
+        is_secret = name in _SECRET_FIELDS or name in (self.model_extra or {})
+        return "***" if is_secret and value else value
+
+    def __repr_args__(self):
+        for name, value in super().__repr_args__():
+            yield name, self._mask(name, value)
+
+    @model_serializer(mode="wrap")
+    def _serialize_masked(self, handler) -> Dict[str, Any]:
+        return {name: self._mask(name, value) for name, value in handler(self).items()}
+
     def get_logger(
         self, name="GigaSpatial", logger_level=logging.INFO, console_level=logging.INFO
     ):
@@ -256,11 +318,11 @@ class Config(BaseSettings):
         return base_dir / level_dir / file
 
     model_config = SettingsConfigDict(
-        env_file=".env",
         env_prefix="",
         validate_assignment=True,
         case_sensitive=True,
         extra="allow",
+        hide_input_in_errors=True,
     )
 
     @field_validator(
@@ -344,6 +406,14 @@ class TqdmToLogger(io.StringIO):
 @lru_cache()
 def get_default_config() -> Config:
     """Returns a singleton instance of Config."""
+    if not os.environ.get(ENV_FILE_VARIABLE) and Path(".env").is_file():
+        warnings.warn(
+            "Found a .env file in the current directory, but gigaspatial no longer "
+            f"reads it by default. To load it, set {ENV_FILE_VARIABLE}=.env before "
+            "importing gigaspatial.",
+            UserWarning,
+            stacklevel=2,
+        )
     return Config()
 
 
