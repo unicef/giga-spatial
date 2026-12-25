@@ -67,6 +67,8 @@ python docs/scripts/publish_docs.py --push
 
 That deploys the docs, writes `robots.txt` and the root sitemap with `/latest/` URLs, and points every version's canonical URL at `/latest/`.
 
+`docs/llms.txt` and `docs/llms-full.txt` are written by hand; the docs build only copies them. Check both against `gigaspatial/__init__.py` and `mkdocs.yml` before each release.
+
 ## Issues and pull requests
 
 Report bugs and suggest features in [GitHub Issues](https://github.com/unicef/giga-spatial/issues). For a bug, include the GigaSpatial version, the code you ran, and the full traceback.

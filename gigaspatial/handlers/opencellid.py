@@ -160,7 +160,9 @@ class OpenCellIDConfig(BaseHandlerConfig):
     """
 
     base_path: Path = Field(default=global_config.get_path("opencellid", "bronze"))
-    api_token: str = Field(default=global_config.OPENCELLID_ACCESS_TOKEN)
+    api_token: str = Field(
+        default_factory=lambda: global_config.OPENCELLID_ACCESS_TOKEN, repr=False
+    )
     download_url: str = "https://opencellid.org/downloads.php"
 
     units_match_country = True

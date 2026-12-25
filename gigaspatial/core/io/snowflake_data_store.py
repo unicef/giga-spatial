@@ -38,7 +38,7 @@ class SnowflakeDataStore(DataStore):
         self,
         account: str = config.SNOWFLAKE_ACCOUNT,
         user: str = config.SNOWFLAKE_USER,
-        password: str = config.SNOWFLAKE_PASSWORD,
+        password: Optional[str] = None,
         warehouse: str = config.SNOWFLAKE_WAREHOUSE,
         database: str = config.SNOWFLAKE_DATABASE,
         schema: str = config.SNOWFLAKE_SCHEMA,
@@ -50,7 +50,7 @@ class SnowflakeDataStore(DataStore):
         Args:
             account: Snowflake account identifier.
             user: Snowflake username.
-            password: Snowflake password.
+            password: Snowflake password. None reads ``config.SNOWFLAKE_PASSWORD``.
             warehouse: Snowflake warehouse name.
             database: Snowflake database name.
             schema: Snowflake schema name.
@@ -69,6 +69,9 @@ class SnowflakeDataStore(DataStore):
                 "SnowflakeDataStore requires 'snowflake-connector-python'. "
                 "Install it with: pip install 'giga-spatial[snowflake]'"
             )
+        if password is None:
+            password = config.SNOWFLAKE_PASSWORD
+
         # Check if running in SPCS mode (user/password not required)
         import os
 

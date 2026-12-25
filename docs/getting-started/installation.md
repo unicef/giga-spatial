@@ -107,5 +107,5 @@ If you encounter any issues during installation, consider the following:
 
 Once the installation is complete, you **must configure your storage and API credentials** before running complex analyses.
 
-1. **[Configuration Guide](configuration.md)**: Set up your `.env` file, storage backends (Local, ADLS, or Snowflake), and API keys.
+1. **[Configuration Guide](configuration.md)**: Set your data directory, storage backends (Local, ADLS, or Snowflake), and API keys.
 2. **[Quick Start Guide](quickstart.md)**: Learn how to perform your first spatial query.

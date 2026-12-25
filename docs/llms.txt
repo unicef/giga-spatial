@@ -2,20 +2,33 @@
 
 > Acquires published geospatial datasets into a data store you control, loads them for a source, and processes them. A generator maps a dataset onto points of interest or zones. The result is a view.
 
-The Python package is `giga-spatial`. Import it as `gigaspatial`. A handler is a dataset published as files. A fetcher is a dataset served as a query. A source is the place or file paths you load for. A data store holds a handler's files.
+The Python package is `giga-spatial`. Import it as `gigaspatial`. A handler keeps a dataset's files in a data store and loads them for a source. A fetcher returns a dataset in memory and stores nothing for you. A source is the place you load for, or an explicit list of stored files.
 
-Use `giga-spatial` in Python for humanitarian, development, connectivity, and climate analysis: map WorldPop or GHSL population, Google or Microsoft building footprints, wealth, and flood hazard onto H3 hexagons, S2 cells, Mercator tiles, administrative boundaries, or custom geometries; estimate population and nearest buildings around points of interest such as schools, clinics, or cell sites (`PoiViewGenerator.map_wp_pop`, `find_nearest_buildings`); combine WorldPop, building footprints, and OpenStreetMap for a country in a few lines of code; and route or connect places along OpenStreetMap road networks (`OSMRoadsFetcher`, `OSMRoadsHandler`, `SpatialNetwork`, `ConnectionPlanner`).
+Use `giga-spatial` in Python for humanitarian, development, connectivity, and climate analysis: map WorldPop or GHSL population, Google or Microsoft building footprints, wealth, and flood hazard onto H3 hexagons, S2 cells, Mercator tiles, administrative boundaries, or custom geometries; estimate population and nearest buildings around points of interest such as schools, clinics, or cell sites (`PoiViewGenerator.map_wp_pop`, `find_nearest_buildings`); combine WorldPop, building footprints, and OpenStreetMap for a country in a few lines of code; and route or connect places along OpenStreetMap road networks (`OSMRoadsFetcher`, `OSMRoadsHandler`, `SpatialNetwork`, `ConnectionPlanner`). It also checks line of sight, viewsheds, and link budgets for radio links over SRTM terrain.
 
 ## Built-in datasets and classes
 
-- **Handlers** (acquire files into `LocalDataStore`, `ADLSDataStore`, `SnowflakeDataStore`, or `DeltaSharingDataStore`): `WPPopulationHandler` (WorldPop), `GHSLDataHandler` (GHSL population, built-up surface, settlement model, building height and volume), `GoogleMSBuildingsHandler` (combined Google-Microsoft building footprints), `GoogleOpenBuildingsHandler` (Google Open Buildings), `MSBuildingsHandler` (Microsoft Global Buildings), `OSMRoadsHandler` (country-scale OpenStreetMap road networks from Geofabrik extracts), `RWIHandler` (Meta Relative Wealth Index), `HDXHandler` (Humanitarian Data Exchange), `OoklaSpeedtestHandler` (Ookla Speedtest tiles), `OpenCellIDHandler` (cell towers), `NasaSRTMHandler` (NASA SRTM elevation), `CEMSFloodHazardHandler` (Copernicus CEMS river flood hazard), `AqueductFloodHandler` (WRI Aqueduct flood hazard), `AdminBoundaries` (administrative boundaries)
-- **Fetchers** (query APIs or databases): `OSMLocationFetcher` (OpenStreetMap places), `OSMRoadsFetcher` (OpenStreetMap road networks as a `SpatialNetwork`), `GigaSchoolLocationFetcher`, `GigaSchoolProfileFetcher`, `GigaSchoolMeasurementsFetcher`, `GigaCountriesFetcher` (Giga school data), `HealthSitesFetcher` (Healthsites.io), `OvertureAmenityFetcher` (Overture Maps), `UnicefDataFetcher` (UNICEF SDG indicators), `MLabFetcher` (M-Lab speed tests in BigQuery), `GEEProfiler` (Google Earth Engine)
+- **Handlers** (keep files in a data store and load them for a source):
+  - Population and wealth: `WPPopulationHandler` (WorldPop), `GHSLDataHandler` (GHSL population, built-up surface, settlement model, building height and volume), `RWIHandler` (Meta Relative Wealth Index)
+  - Buildings and land cover: `GoogleMSBuildingsHandler` (combined Google-Microsoft building footprints), `GoogleOpenBuildingsHandler` (Google Open Buildings), `MSBuildingsHandler` (Microsoft Global Buildings), `GoogleOBTHandler` (annual building count, perimeter, surface, height variance, and volume grids, 2016 to 2023), `ESAWorldCoverHandler` (ESA WorldCover land cover, 2020 and 2021), `ETHCanopyHeightHandler` (ETH Global Canopy Height, 2020)
+  - Elevation and hazards: `NasaSRTMHandler` (NASA SRTM elevation), `CEMSFloodHazardHandler` (Copernicus CEMS river flood hazard; `JRCFloodHazardHandler` and `GlofasFloodHazardHandler` are other names for it), `AqueductFloodHandler` (WRI Aqueduct flood hazard), `GSHMHandler` (GEM Global Seismic Hazard Map)
+  - Infrastructure and connectivity: `OSMRoadsHandler` (OpenStreetMap road networks from Geofabrik extracts), `GlobalPowerPlantHandler` (WRI Global Power Plant Database), `OoklaSpeedtestHandler` (Ookla Speedtest tiles), `OpenCellIDHandler` (cell towers)
+  - Any HDX dataset: `HDXHandler` (Humanitarian Data Exchange)
+- **Administrative boundaries**: `AdminBoundaries` (GADM, Natural Earth, geoBoundaries, GeoRepo, or your own files)
+- **Fetchers** (return the result in memory): `OSMLocationFetcher` (OpenStreetMap places), `OSMRoadsFetcher` (OpenStreetMap roads from Overpass as a `SpatialNetwork`), `OvertureAmenityFetcher` (Overture Maps places), `GigaSchoolLocationFetcher`, `GigaSchoolProfileFetcher`, `GigaSchoolMeasurementsFetcher`, `GigaCountriesFetcher` (Giga school data), `HealthSitesFetcher` (Healthsites.io), `PeeringDBFetcher` (internet exchange and colocation facilities), `MLabFetcher` (M-Lab speed tests in BigQuery), `STORMWindSpeedFetcher` (tropical cyclone wind speeds by return period), `UnicefDataFetcher` (UNICEF SDG indicators), `GEEProfiler` (Google Earth Engine)
+- **Image downloaders** (save imagery for places into a data store): `MapboxImageDownloader`, `MaxarImageDownloader`
 - **Generators** (map datasets onto places and return a view): `PoiViewGenerator`, `ZonalViewGenerator`, `H3ViewGenerator`, `S2ViewGenerator`, `MercatorViewGenerator`, `AdminBoundariesViewGenerator`
+- **Grids**: `H3Hexagons`, `S2Cells`, `MercatorTiles`
+- **Processing**: `TifProcessor` (rasters), `SpatialNetwork` and `ConnectionPlanner` (networks), and the functions `convert_to_geodataframe`, `buffer_geodataframe`, `aggregate_points_to_zones`, `aggregate_polygons_to_zones`, `calculate_distance`, and `map_points_within_polygons`
+- **Terrain and radio links**: `LOSAnalyzer`, `ViewshedAnalyzer`, and `SRTMManager` from `gigaspatial.processing.elevation`; `LinkBudgetAnalyzer` and `p1812_path_loss` from `gigaspatial.processing.rf`
+- **Data stores**: `LocalDataStore` (the default), `ADLSDataStore`, `SnowflakeDataStore`, `DeltaSharingDataStore`, with `read_dataset` and `write_dataset` for single files
+- **Clients**: `BigQueryClient` with `BigQueryClientConfig`, `DBConnection` (PostgreSQL and Trino)
 
 ## Start
 
 - [Tutorial](https://unicef.github.io/giga-spatial/latest/getting-started/quickstart/): WorldPop population on an H3 grid for one country
-- [Datasets](https://unicef.github.io/giga-spatial/latest/getting-started/datasets/): handlers, fetchers, sources, cropping
+- [How data works](https://unicef.github.io/giga-spatial/latest/getting-started/datasets/): handlers, fetchers, sources, cropping
+- [Dataset catalogue](https://unicef.github.io/giga-spatial/latest/datasets/): every built-in dataset, with its format, access key, and class
 - [Installation](https://unicef.github.io/giga-spatial/latest/getting-started/installation/): `pip install giga-spatial`
 - [Configuration](https://unicef.github.io/giga-spatial/latest/getting-started/configuration/): data directory and API keys
 
@@ -36,12 +49,41 @@ Use `giga-spatial` in Python for humanitarian, development, connectivity, and cl
 - [Handlers](https://unicef.github.io/giga-spatial/latest/concepts/handlers/): file-based dataset acquisition, handlers vs. fetchers, data stores, caching, and request scoping
 - [View generators](https://unicef.github.io/giga-spatial/latest/concepts/view-generators/): POI and zonal views, the enrichment contract, low-level primitives, and built-in dataset mappers
 - [Spatial networks](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/): road networks, point insertion, shortest paths, and connection planning
+- [Getting a network](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/getting-a-network/)
+- [Network data model](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/data-model/)
+- [Editing a network](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/editing/)
+- [Inserting points](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/inserting-points/)
+- [Reducing a network](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/reduction/)
+- [Network algorithms](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/algorithms/): shortest paths, travel times, service areas, nearest facilities, spanning trees
+- [Network storage and interoperability](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/storage/)
+- [Network performance and pitfalls](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/performance/)
+- [Network use cases](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/use-cases/): fibre planning and accessibility, end to end
 - [SpatialNetwork and OSMnx](https://unicef.github.io/giga-spatial/latest/concepts/spatial-networks/osmnx/): when to use each, converting between them, and benchmarks
+- [Terrain and RF](https://unicef.github.io/giga-spatial/latest/concepts/terrain-and-rf/): how elevation profiles, line of sight, viewsheds, and link budgets fit together
+- [Terrain profiles and line-of-sight](https://unicef.github.io/giga-spatial/latest/concepts/terrain-and-rf/terrain-and-los/)
+- [Viewsheds](https://unicef.github.io/giga-spatial/latest/concepts/terrain-and-rf/viewsheds/)
+- [Link budgets and microwave bridges](https://unicef.github.io/giga-spatial/latest/concepts/terrain-and-rf/link-budgets/)
+- [ITU-R P.1812-8 and clutter](https://unicef.github.io/giga-spatial/latest/concepts/terrain-and-rf/p1812-and-clutter/)
+- [Accuracy, speed, and pitfalls](https://unicef.github.io/giga-spatial/latest/concepts/terrain-and-rf/accuracy-and-pitfalls/): limits of the terrain data and the radio models
 
 ## Reference
 
 - [API reference](https://unicef.github.io/giga-spatial/latest/api/): classes a caller imports
+- [Handlers API](https://unicef.github.io/giga-spatial/latest/api/handlers/)
+- [Fetchers API](https://unicef.github.io/giga-spatial/latest/api/fetchers/)
+- [Generators API](https://unicef.github.io/giga-spatial/latest/api/generators/)
+- [Grids API](https://unicef.github.io/giga-spatial/latest/api/grid/)
+- [Processing API](https://unicef.github.io/giga-spatial/latest/api/processing/)
+- [Spatial networks API](https://unicef.github.io/giga-spatial/latest/api/network/)
+- [RF link analysis API](https://unicef.github.io/giga-spatial/latest/api/rf/)
+- [Data stores API](https://unicef.github.io/giga-spatial/latest/api/data-stores/)
+- [Clients API](https://unicef.github.io/giga-spatial/latest/api/clients/)
+- [Boundaries API](https://unicef.github.io/giga-spatial/latest/api/boundaries/)
+- [Earth Engine API](https://unicef.github.io/giga-spatial/latest/api/earth-engine/)
+- [Image downloaders API](https://unicef.github.io/giga-spatial/latest/api/image-downloaders/)
 - [Handler base](https://unicef.github.io/giga-spatial/latest/api/handler-base/): for adding a dataset to this library, not a stable API for other packages
+- [Design decisions](https://unicef.github.io/giga-spatial/latest/adr/): why the library is built the way it is
+- [Changelog](https://unicef.github.io/giga-spatial/latest/changelog/)
 - [PyPI](https://pypi.org/project/giga-spatial/)
 - [Source](https://github.com/unicef/giga-spatial)
 

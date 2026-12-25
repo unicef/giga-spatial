@@ -1,5 +1,5 @@
 from typing import Optional, Tuple, List, Union, Any, Literal, Dict
-from pydantic import BaseModel, Field, HttpUrl, field_validator
+from pydantic import BaseModel, Field, HttpUrl, field_serializer, field_validator
 from datetime import datetime, date
 from pathlib import Path
 from tqdm import tqdm
@@ -36,7 +36,7 @@ class MaxarConfig(BaseModel):
 
     # API Key authentication
     api_key: str = Field(
-        default=global_config.MAXAR_API_KEY,
+        default_factory=lambda: global_config.MAXAR_API_KEY,
         description="Maxar API key for authentication",
     )
 
@@ -99,6 +99,14 @@ class MaxarConfig(BaseModel):
             raise ValueError("Either api_key or bearer_token must be provided")
         return value
 
+    @field_serializer("api_key", "bearer_token")
+    def _mask_secret(self, value: Optional[str]) -> Optional[str]:
+        return "***" if value else value
+
+    @field_serializer("base_url")
+    def _redact_base_url(self, value: HttpUrl) -> HttpUrl:
+        return HttpUrl(redact_url(str(value)))
+
     @property
     def suffix(self) -> str:
         return f".{self.image_format.split('/')[1]}"
@@ -159,7 +167,8 @@ class MaxarImageDownloader:
             # MaxarConfig object provided
             if kwargs:
                 # If kwargs provided, create new config with overrides
-                config_dict = config.model_dump()
+                # model_dump() masks the credentials
+                config_dict = dict(config)
                 merged_config = {**config_dict, **kwargs}
                 self.config = MaxarConfig(**merged_config)
             else:

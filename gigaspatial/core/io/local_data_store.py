@@ -16,27 +16,45 @@ Pathish = Union[str, PathLike[str]]
 
 
 class LocalDataStore(DataStore):
-    """Implementation for local filesystem storage."""
+    """
+    Implementation for local filesystem storage.
 
-    def __init__(self, base_path: Union[str, Path] = ""):
+    A store given a ``base_path`` is confined to it: every method raises
+    ``ValueError`` for a path that resolves outside, whether through ``..``,
+    an absolute path, or a symlink. Without a ``base_path``, relative paths
+    start at the current directory and any local path is allowed, so pass one
+    whenever paths come from untrusted input.
+    """
+
+    def __init__(self, base_path: Optional[Union[str, Path]] = None):
         """
         Initialize the local data store.
 
         Args:
-            base_path: Base directory for relative paths. Defaults to current directory.
+            base_path: Directory the store is confined to, and the start of
+                relative paths. Any value confines the store, including ``""``
+                and ``"."``, which mean the current directory. None, the
+                default, starts relative paths at the current directory
+                without confining the store.
         """
         super().__init__()
-        self.base_path = Path(base_path).resolve()
+        self._confined = base_path is not None
+        self.base_path = Path(base_path if self._confined else "").resolve()
 
     def _resolve_path(self, path: Pathish) -> Path:
-        path_obj = Path(path)
+        """Resolve a path from ``base_path``, following ``..`` and symlinks.
 
-        # If absolute, return as-is
-        if path_obj.is_absolute():
-            return path_obj.resolve()
-
-        # Otherwise, resolve relative to base_path
-        return (self.base_path / path_obj).resolve()
+        Raises:
+            ValueError: If the store is confined and the path is outside ``base_path``.
+        """
+        # Joining an absolute path discards base_path
+        resolved = (self.base_path / path).resolve()
+        if self._confined and not resolved.is_relative_to(self.base_path):
+            raise ValueError(
+                f"Path {str(path)!r} is outside the data store's base_path "
+                f"'{self.base_path}'."
+            )
+        return resolved
 
     def read_file(self, path: str, encoding: Optional[str] = None) -> Union[str, bytes]:
         """

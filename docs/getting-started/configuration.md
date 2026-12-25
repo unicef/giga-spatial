@@ -1,6 +1,22 @@
 # Configuration
 
-Paths and credentials come from the environment, or from a `.env` file in the project root.
+Paths and credentials come from environment variables. To keep them in a `.env` file, name the file before you import `gigaspatial`:
+
+```bash
+export GIGASPATIAL_ENV_FILE=.env
+```
+
+A relative path starts at the current directory, and `~` is expanded. A missing file raises `FileNotFoundError`. An environment variable wins over the same name in the file.
+
+In a notebook, set it in the first cell and restart the kernel if `gigaspatial` is already imported:
+
+```python
+import os
+
+os.environ["GIGASPATIAL_ENV_FILE"] = ".env"
+```
+
+`gigaspatial` does not read a `.env` file you have not named. If it finds one in the current directory, it warns and leaves it unread.
 
 ## Data directory
 
@@ -34,6 +50,8 @@ Set these only for the datasets you use. WorldPop, GHSL, OpenStreetMap, Ookla, a
 | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_SERVICE_ACCOUNT`, `GOOGLE_SERVICE_ACCOUNT_KEY_PATH` | Google Earth Engine |
 | `ADLS_CONNECTION_STRING`, `ADLS_CONTAINER_NAME` | Azure Data Lake |
 
+Printing or dumping `gigaspatial.config.config` shows a credential that is set as `***`. The same goes for `DB_CONFIG` and any setting `Config` does not declare. Reading the attribute, as in `config.HDX_KEY`, returns the value.
+
 ## Services
 
 | Variable | Default | Used by |
@@ -44,3 +62,7 @@ Set these only for the datasets you use. WorldPop, GHSL, OpenStreetMap, Ookla, a
 ## Data stores
 
 `LocalDataStore` is the default. `ADLSDataStore`, `SnowflakeDataStore`, and `DeltaSharingDataStore` are the remote stores. Pass one as `data_store=` to a handler or a generator. They are documented in the [API reference](../api/data-stores.md).
+
+`LocalDataStore("/data/project")` is confined to that directory: a path that leads outside it, through `..`, an absolute path, or a symlink, raises `ValueError`. `LocalDataStore()` can open any local path. Give it a directory when paths come from a user, a model, or a web request.
+
+A handler writes under its `base_path`, which follows `ROOT_DATA_DIR`. With a confined store, keep `ROOT_DATA_DIR` relative, or inside the store's directory.

@@ -68,7 +68,7 @@ Verified directly against all 6 downloaded CSV files and Ofcom's companion techn
 
 ## SRTM cache and resolution options
 
-Elevation profiles are extracted through a single reused `SRTMManager` instance at native profile spacing. Fetching missing NASA LP DAAC SRTM tiles (`N51W004`, `N52E000`, `N52W001`, `N53E000`, `N53W001`, `N57W003`, `N57W004` for the 3 UK Ofcom sites) uses NASA Earthdata credentials configured via `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD` in `.env` or the process environment. Once cached locally, runs can execute strictly offline with `--no-srtm-download`:
+Elevation profiles are extracted through a single reused `SRTMManager` instance at native profile spacing. Fetching missing NASA LP DAAC SRTM tiles (`N51W004`, `N52E000`, `N52W001`, `N53E000`, `N53W001`, `N57W003`, `N57W004` for the 3 UK Ofcom sites) uses NASA Earthdata credentials configured via `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD` in the process environment, or in the file `GIGASPATIAL_ENV_FILE` names. Once cached locally, runs can execute strictly offline with `--no-srtm-download`:
 
 - `--resolution 30m` (default): SRTM 1 arc-second (`SRTMGL1`), tiles cached under `benchmarks/rf_p1812/.cache/srtm/30m/`.
 - `--resolution 90m`: SRTM 3 arc-second (`SRTMGL3`), tiles cached under `benchmarks/rf_p1812/.cache/srtm/90m/`.
