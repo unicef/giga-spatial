@@ -20,6 +20,8 @@ All notable changes to this project will be documented in this file.
 
 -   Credentials from `Config` no longer appear in the signatures or class attributes of the handlers, fetchers, image downloaders, and data stores that use them, where `help()` and tools that inspect signatures could show them. `NasaSRTMConfig` leaves its password out of `repr()`.
 
+-   `MaxarConfig` shows `api_key`, `bearer_token`, and tokens in `base_url` as `***` in `model_dump()` and `model_dump_json()`, as it already did in `repr()`.
+
 ### Documentation
 
 -   `docs/llms.txt` now covers everything `gigaspatial` exported in v0.15.0, the spatial network and terrain and RF pages, and the API pages, and describes handlers and fetchers as the glossary does.

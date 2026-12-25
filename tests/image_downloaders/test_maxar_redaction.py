@@ -74,6 +74,41 @@ def test_maxar_config_repr_and_str_mask_secrets():
     assert cfg.bearer_token == bearer_secret
 
 
+def test_maxar_config_dumps_mask_secrets():
+    cfg = MaxarConfig(
+        bearer_token="maxar-bearer-token-222",
+        api_key="maxar-secret-key-111",
+        base_url="https://pro.gegd.com/streaming/v1/ogc/wms?connectid=conn-secret-333",
+    )
+
+    for dumped in (cfg.model_dump(), cfg.model_dump(mode="json")):
+        assert dumped["api_key"] == "***"
+        assert dumped["bearer_token"] == "***"
+        assert "conn-secret-333" not in str(dumped["base_url"])
+    for secret in ("maxar-secret-key-111", "maxar-bearer-token-222", "conn-secret-333"):
+        assert secret not in cfg.model_dump_json()
+
+
+def test_maxar_config_dump_shows_unset_secrets_as_unset():
+    dumped = MaxarConfig(api_key="maxar-secret-key-111").model_dump()
+
+    assert dumped["bearer_token"] is None
+    assert str(dumped["base_url"]) == "https://pro.gegd.com/streaming/v1/ogc/wms"
+
+
+def test_overriding_a_maxar_config_keeps_its_credentials(tmp_path, monkeypatch):
+    cfg = MaxarConfig(
+        api_key="maxar-secret-key-111",
+        base_url="https://pro.gegd.com/streaming/v1/ogc/wms?connectid=conn-secret-333",
+    )
+
+    downloader, _, _ = _make_downloader(tmp_path, monkeypatch, config=cfg, max_retries=1)
+
+    assert downloader.config.max_retries == 1
+    assert downloader.config.api_key == "maxar-secret-key-111"
+    assert "connectid=conn-secret-333" in str(downloader.config.base_url)
+
+
 def test_maxar_downloader_repr_masks_secrets(tmp_path, monkeypatch):
     secret = "maxar-secret-key-111"
     downloader, _, _ = _make_downloader(tmp_path, monkeypatch, api_key=secret)
