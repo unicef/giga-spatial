@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+-   **Breaking:** `gigaspatial` no longer reads `.env` from the current directory. To keep loading it, set `GIGASPATIAL_ENV_FILE=.env` (or another path) before importing `gigaspatial`. Without it, credentials kept only in `.env` are empty and `ROOT_DATA_DIR` goes back to `.`, so handlers may download files again under the current directory. A warning appears at import when a `.env` file is there but the variable is not set. `Config(_env_file=...)` still works.
+
+-   **Breaking:** `LocalDataStore(base_path)` raises `ValueError` for any path outside `base_path`. A handler given such a store fails if its own `base_path` or `ROOT_DATA_DIR` points elsewhere; it used to write there. `LocalDataStore()` still opens any local path, but `LocalDataStore("")` is now confined to the current directory.
+
+-   `MapboxImageDownloader`, `SnowflakeDataStore`, `ADLSDataStore`, and `DBConnection` read credentials left as `None` from `config` when they are created. Passing `None` used to mean no credential; pass `""` for that, for example `ADLSDataStore(connection_string="", ...)` to use a SAS token while `ADLS_CONNECTION_STRING` is set. The `DBConnection.DB_CONFIG` class attribute is gone; use `config.DB_CONFIG`.
+
+### Security
+
+-   `LocalDataStore(base_path)` blocks `..`, absolute paths, and symlinks that lead outside `base_path`, in every method.
+
+-   `Config` shows credentials, `DB_CONFIG`, and undeclared settings as `***` in `repr()`, `model_dump()`, and `model_dump_json()`, and its validation errors leave out the input. Attributes still return plain strings. `Config(**config.model_dump())` therefore no longer copies credentials.
+
+-   Credentials from `Config` no longer appear in the signatures or class attributes of the handlers, fetchers, image downloaders, and data stores that use them, where `help()` and tools that inspect signatures could show them. `NasaSRTMConfig` leaves its password out of `repr()`.
+
+### Documentation
+
+-   `docs/llms.txt` now covers every dataset class exported in v0.15.0, the terrain and RF pages, and the API pages, and describes handlers and fetchers as the glossary does.
+
 ## [v0.15.0] - 2026-12-24
 
 ### Added
