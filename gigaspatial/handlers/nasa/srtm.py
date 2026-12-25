@@ -44,7 +44,9 @@ class NasaSRTMConfig(BaseHandlerConfig):
         default=global_config.EARTHDATA_USERNAME, description="Earthdata Login username"
     )
     earthdata_password: str = Field(
-        default=global_config.EARTHDATA_PASSWORD, description="Earthdata Login password"
+        default_factory=lambda: global_config.EARTHDATA_PASSWORD,
+        description="Earthdata Login password",
+        repr=False,
     )
 
     https_base_url: str = Field(

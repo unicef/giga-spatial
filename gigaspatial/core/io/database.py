@@ -37,38 +37,37 @@ class DBConnection:
     A unified database connection class supporting both Trino and PostgreSQL.
     """
 
-    DB_CONFIG = global_config.DB_CONFIG or {}
-
     def __init__(
         self,
-        db_type: Literal["postgresql", "trino"] = DB_CONFIG.get(
-            "db_type", "postgresql"
-        ),
-        host: Optional[str] = DB_CONFIG.get("host", None),
-        port: Union[int, str] = DB_CONFIG.get("port", None),  # type: ignore
-        user: Optional[str] = DB_CONFIG.get("user", None),
-        password: Optional[str] = DB_CONFIG.get("password", None),
-        catalog: Optional[str] = DB_CONFIG.get("catalog", None),  # For Trino
-        database: Optional[str] = DB_CONFIG.get("database", None),  # For PostgreSQL
-        schema: str = DB_CONFIG.get("schema", "public"),  # Default for PostgreSQL
-        http_scheme: str = DB_CONFIG.get("http_scheme", "https"),  # For Trino
-        sslmode: str = DB_CONFIG.get("sslmode", "require"),  # For PostgreSQL
+        db_type: Optional[Literal["postgresql", "trino"]] = None,
+        host: Optional[str] = None,
+        port: Optional[Union[int, str]] = None,
+        user: Optional[str] = None,
+        password: Optional[str] = None,
+        catalog: Optional[str] = None,  # For Trino
+        database: Optional[str] = None,  # For PostgreSQL
+        schema: Optional[str] = None,
+        http_scheme: Optional[str] = None,  # For Trino
+        sslmode: Optional[str] = None,  # For PostgreSQL
         **kwargs,
     ):
         """
         Initialize a database connection.
 
+        An argument left as None is read from ``config.DB_CONFIG``, then falls
+        back to the default given below, if any.
+
         Args:
-            db_type: Database type ("trino" or "postgresql").
+            db_type: Database type ("trino" or "postgresql"). Defaults to "postgresql".
             host: Server hostname or IP address.
             port: Database port number.
             user: Username for authentication.
             password: Password for authentication.
             catalog: Catalog name (Trino only).
             database: Database name (PostgreSQL only).
-            schema: Default schema to use.
-            http_scheme: HTTP scheme for Trino ("http" or "https").
-            sslmode: SSL mode for PostgreSQL (e.g., "require").
+            schema: Default schema to use. Defaults to "public".
+            http_scheme: HTTP scheme for Trino ("http" or "https"). Defaults to "https".
+            sslmode: SSL mode for PostgreSQL. Defaults to "require".
             **kwargs: Additional connection parameters for SQLAlchemy.
 
         Raises:
@@ -80,20 +79,29 @@ class DBConnection:
                 "DBConnection requires 'sqlalchemy'. "
                 "Install it with: pip install 'giga-spatial[db]'"
             )
+        settings = global_config.DB_CONFIG or {}
+
+        def resolve(name, value, default=None):
+            return settings.get(name, default) if value is None else value
+
+        db_type = resolve("db_type", db_type, "postgresql")
+        port = resolve("port", port)
+        password = resolve("password", password)
+
         self.db_type = db_type.lower()
-        self.host = host
+        self.host = resolve("host", host)
         self.port = str(port) if port else None
-        self.user = user
+        self.user = resolve("user", user)
         self.password = quote_plus(password) if password else None
-        self.default_schema = schema
+        self.default_schema = resolve("schema", schema, "public")
 
         if self.db_type == "trino":
-            self.catalog = catalog
-            self.http_scheme = http_scheme
+            self.catalog = resolve("catalog", catalog)
+            self.http_scheme = resolve("http_scheme", http_scheme, "https")
             self.engine = self._create_trino_engine(**kwargs)
         elif self.db_type == "postgresql":
-            self.database = database
-            self.sslmode = sslmode
+            self.database = resolve("database", database)
+            self.sslmode = resolve("sslmode", sslmode, "require")
             self.engine = self._create_postgresql_engine(**kwargs)
         else:
             raise ValueError(f"Unsupported database type: {db_type}")

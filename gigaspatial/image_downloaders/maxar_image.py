@@ -36,7 +36,7 @@ class MaxarConfig(BaseModel):
 
     # API Key authentication
     api_key: str = Field(
-        default=global_config.MAXAR_API_KEY,
+        default_factory=lambda: global_config.MAXAR_API_KEY,
         description="Maxar API key for authentication",
     )
 

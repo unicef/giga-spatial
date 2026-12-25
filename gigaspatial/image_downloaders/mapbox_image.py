@@ -22,7 +22,7 @@ class MapboxImageDownloader:
 
     def __init__(
         self,
-        access_token: str = config.MAPBOX_ACCESS_TOKEN,
+        access_token: Optional[str] = None,
         style_id: Optional[str] = None,
         data_store: Optional[DataStore] = None,
     ):
@@ -30,11 +30,13 @@ class MapboxImageDownloader:
         Initialize the downloader with Mapbox credentials
 
         Args:
-            access_token: Mapbox access token
+            access_token: Mapbox access token. None reads ``config.MAPBOX_ACCESS_TOKEN``.
             style_id: Mapbox style ID to use for image download
             data_store: Instance of DataStore for accessing data storage
         """
-        self.access_token = access_token
+        self.access_token = (
+            config.MAPBOX_ACCESS_TOKEN if access_token is None else access_token
+        )
         self.style_id = style_id if style_id else "mapbox/satellite-v9"
         self.data_store = data_store or LocalDataStore()
         self.logger = config.get_logger(self.__class__.__name__)

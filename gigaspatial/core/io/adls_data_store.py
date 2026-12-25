@@ -38,18 +38,20 @@ class ADLSDataStore(DataStore):
     def __init__(
         self,
         container: str = config.ADLS_CONTAINER_NAME,
-        connection_string: str = config.ADLS_CONNECTION_STRING,
+        connection_string: Optional[str] = None,
         account_url: str = config.ADLS_ACCOUNT_URL,
-        sas_token: str = config.ADLS_SAS_TOKEN,
+        sas_token: Optional[str] = None,
     ):
         """
         Initialize the ADLS data store.
 
         Args:
             container: The name of the container in ADLS to interact with.
-            connection_string: Azure storage connection string.
+            connection_string: Azure storage connection string. None reads
+                ``config.ADLS_CONNECTION_STRING``; pass ``""`` to use the SAS token instead.
             account_url: Azure storage account URL.
-            sas_token: SAS token for authentication if connection_string is not provided.
+            sas_token: SAS token for authentication if there is no connection string.
+                None reads ``config.ADLS_SAS_TOKEN``.
 
         Raises:
             ImportError: If 'azure-storage-blob' is not installed.
@@ -60,6 +62,11 @@ class ADLSDataStore(DataStore):
                 "ADLSDataStore requires 'azure-storage-blob'. "
                 "Install it with: pip install 'giga-spatial[azure]'"
             )
+        if connection_string is None:
+            connection_string = config.ADLS_CONNECTION_STRING
+        if sas_token is None:
+            sas_token = config.ADLS_SAS_TOKEN
+
         if connection_string:
             self.blob_service_client = BlobServiceClient.from_connection_string(
                 connection_string
