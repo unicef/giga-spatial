@@ -207,3 +207,14 @@ def test_the_env_file_argument_overrides_the_variable(project, monkeypatch):
     assert Config().HDX_KEY == "from-dotenv"
     assert Config(_env_file=other).HDX_KEY == "from-other"
     assert Config(_env_file=None).HDX_KEY == ""
+
+
+def test_a_subclass_can_name_its_own_env_file(project, monkeypatch):
+    class ProjectConfig(Config):
+        model_config = {"env_file": str(project / ".env")}
+
+    assert ProjectConfig().HDX_KEY == "from-dotenv"
+
+    (project / "other.env").write_text("HDX_KEY=from-other\n")
+    monkeypatch.setenv("GIGASPATIAL_ENV_FILE", str(project / "other.env"))
+    assert ProjectConfig().HDX_KEY == "from-other"

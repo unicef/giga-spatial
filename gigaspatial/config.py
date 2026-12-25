@@ -220,8 +220,8 @@ class Config(BaseSettings):
     )
 
     def __init__(self, **values: Any) -> None:
-        if "_env_file" not in values:
-            values["_env_file"] = _env_file_from_environment()
+        if "_env_file" not in values and (env_file := _env_file_from_environment()):
+            values["_env_file"] = env_file
         super().__init__(**values)
 
     def _mask(self, name: Optional[str], value: Any) -> Any:
