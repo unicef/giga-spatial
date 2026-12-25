@@ -10,7 +10,7 @@ All notable changes to this project will be documented in this file.
 
 -   **Breaking:** `LocalDataStore(base_path)` raises `ValueError` for any path outside `base_path`. A handler given such a store fails if its own `base_path` or `ROOT_DATA_DIR` points elsewhere; it used to write there. `LocalDataStore()` still opens any local path, but `LocalDataStore("")` is now confined to the current directory.
 
--   `MapboxImageDownloader`, `SnowflakeDataStore`, `ADLSDataStore`, and `DBConnection` read credentials left as `None` from `config` when they are created. Passing `None` used to mean no credential; pass `""` for that, for example `ADLSDataStore(connection_string="", ...)` to use a SAS token while `ADLS_CONNECTION_STRING` is set. The `DBConnection.DB_CONFIG` class attribute is gone; use `config.DB_CONFIG`.
+-   **Breaking:** `MapboxImageDownloader`, `SnowflakeDataStore`, `ADLSDataStore`, and `DBConnection` read credentials left as `None` from `config` when they are created. Passing `None` used to mean no credential; pass `""` for that, for example `ADLSDataStore(connection_string="", ...)` to use a SAS token while `ADLS_CONNECTION_STRING` is set. The `DBConnection.DB_CONFIG` class attribute is gone; use `config.DB_CONFIG`.
 
 ### Security
 
@@ -22,7 +22,7 @@ All notable changes to this project will be documented in this file.
 
 ### Documentation
 
--   `docs/llms.txt` now covers every dataset class exported in v0.15.0, the terrain and RF pages, and the API pages, and describes handlers and fetchers as the glossary does.
+-   `docs/llms.txt` now covers everything `gigaspatial` exported in v0.15.0, the spatial network and terrain and RF pages, and the API pages, and describes handlers and fetchers as the glossary does.
 
 ## [v0.15.0] - 2026-12-24
 
