@@ -240,13 +240,13 @@ class S2Cells(BaseModel):
     def filter_cells(self, cells: Iterable[int]) -> "S2Cells":
         """Filter cells by a given set of cell IDs."""
         original_count = len(self.cells)
-        incoming_count = len(list(cells))
+        incoming = set(cells)
 
         self.logger.info(
-            f"Filtering {original_count} cells with an incoming set of {incoming_count} cells."
+            f"Filtering {original_count} cells with an incoming set of {len(incoming)} cells."
         )
 
-        filtered_cells = list(set(self.cells) & set(cells))
+        filtered_cells = list(set(self.cells) & incoming)
         self.logger.info(f"Resulting in {len(filtered_cells)} filtered cells.")
 
         return S2Cells(

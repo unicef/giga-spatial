@@ -284,14 +284,12 @@ class H3Hexagons(BaseModel):
             A new H3Hexagons instance containing only the intersecting cells.
         """
         original_count = len(self.hexagons)
-        incoming_count = len(
-            list(hexagons)
-        )  # Convert to list to get length if it's an iterator
+        incoming = set(hexagons)
 
         self.logger.info(
-            f"Filtering {original_count} hexagons with an incoming set of {incoming_count} hexagons."
+            f"Filtering {original_count} hexagons with an incoming set of {len(incoming)} hexagons."
         )
-        filtered_hexagons = list(set(self.hexagons) & set(hexagons))
+        filtered_hexagons = list(set(self.hexagons) & incoming)
         self.logger.info(f"Resulting in {len(filtered_hexagons)} filtered hexagons.")
         return H3Hexagons(
             resolution=self.resolution,

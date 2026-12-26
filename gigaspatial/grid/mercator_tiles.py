@@ -245,14 +245,12 @@ class MercatorTiles(BaseModel):
             A new MercatorTiles instance containing only the intersecting tiles.
         """
         original_count = len(self.quadkeys)
-        incoming_count = len(
-            list(quadkeys)
-        )  # Convert to list to get length if it's an iterator
+        incoming = set(quadkeys)
 
         self.logger.info(
-            f"Filtering {original_count} quadkeys with an incoming set of {incoming_count} quadkeys."
+            f"Filtering {original_count} quadkeys with an incoming set of {len(incoming)} quadkeys."
         )
-        filtered_quadkeys = list(set(self.quadkeys) & set(quadkeys))
+        filtered_quadkeys = list(set(self.quadkeys) & incoming)
         self.logger.info(f"Resulting in {len(filtered_quadkeys)} filtered quadkeys.")
         return MercatorTiles(
             zoom_level=self.zoom_level,
