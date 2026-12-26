@@ -23,5 +23,10 @@ These records explain decisions that are hard to reverse or surprising without c
 | [0017](0017-shared-geodesy-and-earth-radii.md) | Geodesy helpers live in internal `processing.geodesy`; distances use osmnx's 6,371,009 m radius, ITU-R code keeps 6,371 km, and nearest neighbours use a KD-tree on 3D unit vectors. |
 | [0018](0018-nearest-targets-subnetwork.md) | `SpatialNetwork.nearest_targets_subnetwork` returns the union of shortest paths from each origin to its `k` nearest targets within `max_distance`, not a Steiner tree, so each selected pair keeps its network distance. |
 | [0019](0019-edge-speeds-and-travel-times.md) | `SpatialNetwork` computes `speed_kph` and `travel_time` itself, following osmnx's names and imputation order. `travel_time` always adds up like `length`, and the default weight stays `length`. |
+| [0020](0020-mcp-server-task-tools.md) | The optional MCP server offers six task tools with `tools/list` at 2,000 tokens or fewer. It runs no code or SQL from the model. |
+| [0021](0021-mcp-workspace-and-artifacts.md) | MCP tools write results to a workspace and return a summary with a `gigaspatial://artifacts/<id>` URI. Rows of a user's file never appear in a response. |
+| [0022](0022-mcp-offline-data-manifest.md) | The MCP server is always offline: tools load datasets by path from a manifest and refuse requests outside their coverage. A separate `fetch` command downloads data. |
+| [0023](0023-mcp-exported-python.md) | Each MCP artifact has a Python script made by a template from the same typed step that the tool ran. |
+| [0024](0024-packaged-agent-skill.md) | One agent skill ships inside the package at `gigaspatial/skills/`, so it matches the installed version. |
 
 For the longer spatial networks and OSM roads write-up, see [Spatial networks and OSM roads: design and algorithms](../design/spatial-networks-decisions.md).

@@ -204,3 +204,19 @@ _Avoid_: temp file, intermediate file, merged file (unless it is one)
 **Working file**:
 The one raster file a processor reads: either a stored file or a derived file.
 _Avoid_: active raster, raster source, temp file
+
+**Workspace**:
+The one folder an MCP server works in. It holds the user's input files and the artifacts made from them.
+_Avoid_: project, data store (which keeps a dataset's files), session
+
+**Artifact**:
+A result an MCP tool saved in the workspace, with a summary that describes it without showing its rows. It is private when any of its inputs is the user's own file.
+_Avoid_: output, handle, resource (for the result itself)
+
+**Data manifest**:
+The list of dataset files an MCP server may use, with each file's coverage, year, and licence.
+_Avoid_: catalogue, index, registry
+
+**Coverage**:
+The area a dataset file has data for. Inside it, a missing value is a real gap; outside it, the file says nothing.
+_Avoid_: extent, bounding box, bounds
