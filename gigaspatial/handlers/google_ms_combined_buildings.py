@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import numpy as np
 import pandas as pd
 import geopandas as gpd
@@ -7,6 +8,7 @@ from pydantic import Field, ConfigDict
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional, Literal, List, Union, Dict
+import pyarrow as pa
 import pyarrow.parquet as pq
 import shapely
 import logging
@@ -542,6 +544,78 @@ class GoogleMSBuildingsReader(BaseHandlerReader):
             raise
 
 
+def _extract_geo_metadata(parquet_file: pq.ParquetFile) -> Optional[dict]:
+    """Return decoded GeoParquet ``geo`` metadata dict if present on ``parquet_file``."""
+    schema_meta = parquet_file.schema_arrow.metadata
+    if schema_meta and b"geo" in schema_meta:
+        return json.loads(schema_meta[b"geo"].decode("utf-8"))
+    # PyArrow can omit raw Parquet footer metadata from schema_arrow.metadata
+    # for files created by tools such as GDAL (ARROW-16688).
+    file_meta = (
+        parquet_file.metadata.metadata if parquet_file.metadata is not None else None
+    )
+    if file_meta and b"geo" in file_meta:
+        return json.loads(file_meta[b"geo"].decode("utf-8"))
+    return None
+
+
+def _resolve_geometry_column(schema: pa.Schema, geo_meta: Optional[dict]) -> str:
+    """Return the geometry column name to read from a Parquet schema."""
+    if geo_meta is not None:
+        primary = geo_meta.get("primary_column")
+        if isinstance(primary, str) and primary in schema.names:
+            return primary
+    if "geometry" in schema.names:
+        return "geometry"
+    raise ValueError(
+        f"Geometry column 'geometry' not found in Parquet schema: {schema.names}"
+    )
+
+
+def _is_wkb_binary_type(col_type: pa.DataType) -> bool:
+    """Return True for Arrow binary types that store WKB directly."""
+    return (
+        pa.types.is_binary(col_type)
+        or pa.types.is_large_binary(col_type)
+        or (hasattr(pa.types, "is_binary_view") and pa.types.is_binary_view(col_type))
+    )
+
+
+def _decode_geometry_chunk(
+    chunk_table: pa.Table, geometry_col: str, geo_meta: Optional[dict]
+) -> np.ndarray:
+    """Decode a single-column Arrow geometry chunk (WKB or GeoArrow) to Shapely objects."""
+    col = chunk_table.column(geometry_col)
+    if _is_wkb_binary_type(col.type):
+        return shapely.from_wkb(col)
+
+    field = chunk_table.schema.field(geometry_col)
+    has_geoarrow_ext = (
+        field.metadata is not None
+        and field.metadata.get(b"ARROW:extension:name", b"").startswith(b"geoarrow.")
+    ) or (
+        isinstance(col.type, pa.ExtensionType)
+        and col.type.extension_name.startswith("geoarrow.")
+    )
+
+    if not has_geoarrow_ext and geo_meta is not None:
+        encoding = geo_meta.get("columns", {}).get(geometry_col, {}).get("encoding")
+        if isinstance(encoding, str) and encoding:
+            ext_name = (
+                encoding
+                if encoding.startswith("geoarrow.")
+                else f"geoarrow.{encoding.lower()}"
+            )
+            new_meta = dict(field.metadata or {})
+            new_meta[b"ARROW:extension:name"] = ext_name.encode("utf-8")
+            field = field.with_metadata(new_meta)
+
+    geom_table = pa.Table.from_arrays([col], schema=pa.schema([field]))
+    return gpd.GeoDataFrame.from_arrow(geom_table, geometry=geometry_col)[
+        geometry_col
+    ].to_numpy()
+
+
 class GoogleMSBuildingsHandler(BaseHandler):
     """
     Handler for Google-Microsoft Combined Buildings Dataset.
@@ -675,12 +749,83 @@ class GoogleMSBuildingsHandler(BaseHandler):
         paths = self.reader.resolve_source_paths(source, **kwargs)
         return [int(p.stem) for p in paths]
 
+    @staticmethod
+    def _centroid_cache_path(file_path: Path) -> Path:
+        return file_path.with_name(f"{file_path.stem}_centroids.npz")
+
+    def _compute_centroids(self, file_path: Path) -> np.ndarray:
+        """Compute float32 ``(N, 2)`` centroids from a WKB or GeoArrow Parquet file."""
+        with self.data_store.open(file_path, "rb") as f:
+            parquet_file = pq.ParquetFile(f)
+            schema = parquet_file.schema_arrow
+            geo_meta = _extract_geo_metadata(parquet_file)
+            geometry_col = _resolve_geometry_column(schema, geo_meta)
+
+            all_coords = []
+            # Iterate over row groups to prevent OOM errors on large countries
+            for i in range(parquet_file.num_row_groups):
+                chunk_table = parquet_file.read_row_group(i, columns=[geometry_col])
+                if chunk_table.num_rows == 0:
+                    continue
+
+                geoms = _decode_geometry_chunk(chunk_table, geometry_col, geo_meta)
+                centroids = shapely.centroid(geoms)
+                coords = np.column_stack(
+                    (shapely.get_x(centroids), shapely.get_y(centroids))
+                ).astype(np.float32)
+                all_coords.append(coords)
+
+        if not all_coords:
+            return np.empty((0, 2), dtype=np.float32)
+        return np.vstack(all_coords)
+
+    def _write_centroid_cache(self, cache_path: Path, coords: np.ndarray) -> None:
+        """Persist ``coords`` to ``cache_path``, removing partial output on failure."""
+        opened = False
+        try:
+            with self.data_store.open(cache_path, "wb") as out_f:
+                opened = True
+                np.savez_compressed(out_f, coords=coords)
+        except BaseException:
+            if opened:
+                try:
+                    self.data_store.remove(cache_path)
+                except OSError:
+                    pass
+            raise
+
+    def _compute_and_cache_centroids(
+        self,
+        file_path: Path,
+        cache_path: Path,
+        *,
+        allow_cache_write_error: bool,
+    ) -> np.ndarray:
+        """Compute centroids for ``file_path`` and write ``cache_path`` when possible."""
+        self.logger.info(f"Generating centroid cache for {file_path}")
+        coords = self._compute_centroids(file_path)
+
+        try:
+            self._write_centroid_cache(cache_path, coords)
+            self.logger.info(
+                f"Successfully cached {len(coords)} centroids to {cache_path}"
+            )
+        except OSError as exc:
+            if not allow_cache_write_error:
+                raise
+            self.logger.warning(
+                f"Could not write centroid cache {cache_path} ({exc}); "
+                "skipping caching and returning computed centroids in memory."
+            )
+
+        return coords
+
     def generate_centroid_cache(
         self, source, force: bool = False, **kwargs
     ) -> List[Path]:
         """
         Converts heavy building polygon parquet files into lightweight .npz
-        coordinate caches containing centroids, saving them to the datastore.
+        coordinate caches containing centroids, saving them to the data store.
         """
         if not self.ensure_data_available(source, **kwargs):
             raise RuntimeError("Could not ensure data availability for loading")
@@ -693,50 +838,15 @@ class GoogleMSBuildingsHandler(BaseHandler):
 
         for file_path in processed_paths:
             file_path = Path(file_path)
-            cache_path = Path(str(file_path).replace(".parquet", "_centroids.npz"))
+            cache_path = self._centroid_cache_path(file_path)
 
             if not force and self.data_store.file_exists(cache_path):
                 self.logger.info(f"Centroid cache already exists: {cache_path}")
                 cache_paths.append(cache_path)
                 continue
 
-            self.logger.info(f"Generating centroid cache for {file_path}")
-
-            # 1. Open the local/remote parquet file using PyArrow directly to stream row groups
-            with self.data_store.open(file_path, "rb") as f:
-                parquet_file = pq.ParquetFile(f)
-
-                all_coords = []
-
-                # 2. Iterate over row groups to prevent OOM errors on large countries
-                for i in range(parquet_file.num_row_groups):
-                    # Read only geometry
-                    chunk_table = parquet_file.read_row_group(i, columns=["geometry"])
-
-                    # Convert WKB geometry to Shapely objects
-                    geoms = shapely.from_wkb(chunk_table.column("geometry"))
-
-                    # Compute centroids in C-backend
-                    centroids = shapely.centroid(geoms)
-
-                    # Extract x and y, and cast to float32 to halve memory usage
-                    coords = np.vstack(
-                        (shapely.get_x(centroids), shapely.get_y(centroids))
-                    ).T.astype(np.float32)
-
-                    all_coords.append(coords)
-
-            # 3. Concatenate all chunks
-            final_coords = np.vstack(all_coords)
-
-            # 4. Save to DataStore as compressed numpy array
-            save_kwargs = {"coords": final_coords}
-
-            with self.data_store.open(cache_path, "wb") as out_f:
-                np.savez_compressed(out_f, **save_kwargs)
-
-            self.logger.info(
-                f"Successfully cached {len(final_coords)} centroids to {cache_path}"
+            self._compute_and_cache_centroids(
+                file_path, cache_path, allow_cache_write_error=False
             )
             cache_paths.append(cache_path)
 
@@ -747,62 +857,68 @@ class GoogleMSBuildingsHandler(BaseHandler):
     ) -> Dict[str, np.ndarray]:
         """
         Loads and concatenates the easy-access centroid caches for a given source.
-        Automatically generates the caches if they do not exist.
+        Automatically computes centroids when caches are missing, caching them in
+        the data store when writable and falling back to in-memory results when
+        writing the cache fails with an ``OSError`` (including
+        ``PermissionError``).
 
         Args:
             source: Country name, ISO code, or explicit stored file paths.
-            force: If True, forces regeneration of the cache.
+            force: If True, forces recomputation of centroids (and cache rewrite
+                when writable).
             **kwargs: Resolve and download options.
 
         Returns:
             Dictionary containing combined numpy arrays (e.g., {'coords': np.ndarray})
         """
         # 1. Resolve what the base parquet files *should* be for this source
-        processed_paths = self.reader.resolve_source_paths(
-            source, **self.select_options(kwargs, self.config)
-        )
+        processed_paths = [
+            Path(p)
+            for p in self.reader.resolve_source_paths(
+                source, **self.select_options(kwargs, self.config)
+            )
+        ]
 
         if not processed_paths:
             self.logger.warning("No valid paths to load centroids from.")
-            return {"coords": np.array([])}
+            return {"coords": np.empty((0, 2), dtype=np.float32)}
 
-        # 2. Determine expected cache paths
-        expected_cache_paths = [
-            Path(str(p).replace(".parquet", "_centroids.npz")) for p in processed_paths
-        ]
-
-        # 3. Check if all required caches exist
+        # 2. Ensure source Parquet files exist when any cache must be computed
         missing_caches = [
-            p for p in expected_cache_paths if not self.data_store.file_exists(p)
+            self._centroid_cache_path(p)
+            for p in processed_paths
+            if not self.data_store.file_exists(self._centroid_cache_path(p))
         ]
 
-        # 4. Generate if missing or forced
         if missing_caches or force:
             if missing_caches:
                 self.logger.info(
-                    f"Missing {len(missing_caches)} centroid caches. Triggering generation..."
+                    f"Missing {len(missing_caches)} centroid caches. Computing centroids..."
                 )
+            if not self.ensure_data_available(source, **kwargs):
+                raise RuntimeError("Could not ensure data availability for loading")
 
-            cache_paths = self.generate_centroid_cache(source, force=force, **kwargs)
-        else:
-            cache_paths = expected_cache_paths
+        # 3. Load cached arrays or compute centroids on the fly
+        combined_data: Dict[str, List[np.ndarray]] = defaultdict(list)
 
-        # 5. Load and combine the arrays from all cache files
-        self.logger.info(f"Loading data from {len(cache_paths)} centroid caches...")
+        for file_path in processed_paths:
+            cache_path = self._centroid_cache_path(file_path)
 
-        combined_data = defaultdict(list)
+            if not force and self.data_store.file_exists(cache_path):
+                with self.data_store.open(cache_path, "rb") as f:
+                    with np.load(f) as data:
+                        # Dynamically append whatever keys are in the .npz file
+                        # (Currently just 'coords', but safe if we add other fields later)
+                        for key in data.files:
+                            combined_data[key].append(data[key])
+                continue
 
-        for cache_path in cache_paths:
-            with self.data_store.open(cache_path, "rb") as f:
-                # Load the .npz file
-                data = np.load(f)
+            coords = self._compute_and_cache_centroids(
+                file_path, cache_path, allow_cache_write_error=True
+            )
+            combined_data["coords"].append(coords)
 
-                # Dynamically append whatever keys are in the .npz file
-                # (Currently just 'coords', but safe if we add other fields like 'confidence' later)
-                for key in data.files:
-                    combined_data[key].append(data[key])
-
-        # 6. Stack the lists into final, unified Numpy arrays
+        # 4. Stack the lists into final, unified Numpy arrays
         final_result = {}
         for key, arrays in combined_data.items():
             if not arrays:

@@ -14,6 +14,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   `GoogleMSBuildingsHandler.load_centroids` now decodes GeoArrow-encoded GeoParquet geometry columns (in addition to WKB binary), handles empty Parquet files, and falls back to returning centroids in memory with a warning when writing `*_centroids.npz` fails with `PermissionError` or `OSError` (for example in a read-only data directory). `GoogleMSBuildingsEngine.count_buildings_in_zones` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` now raise `RuntimeError` with the failing file path when `load_centroids` fails instead of silently returning zero counts or `inf` distances.
+
 -   H3, S2 and Mercator grid filters now retain matching cells when given an iterator or generator.
 
 -   `H3Hexagons.from_geometry` now deduplicates H3 cells in order, so multi-part geometries whose parts overlap the same cells no longer make `H3ViewGenerator` fail with a duplicate zone-ID `ValueError`. Bumped the `h3` dependency floor to `>=4.5.1` for upstream `h3-py` fixes on multi-polygon duplicates, empty polygons, closed rings, and antimeridian handling.

@@ -161,6 +161,18 @@ class GoogleMSBuildingsEngine:
             jobs.append((filepath, group.poi_id.values))
         return jobs
 
+    @staticmethod
+    def _load_building_centroids(handler, filepath: Path, logger) -> np.ndarray:
+        """Load centroid coordinates for ``filepath`` or raise with file context."""
+        try:
+            centroid_data = handler.load_centroids(filepath)
+            return centroid_data.get("coords", np.empty((0, 2), dtype=np.float32))
+        except Exception as exc:
+            logger.error(f"Failed to load building centroids from {filepath}: {exc}")
+            raise RuntimeError(
+                f"Failed to load building centroids from {filepath}: {exc}"
+            ) from exc
+
     # -----------------------------
     # Zonal: count buildings
     # -----------------------------
@@ -184,6 +196,10 @@ class GoogleMSBuildingsEngine:
 
         Returns:
             BuildingCountsResult containing the per-zone counts.
+
+        Raises:
+            ValueError: If ``zones_gdf`` does not have a defined CRS.
+            RuntimeError: If loading or decoding building centroids fails for any file.
         """
         from shapely.strtree import STRtree
 
@@ -207,39 +223,35 @@ class GoogleMSBuildingsEngine:
         logger.info(f"Processing {len(jobs_list)} building file(s)...")
 
         for filepath, zone_ids, is_single_file in jobs_list:
-            try:
-                # Load lightweight numpy centroids instead of heavy parquet files
-                centroid_data = handler.load_centroids(filepath)
-                b_coords = centroid_data.get("coords", np.array([]))
+            # Load lightweight numpy centroids instead of heavy parquet files
+            b_coords = cls._load_building_centroids(handler, filepath, logger)
 
-                if len(b_coords) == 0:
-                    logger.debug(f"No buildings in {filepath.name}")
-                    continue
+            if len(b_coords) == 0:
+                logger.debug(f"No buildings in {filepath.name}")
+                continue
 
-                subset_zones = zones_aligned.loc[
-                    zones_aligned.zone_id.isin(zone_ids)
-                ].copy()
-                subset_zones = subset_zones.reset_index(drop=True)
+            subset_zones = zones_aligned.loc[
+                zones_aligned.zone_id.isin(zone_ids)
+            ].copy()
+            subset_zones = subset_zones.reset_index(drop=True)
 
-                # Instantly vectorize 2D numpy array into Shapely C-struct points
-                points = shapely.points(b_coords[:, 0], b_coords[:, 1])
-                tree = STRtree(points)
+            # Instantly vectorize 2D numpy array into Shapely C-struct points
+            points = shapely.points(b_coords[:, 0], b_coords[:, 1])
+            tree = STRtree(points)
 
-                zone_idxs, _ = tree.query(subset_zones.geometry, predicate="intersects")
-                building_counts = np.bincount(zone_idxs, minlength=len(subset_zones))
+            zone_idxs, _ = tree.query(subset_zones.geometry, predicate="intersects")
+            building_counts = np.bincount(zone_idxs, minlength=len(subset_zones))
 
-                zone_id_array = subset_zones.zone_id.values
-                if is_single_file:
-                    global_counts.loc[zone_id_array] = building_counts
-                else:
-                    global_counts.loc[zone_id_array] += building_counts
+            zone_id_array = subset_zones.zone_id.values
+            if is_single_file:
+                global_counts.loc[zone_id_array] = building_counts
+            else:
+                global_counts.loc[zone_id_array] += building_counts
 
-                updated_zones = int((building_counts > 0).sum())
-                logger.info(
-                    f"Processed {filepath.name} - {updated_zones}/{len(subset_zones)} zones have buildings"
-                )
-            except Exception as e:
-                logger.error(f"Failed to process {filepath.name}: {str(e)}")
+            updated_zones = int((building_counts > 0).sum())
+            logger.info(
+                f"Processed {filepath.name} - {updated_zones}/{len(subset_zones)} zones have buildings"
+            )
 
         return BuildingCountsResult(counts=global_counts)
 
@@ -270,9 +282,9 @@ class GoogleMSBuildingsEngine:
             NearestBuildingsResult containing distances in meters.
 
         Raises:
-            ValueError: If a POI or a building centroid has a non-finite
-                latitude or longitude. A file whose centroids fail to load is
-                logged and skipped.
+            ValueError: If ``pois_gdf`` does not have a defined CRS, or if a POI
+                or a building centroid has a non-finite latitude or longitude.
+            RuntimeError: If loading or decoding building centroids fails for any file.
         """
         logger = logger or LOGGER
         pois_aligned = cls._align_to_buildings_crs(pois_gdf, name="pois_gdf")
@@ -297,13 +309,8 @@ class GoogleMSBuildingsEngine:
         logger.info(f"Processing {len(jobs)} building file(s)...")
 
         for filepath, poi_ids, is_single_file in jobs:
-            try:
-                # Load lightweight numpy centroids
-                centroid_data = handler.load_centroids(filepath)
-                b_coords = centroid_data.get("coords", np.array([]))
-            except Exception as e:
-                logger.error(f"Failed to process {filepath.name}: {str(e)}")
-                continue
+            # Load lightweight numpy centroids
+            b_coords = cls._load_building_centroids(handler, filepath, logger)
 
             if len(b_coords) == 0:
                 logger.debug(f"No buildings in {filepath.name}")

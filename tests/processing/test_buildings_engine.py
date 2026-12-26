@@ -1,7 +1,10 @@
-"""Regression tests for CRS alignment in GoogleMSBuildingsEngine."""
+"""Regression tests for GoogleMSBuildingsEngine and centroid loading."""
 
 from __future__ import annotations
 
+import errno
+import logging
+import os
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,13 +12,15 @@ from typing import Dict, Iterable, Sequence
 
 import geopandas as gpd
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import rasterio
 from pyproj import CRS
 from rasterio.transform import from_bounds
-from shapely.geometry import Point, Polygon, box
+from shapely.geometry import MultiPolygon, Point, Polygon, box
 
-from gigaspatial import ZonalViewGenerator
+from gigaspatial import GoogleMSBuildingsHandler, ZonalViewGenerator
 from gigaspatial.core.io.local_data_store import LocalDataStore
 from gigaspatial.grid.s2 import S2Cells
 from gigaspatial.processing.buildings_engine import GoogleMSBuildingsEngine
@@ -547,4 +552,378 @@ def test_nearest_buildings_to_pois_raises_on_non_finite_coordinates(tmp_path):
     with pytest.raises(ValueError, match="1 of 2 query rows"):
         GoogleMSBuildingsEngine.nearest_buildings_to_pois(
             handler=handler, building_files=building_files, pois_gdf=pois, search_radius_m=500.0
+        )
+
+
+def _kigali_building_footprints_gdf(multipolygon: bool = False) -> gpd.GeoDataFrame:
+    """Small square building footprints centered at each Kigali building coordinate."""
+    half = 0.0002
+    geoms = []
+    for lon, lat in _kigali_building_coords():
+        poly = box(lon - half, lat - half, lon + half, lat + half)
+        geoms.append(MultiPolygon([poly]) if multipolygon else poly)
+    return gpd.GeoDataFrame(
+        {
+            "bf_source": ["google"] * len(geoms),
+            "confidence": [0.9] * len(geoms),
+            "geometry": geoms,
+        },
+        crs="EPSG:4326",
+    )
+
+
+def _write_geoarrow_without_field_extension(
+    gdf: gpd.GeoDataFrame, path: Path, *, footer_meta_only: bool = False
+) -> None:
+    """Write a GeoParquet 1.1 GeoArrow file whose Arrow field lacks extension metadata."""
+    tmp_file = path.with_suffix(".tmp.parquet")
+    gdf.to_parquet(
+        tmp_file,
+        geometry_encoding="geoarrow",
+        schema_version="1.1.0",
+        row_group_size=2,
+    )
+    table = pq.read_table(tmp_file)
+    geom_idx = table.schema.get_field_index("geometry")
+    stripped_field = table.schema.field(geom_idx).with_metadata(None)
+    if footer_meta_only:
+        geo_bytes = table.schema.metadata[b"geo"]
+        clean_schema = pa.schema([stripped_field])
+        clean_table = pa.Table.from_arrays([table.column(geom_idx)], schema=clean_schema)
+        with pq.ParquetWriter(path, clean_schema) as writer:
+            writer.write_table(clean_table, row_group_size=2)
+            writer.add_key_value_metadata({b"geo": geo_bytes})
+    else:
+        stripped_table = pa.Table.from_arrays(
+            table.columns, schema=table.schema.set(geom_idx, stripped_field)
+        )
+        pq.write_table(stripped_table, path, row_group_size=2)
+    tmp_file.unlink()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "wkb",
+        "geoarrow_polygon",
+        "geoarrow_multipolygon",
+        "geoarrow_meta_only",
+        "geoarrow_footer_meta_only",
+    ],
+)
+def test_load_centroids_and_count_buildings_supports_wkb_and_geoarrow(
+    tmp_path, variant: str
+):
+    parquet_path = tmp_path / f"buildings_{variant}.parquet"
+    if variant == "wkb":
+        _kigali_building_footprints_gdf().to_parquet(
+            parquet_path, geometry_encoding="WKB", schema_version="1.1.0", row_group_size=2
+        )
+    elif variant == "geoarrow_polygon":
+        _kigali_building_footprints_gdf().to_parquet(
+            parquet_path,
+            geometry_encoding="geoarrow",
+            schema_version="1.1.0",
+            row_group_size=2,
+        )
+    elif variant == "geoarrow_multipolygon":
+        _kigali_building_footprints_gdf(multipolygon=True).to_parquet(
+            parquet_path,
+            geometry_encoding="geoarrow",
+            schema_version="1.1.0",
+            row_group_size=2,
+        )
+    elif variant == "geoarrow_meta_only":
+        _write_geoarrow_without_field_extension(
+            _kigali_building_footprints_gdf(), parquet_path
+        )
+    elif variant == "geoarrow_footer_meta_only":
+        _write_geoarrow_without_field_extension(
+            _kigali_building_footprints_gdf(), parquet_path, footer_meta_only=True
+        )
+        assert pq.ParquetFile(parquet_path).schema_arrow.metadata is None
+
+    store = LocalDataStore(base_path=tmp_path)
+    handler = GoogleMSBuildingsHandler(data_store=store, base_path=tmp_path)
+
+    loaded = handler.load_centroids(parquet_path)
+    coords = loaded["coords"]
+    expected_coords = np.array(_kigali_building_coords(), dtype=np.float32)
+
+    assert coords.dtype == np.float32
+    assert coords.shape == expected_coords.shape
+    np.testing.assert_allclose(coords, expected_coords, rtol=0, atol=1e-5)
+
+    res = GoogleMSBuildingsEngine.count_buildings_in_zones(
+        handler=handler,
+        building_files=[parquet_path],
+        zones_gdf=_kigali_zones_4326(),
+    )
+    assert res.counts.to_dict() == {
+        "zone_nw": 2,
+        "zone_ne": 1,
+        "zone_sw": 3,
+        "zone_empty": 0,
+    }
+
+
+@pytest.mark.parametrize("empty_kind", ["empty_wkb_row_group", "zero_row_groups_geoarrow"])
+def test_load_centroids_and_count_buildings_handles_empty_parquet(
+    tmp_path, empty_kind: str
+):
+    parquet_path = tmp_path / f"{empty_kind}.parquet"
+    if empty_kind == "empty_wkb_row_group":
+        gpd.GeoDataFrame(geometry=[], crs="EPSG:4326").to_parquet(parquet_path)
+    else:
+        sample = tmp_path / "sample.parquet"
+        _kigali_building_footprints_gdf().to_parquet(
+            sample, geometry_encoding="geoarrow", schema_version="1.1.0"
+        )
+        geoarrow_schema = pq.ParquetFile(sample).schema_arrow
+        sample.unlink()
+        with pq.ParquetWriter(parquet_path, geoarrow_schema):
+            pass
+        assert pq.ParquetFile(parquet_path).num_row_groups == 0
+
+    store = LocalDataStore(base_path=tmp_path)
+    handler = GoogleMSBuildingsHandler(data_store=store, base_path=tmp_path)
+
+    loaded = handler.load_centroids(parquet_path)
+    assert loaded["coords"].dtype == np.float32
+    assert loaded["coords"].shape == (0, 2)
+
+    res = GoogleMSBuildingsEngine.count_buildings_in_zones(
+        handler=handler,
+        building_files=[parquet_path],
+        zones_gdf=_kigali_zones_4326(),
+    )
+    assert res.counts.to_dict() == {
+        "zone_nw": 0,
+        "zone_ne": 0,
+        "zone_sw": 0,
+        "zone_empty": 0,
+    }
+
+
+@pytest.mark.parametrize("encoding", ["WKB", "geoarrow"])
+def test_load_centroids_and_count_buildings_in_read_only_directory(
+    tmp_path, caplog, encoding: str
+):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("Root user bypasses POSIX directory permission bits")
+
+    ro_dir = tmp_path / f"readonly_{encoding.lower()}"
+    ro_dir.mkdir()
+    parquet_path = ro_dir / "1863544940609404928.parquet"
+    cache_path = ro_dir / "1863544940609404928_centroids.npz"
+
+    _kigali_building_footprints_gdf().to_parquet(
+        parquet_path, geometry_encoding=encoding, schema_version="1.1.0"
+    )
+    parquet_path.chmod(0o444)
+    ro_dir.chmod(0o555)
+
+    try:
+        store = LocalDataStore(base_path=ro_dir)
+        handler = GoogleMSBuildingsHandler(data_store=store, base_path=ro_dir)
+
+        with caplog.at_level(logging.WARNING):
+            loaded = handler.load_centroids(parquet_path)
+
+        coords = loaded["coords"]
+        expected_coords = np.array(_kigali_building_coords(), dtype=np.float32)
+        assert coords.dtype == np.float32
+        assert coords.shape == expected_coords.shape
+        np.testing.assert_allclose(coords, expected_coords, rtol=0, atol=1e-5)
+        assert not cache_path.exists()
+        assert any(
+            rec.levelno == logging.WARNING and "cache" in rec.message.lower()
+            for rec in caplog.records
+        )
+
+        res = GoogleMSBuildingsEngine.count_buildings_in_zones(
+            handler=handler,
+            building_files=[parquet_path],
+            zones_gdf=_kigali_zones_4326(),
+        )
+        assert res.counts.to_dict() == {
+            "zone_nw": 2,
+            "zone_ne": 1,
+            "zone_sw": 3,
+            "zone_empty": 0,
+        }
+        assert not cache_path.exists()
+    finally:
+        ro_dir.chmod(0o755)
+        parquet_path.chmod(0o644)
+
+
+def test_load_centroids_skips_cache_on_oserror_and_cleans_partial_write(
+    tmp_path, caplog
+):
+    parquet_path = tmp_path / "1863544940609404928.parquet"
+    cache_path = tmp_path / "1863544940609404928_centroids.npz"
+    _kigali_building_footprints_gdf().to_parquet(
+        parquet_path, geometry_encoding="WKB", schema_version="1.1.0"
+    )
+
+    class ReadOnlyOpenStore(LocalDataStore):
+        def open(self, path, mode="r", encoding=None):
+            if "w" in mode:
+                raise OSError(errno.EROFS, "Read-only file system", str(path))
+            return super().open(path, mode=mode, encoding=encoding)
+
+    handler = GoogleMSBuildingsHandler(
+        data_store=ReadOnlyOpenStore(base_path=tmp_path), base_path=tmp_path
+    )
+    with caplog.at_level(logging.WARNING):
+        loaded = handler.load_centroids(parquet_path)
+
+    expected_coords = np.array(_kigali_building_coords(), dtype=np.float32)
+    assert loaded["coords"].dtype == np.float32
+    np.testing.assert_allclose(loaded["coords"], expected_coords, rtol=0, atol=1e-5)
+    assert not cache_path.exists()
+    assert any(
+        rec.levelno == logging.WARNING and "cache" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+    counts_res = GoogleMSBuildingsEngine.count_buildings_in_zones(
+        handler=handler,
+        building_files=[parquet_path],
+        zones_gdf=_kigali_zones_4326(),
+    )
+    assert counts_res.counts.to_dict() == {
+        "zone_nw": 2,
+        "zone_ne": 1,
+        "zone_sw": 3,
+        "zone_empty": 0,
+    }
+    assert not cache_path.exists()
+
+    class FailingWriteHandle:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    class MidWriteFailStore(LocalDataStore):
+        def open(self, path, mode="r", encoding=None):
+            handle = super().open(path, mode=mode, encoding=encoding)
+            if "w" in mode:
+                return FailingWriteHandle(handle)
+            return handle
+
+    caplog.clear()
+    mid_fail_handler = GoogleMSBuildingsHandler(
+        data_store=MidWriteFailStore(base_path=tmp_path), base_path=tmp_path
+    )
+    with caplog.at_level(logging.WARNING):
+        loaded_mid = mid_fail_handler.load_centroids(parquet_path)
+
+    np.testing.assert_allclose(loaded_mid["coords"], expected_coords, rtol=0, atol=1e-5)
+    assert not cache_path.exists()
+    assert any(
+        rec.levelno == logging.WARNING and "cache" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+
+def _make_failing_load_inputs(
+    tmp_path: Path, single_file: bool, exc: Exception
+) -> tuple[list[Path], Path, SimpleNamespace]:
+    """Build single- or multi-tile inputs where one tile's ``load_centroids`` raises ``exc``."""
+    coords = _kigali_building_coords()
+    if single_file:
+        fp = tmp_path / "1863544940609404928.parquet"
+        fp.write_bytes(b"")
+        building_files = [fp]
+        centroids_by_file = {fp: np.array(coords, dtype=float)}
+        failing_fp = fp
+    else:
+        building_files, centroids_by_file = _synthetic_s2_building_tiles(tmp_path, coords)
+        assert len(building_files) >= 2
+        failing_fp = building_files[-1]
+
+    def failing_load(path):
+        if Path(path) == failing_fp:
+            raise exc
+        return {"coords": centroids_by_file[Path(path)]}
+
+    return building_files, failing_fp, SimpleNamespace(load_centroids=failing_load)
+
+
+@pytest.mark.parametrize("single_file", [True, False])
+def test_count_buildings_in_zones_raises_on_load_centroids_failure(
+    tmp_path, single_file: bool
+):
+    original_exc = ValueError("corrupt geometry chunk")
+    building_files, failing_fp, handler = _make_failing_load_inputs(
+        tmp_path, single_file, original_exc
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        GoogleMSBuildingsEngine.count_buildings_in_zones(
+            handler=handler,
+            building_files=building_files,
+            zones_gdf=_kigali_zones_4326(),
+        )
+
+    assert str(failing_fp) in str(exc_info.value)
+    assert "corrupt geometry chunk" in str(exc_info.value)
+    assert exc_info.value.__cause__ is original_exc
+
+
+@pytest.mark.parametrize("single_file", [True, False])
+def test_nearest_buildings_to_pois_raises_on_load_centroids_failure(
+    tmp_path, single_file: bool
+):
+    original_exc = OSError("unreadable parquet tile")
+    building_files, failing_fp, handler = _make_failing_load_inputs(
+        tmp_path, single_file, original_exc
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        GoogleMSBuildingsEngine.nearest_buildings_to_pois(
+            handler=handler,
+            building_files=building_files,
+            pois_gdf=_kigali_pois_4326(),
+            search_radius_m=5000.0,
+        )
+
+    assert str(failing_fp) in str(exc_info.value)
+    assert "unreadable parquet tile" in str(exc_info.value)
+    assert exc_info.value.__cause__ is original_exc
+
+
+def test_buildings_engine_raises_on_corrupt_parquet_with_real_handler(tmp_path):
+    corrupt_path = tmp_path / "1863544940609404928.parquet"
+    corrupt_path.write_bytes(b"not a valid parquet file")
+
+    store = LocalDataStore(base_path=tmp_path)
+    handler = GoogleMSBuildingsHandler(data_store=store, base_path=tmp_path)
+
+    with pytest.raises(RuntimeError, match=corrupt_path.name):
+        GoogleMSBuildingsEngine.count_buildings_in_zones(
+            handler=handler,
+            building_files=[corrupt_path],
+            zones_gdf=_kigali_zones_4326(),
+        )
+
+    with pytest.raises(RuntimeError, match=corrupt_path.name):
+        GoogleMSBuildingsEngine.nearest_buildings_to_pois(
+            handler=handler,
+            building_files=[corrupt_path],
+            pois_gdf=_kigali_pois_4326(),
+            search_radius_m=5000.0,
         )
