@@ -119,3 +119,13 @@ def test_get_neighbors_all_works_at_low_levels():
     assert len(all_neighbors.cells) == 8
     assert {CellId(c).level() for c in all_neighbors.cells} == {2}
     assert cell_id not in all_neighbors.cells
+
+
+def test_filter_cells_accepts_one_shot_iterators():
+    grid = S2Cells.from_points([(0.0, 0.0), (30.0, 10.0)], 8)
+    keep = grid.cells[0]
+
+    result = grid.filter_cells(iter([keep, keep]))
+
+    assert result.cells == [keep]
+    assert grid.filter_cells(iter([])).cells == []

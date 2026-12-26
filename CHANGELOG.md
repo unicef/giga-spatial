@@ -14,6 +14,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   H3, S2 and Mercator grid filters now retain matching cells when given an iterator or generator.
+
 -   `H3Hexagons.from_geometry` now deduplicates H3 cells in order, so multi-part geometries whose parts overlap the same cells no longer make `H3ViewGenerator` fail with a duplicate zone-ID `ValueError`. Bumped the `h3` dependency floor to `>=4.5.1` for upstream `h3-py` fixes on multi-polygon duplicates, empty polygons, closed rings, and antimeridian handling.
 
 ### Security

@@ -82,3 +82,13 @@ def test_from_spatial_unsupported_source_raises_type_error(bad_source):
     assert "GeoDataFrame" in message
     assert "geometry" in message.lower()
     assert "Point" in message
+
+
+def test_filter_quadkeys_accepts_one_shot_iterators():
+    grid = MercatorTiles.from_points([(0.0, 0.0), (30.0, 10.0)], 8)
+    keep = grid.quadkeys[0]
+
+    result = grid.filter_quadkeys(iter([keep, keep]))
+
+    assert result.quadkeys == [keep]
+    assert grid.filter_quadkeys(iter([])).quadkeys == []

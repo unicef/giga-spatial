@@ -7,6 +7,8 @@ from gigaspatial import H3Hexagons, S2Cells, MercatorTiles
 from gigaspatial.grid import CountryH3Hexagons
 ```
 
+`filter_hexagons`, `filter_cells` and `filter_quadkeys` accept any iterable of IDs, including a generator. Each filter reads the input once and returns a new grid with the matching IDs.
+
 ::: gigaspatial.grid.h3.H3Hexagons
     options:
       show_source: false

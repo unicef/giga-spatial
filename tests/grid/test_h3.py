@@ -80,3 +80,13 @@ def test_h3_view_generator_initializes_on_multipolygon_with_shared_cells(tmp_pat
 
     assert len(gen.view) > 0
     assert gen.view["zone_id"].is_unique
+
+
+def test_filter_hexagons_accepts_one_shot_iterators():
+    grid = H3Hexagons.from_points([(0.0, 0.0), (30.0, 10.0)], 8)
+    keep = grid.hexagons[0]
+
+    result = grid.filter_hexagons(iter([keep, keep]))
+
+    assert result.hexagons == [keep]
+    assert grid.filter_hexagons(iter([])).hexagons == []
