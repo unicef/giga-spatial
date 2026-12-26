@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 
 -   **Breaking:** `MapboxImageDownloader`, `SnowflakeDataStore`, `ADLSDataStore`, and `DBConnection` read credentials left as `None` from `config` when they are created. Passing `None` used to mean no credential; pass `""` for that, for example `ADLSDataStore(connection_string="", ...)` to use a SAS token while `ADLS_CONNECTION_STRING` is set. The `DBConnection.DB_CONFIG` class attribute is gone; use `config.DB_CONFIG`.
 
+### Fixed
+
+-   `H3Hexagons.from_geometry` now deduplicates H3 cells in order, so multi-part geometries whose parts overlap the same cells no longer make `H3ViewGenerator` fail with a duplicate zone-ID `ValueError`. Bumped the `h3` dependency floor to `>=4.5.1` for upstream `h3-py` fixes on multi-polygon duplicates, empty polygons, closed rings, and antimeridian handling.
+
 ### Security
 
 -   `LocalDataStore(base_path)` blocks `..`, absolute paths, and symlinks that lead outside `base_path`, in every method.

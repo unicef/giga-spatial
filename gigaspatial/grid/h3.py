@@ -190,11 +190,12 @@ class H3Hexagons(BaseModel):
         hexagons = h3.h3shape_to_cells_experimental(
             h3_geom, resolution, contain=contain
         )
+        hexagons = list(dict.fromkeys(hexagons))
 
         cls.logger.info(
             f"Generated {len(hexagons)} hexagons using `{contain}` spatial predicate."
         )
-        return cls(resolution=resolution, hexagons=list(hexagons), **kwargs)
+        return cls(resolution=resolution, hexagons=hexagons, **kwargs)
 
     @classmethod
     def from_points(

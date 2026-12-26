@@ -45,7 +45,7 @@ conda run -n gs-min-deps pip install \
     psutil==6.0.0 tqdm==4.65.0 requests==2.32.4 urllib3==1.26.20 \
     httpx==0.27.0 s3fs==2024.12.0 rasterio==1.3.10 pyogrio==0.9.0 \
     beautifulsoup4==4.12.0 lxml==5.0.0 plotly==5.24.0 mercantile==1.2.1 \
-    h3==4.2.0 s2sphere==0.2.5 pytest
+    h3==4.5.1 s2sphere==0.2.5 pytest
 conda run -n gs-min-deps pip install --no-build-isolation --no-deps -e .
 ```
 
