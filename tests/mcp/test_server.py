@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ from typing import Any
 
 import anyio
 import geopandas as gpd
+import pandas as pd
 import pytest
 from shapely.geometry import Polygon
 
@@ -27,11 +29,14 @@ from gigaspatial.mcp.errors import McpToolError  # noqa: E402
 from gigaspatial.mcp.server import create_mcp_server  # noqa: E402
 from tests.mcp.conftest import (  # noqa: E402
     PRIVATE_MARKERS,
+    SUBPROCESS_ROADS_DEPS_BLOCKER,
     SUBPROCESS_SOCKET_BLOCKER,
+    block_roads_optional_deps,
     readonly_tree,
     write_h3_data_bundle,
     write_manifest_json,
     write_private_marker_csv,
+    write_roads_data_bundle,
     write_sample_data_bundle,
 )
 
@@ -242,16 +247,33 @@ def test_error_handling_domain_schema_and_unexpected_errors(
 def test_read_only_data_dir_produces_identical_tool_results(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    block_roads_optional_deps(monkeypatch)
+    data_dir = write_h3_data_bundle(
+        tmp_path / "data",
+        l_shaped_coverage_polygon,
+        include_roads=True,
+    )
+
+    def _write_inputs(ws_dir: Path) -> None:
+        write_private_marker_csv(ws_dir / "inputs" / "schools.csv")
+        pd.DataFrame(
+            {
+                "clinic_id": ["C0", "C1", "C2"],
+                "latitude": [-1.9490, -1.9450, -1.9550],
+                "longitude": [30.0610, 30.0680, 30.0650],
+            }
+        ).to_csv(ws_dir / "inputs" / "clinics.csv", index=False)
 
     ws_rw = tmp_path / "ws_rw"
     server_rw = create_mcp_server(ws_rw, data_dir=data_dir)
-    write_private_marker_csv(ws_rw / "inputs" / "schools.csv")
+    _write_inputs(ws_rw)
 
-    async def _run_tools(client: ClientSession) -> tuple[dict, dict, dict, dict]:
+    async def _run_tools(client: ClientSession) -> tuple[dict, dict, dict, dict, dict]:
         cat = await client.call_tool("list_catalog", {})
         insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
+        insp_clinics = await client.call_tool("inspect_dataset", {"file_name": "clinics.csv"})
         h3 = await client.call_tool(
             "build_h3_view",
             {
@@ -268,26 +290,41 @@ def test_read_only_data_dir_produces_identical_tool_results(
                 "radius_m": 1000,
             },
         )
-        assert not cat.is_error and not insp.is_error and not h3.is_error and not enriched.is_error
+        roads = await client.call_tool(
+            "analyze_road_network",
+            {
+                "origins": insp.structured_content["artifact"]["uri"],
+                "targets": insp_clinics.structured_content["artifact"]["uri"],
+                "minimise": "travel_time",
+                "nearest_k": 2,
+                "default_speed_kph": 30,
+            },
+        )
+        assert (
+            not cat.is_error
+            and not insp.is_error
+            and not insp_clinics.is_error
+            and not h3.is_error
+            and not enriched.is_error
+            and not roads.is_error
+        )
         return (
             cat.structured_content,
             insp.structured_content,
             h3.structured_content,
             enriched.structured_content,
+            roads.structured_content,
         )
 
-    rw_cat, rw_insp, rw_h3, rw_enriched = _run_in_memory_session(server_rw, _run_tools)
+    rw_results = _run_in_memory_session(server_rw, _run_tools)
 
     with readonly_tree(data_dir):
         ws_ro = tmp_path / "ws_ro"
         server_ro = create_mcp_server(ws_ro, data_dir=data_dir)
-        write_private_marker_csv(ws_ro / "inputs" / "schools.csv")
-        ro_cat, ro_insp, ro_h3, ro_enriched = _run_in_memory_session(server_ro, _run_tools)
+        _write_inputs(ws_ro)
+        ro_results = _run_in_memory_session(server_ro, _run_tools)
 
-    assert ro_cat == rw_cat
-    assert ro_insp == rw_insp
-    assert ro_h3 == rw_h3
-    assert ro_enriched == rw_enriched
+    assert ro_results == rw_results
 
 
 def test_build_h3_view_mcp_tool_public_private_and_refusals(
@@ -492,6 +529,168 @@ def test_enrich_points_mcp_tool_chaining_privacy_and_refusals(
     _run_in_memory_session(server, _exercise)
 
 
+def test_analyze_road_network_mcp_tool_offline_privacy_and_refusals(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+    data_dir = write_roads_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws_dir = tmp_path / "ws"
+    server = create_mcp_server(ws_dir, data_dir=data_dir)
+
+    pd.DataFrame(
+        {
+            "facility_id": [f"MARKER_ID_{i}" for i in range(6)],
+            "facility_name": [f"MARKER_NAME_{i}" for i in range(6)],
+            "tier": ["public", "public", "public", "public", "public", "MARKER_RARE"],
+            "budget": [10111, 20222, 30333, 40444, 50555, 60666],
+            "latitude": [-1.9445, -1.9465, -1.9485, -1.9515, -1.9535, -1.9565],
+            "longitude": [30.0585, 30.0625, 30.0665, 30.0605, 30.0695, 30.0645],
+        }
+    ).to_csv(ws_dir / "inputs" / "origins.csv", index=False)
+    pd.DataFrame(
+        {
+            "clinic_id": ["CLN_0", "CLN_1", "CLN_2"],
+            "latitude": [-1.9490, -1.9450, -1.9550],
+            "longitude": [30.0610, 30.0680, 30.0650],
+        }
+    ).to_csv(ws_dir / "inputs" / "targets.csv", index=False)
+    pd.DataFrame(
+        {
+            "facility_id": ["MARKER_ID_9"],
+            "latitude": [-1.70],
+            "longitude": [30.30],
+        }
+    ).to_csv(ws_dir / "inputs" / "outside.csv", index=False)
+    pd.DataFrame(
+        {
+            "school_id": [f"S{i}" for i in range(1_001)],
+            "latitude": [-1.950] * 1_001,
+            "longitude": [30.060] * 1_001,
+        }
+    ).to_csv(ws_dir / "inputs" / "too_many.csv", index=False)
+
+    async def _exercise(client: ClientSession) -> None:
+        o_insp = await client.call_tool("inspect_dataset", {"file_name": "origins.csv"})
+        t_insp = await client.call_tool("inspect_dataset", {"file_name": "targets.csv"})
+        assert not o_insp.is_error and not t_insp.is_error
+        o_uri = o_insp.structured_content["artifact"]["uri"]
+        t_uri = t_insp.structured_content["artifact"]["uri"]
+
+        # 1. Travel-time routing returns both routes and network artifacts + speed_sources
+        call = await client.call_tool(
+            "analyze_road_network",
+            {
+                "origins": o_uri,
+                "targets": t_uri,
+                "minimise": "travel_time",
+                "nearest_k": 2,
+                "default_speed_kph": 30,
+            },
+        )
+        assert not call.is_error
+        assert call.structured_content is not None
+        assert json.loads(call.content[0].text) == call.structured_content
+        routes_uri = call.structured_content["routes"]["uri"]
+        net_uri = call.structured_content["network"]["uri"]
+        assert call.structured_content["origin_count"] == 6
+        assert call.structured_content["origins_without_target"] == 0
+        assert call.structured_content["median_distance_m"] is not None
+        assert call.structured_content["median_travel_time_min"] is not None
+        assert call.structured_content["speed_sources"] is not None
+        assert any(
+            w["code"] == "speeds_mostly_assumed" for w in call.structured_content["warnings"]
+        )
+
+        # 2. Both artifacts appear in resources/list and resources/read with cacheScope="private"
+        res_list = await client.list_resources()
+        assert res_list.cache_scope == "private"
+        listed_uris = {str(r.uri) for r in res_list.resources}
+        assert {o_uri, t_uri, routes_uri, net_uri}.issubset(listed_uris)
+
+        read_routes = await client.read_resource(routes_uri)
+        read_net = await client.read_resource(net_uri)
+        assert read_routes.cache_scope == "private"
+        assert read_net.cache_scope == "private"
+        assert json.loads(read_routes.contents[0].text) == call.structured_content["routes"]
+        assert json.loads(read_net.contents[0].text) == call.structured_content["network"]
+
+        combined = "\n".join(
+            [call.content[0].text, read_routes.contents[0].text, read_net.contents[0].text]
+        )
+        assert str(tmp_path) not in combined
+        for marker in PRIVATE_MARKERS:
+            if marker.isdigit():
+                assert not re.search(rf"(?<![\d.]){re.escape(marker)}(?!\d)", combined)
+            else:
+                assert marker not in combined
+
+        # 3. Domain refusal: out_of_coverage (no markers leaked)
+        out_insp = await client.call_tool("inspect_dataset", {"file_name": "outside.csv"})
+        refused_cov = await client.call_tool(
+            "analyze_road_network",
+            {
+                "origins": out_insp.structured_content["artifact"]["uri"],
+                "targets": t_uri,
+                "minimise": "distance",
+            },
+        )
+        assert refused_cov.is_error is True
+        cov_text = refused_cov.content[0].text
+        assert cov_text.startswith(
+            "Error executing tool analyze_road_network: out_of_coverage:"
+        )
+        assert "1 point" in cov_text
+        assert "MARKER_ID_9" not in cov_text
+
+        # 4. Domain refusal: too_many_origins (> 1,000)
+        many_insp = await client.call_tool("inspect_dataset", {"file_name": "too_many.csv"})
+        refused_cap = await client.call_tool(
+            "analyze_road_network",
+            {
+                "origins": many_insp.structured_content["artifact"]["uri"],
+                "targets": t_uri,
+                "minimise": "distance",
+            },
+        )
+        assert refused_cap.is_error is True
+        assert refused_cap.content[0].text.startswith(
+            "Error executing tool analyze_road_network: too_many_origins:"
+        )
+        assert "1,000" in refused_cap.content[0].text
+
+        # 5. Domain refusal: mismatched limit (max_distance_km with minimise=travel_time)
+        refused_mismatch = await client.call_tool(
+            "analyze_road_network",
+            {
+                "origins": o_uri,
+                "targets": t_uri,
+                "minimise": "travel_time",
+                "max_distance_km": 5.0,
+            },
+        )
+        assert refused_mismatch.is_error is True
+        assert refused_mismatch.content[0].text.startswith(
+            "Error executing tool analyze_road_network: invalid_argument:"
+        )
+
+        # 6. Schema refusal: nearest_k out of bounds (without leaking bad value)
+        bad_schema = await client.call_tool(
+            "analyze_road_network",
+            {
+                "origins": o_uri,
+                "targets": t_uri,
+                "minimise": "distance",
+                "nearest_k": 99,
+            },
+        )
+        assert bad_schema.is_error is True
+        assert "99" not in bad_schema.content[0].text
+
+    _run_in_memory_session(server, _exercise)
+
+
 def test_tools_run_on_worker_thread_one_at_a_time(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
@@ -548,12 +747,23 @@ def test_subprocess_mcp_session_with_blocked_sockets(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
 ):
-    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    data_dir = write_h3_data_bundle(
+        tmp_path / "data",
+        l_shaped_coverage_polygon,
+        include_roads=True,
+    )
     ws_dir = tmp_path / "ws"
     (ws_dir / "inputs").mkdir(parents=True)
     write_private_marker_csv(ws_dir / "inputs" / "schools.csv")
+    pd.DataFrame(
+        {
+            "clinic_id": ["C0", "C1", "C2"],
+            "latitude": [-1.9490, -1.9450, -1.9550],
+            "longitude": [30.0610, 30.0680, 30.0650],
+        }
+    ).to_csv(ws_dir / "inputs" / "clinics.csv", index=False)
 
-    site_dir = _write_sitecustomize(tmp_path / "site")
+    site_dir = _write_sitecustomize(tmp_path / "site", extra_code=SUBPROCESS_ROADS_DEPS_BLOCKER)
     errlog_path = tmp_path / "server.stderr.log"
 
     server_params = StdioServerParameters(
@@ -587,7 +797,7 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                     # 2. list_catalog works completely offline
                     cat = await client.call_tool("list_catalog", {})
                     assert not cat.is_error
-                    assert len(cat.structured_content["datasets"]) == 4
+                    assert len(cat.structured_content["datasets"]) == 5
 
                     # 3. inspect_dataset creates private artifact without leaking markers
                     insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
@@ -635,14 +845,44 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                         assert marker not in pop_call.content[0].text
                         assert marker not in bld_call.content[0].text
 
+                    # 5b. analyze_road_network runs offline with blocked sockets and no osmnx/osmium
+                    clinics_insp = await client.call_tool(
+                        "inspect_dataset", {"file_name": "clinics.csv"}
+                    )
+                    assert not clinics_insp.is_error
+                    clinics_uri = clinics_insp.structured_content["artifact"]["uri"]
+                    road_call = await client.call_tool(
+                        "analyze_road_network",
+                        {
+                            "origins": uri,
+                            "targets": clinics_uri,
+                            "minimise": "travel_time",
+                            "nearest_k": 1,
+                        },
+                    )
+                    assert not road_call.is_error
+                    routes_uri = road_call.structured_content["routes"]["uri"]
+                    net_uri = road_call.structured_content["network"]["uri"]
+                    for marker in PRIVATE_MARKERS:
+                        if marker.isdigit():
+                            assert not re.search(
+                                rf"(?<![\d.]){re.escape(marker)}(?!\d)",
+                                road_call.content[0].text,
+                            )
+                        else:
+                            assert marker not in road_call.content[0].text
+
                     # 6. resources/list & resources/read have cacheScope="private" and summary only
                     res_list = await client.list_resources()
                     assert res_list.cache_scope == "private"
                     assert set(str(r.uri) for r in res_list.resources) == {
                         uri,
+                        clinics_uri,
                         h3_uri,
                         pop_uri,
                         bld_uri,
+                        routes_uri,
+                        net_uri,
                     }
 
                     res_read = await client.read_resource(bld_uri)

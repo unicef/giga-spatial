@@ -1,0 +1,20 @@
+OpenStreetMap Road Network Fixture (Central Kigali)
+===================================================
+
+This directory contains a saved GigaSpatial SpatialNetwork fixture used by
+offline MCP tests.
+
+Source: Geofabrik Rwanda OpenStreetMap extract (africa/rwanda.osm.pbf), via
+tests/data/osm_roads/kigali.osm.pbf, built with OSMRoadsHandler
+(network_type="drive_service", simplify=True) and clipped to central Kigali
+(bbox 30.055, -1.960, 30.075, -1.940, largest connected component).
+
+OSM extract date: 2026-10-26
+OSM replication timestamp: 2026-10-26T21:24:46Z
+
+Licence: Open Database License (ODbL) 1.0
+https://opendatacommons.org/licenses/odbl/1-0/
+
+Attribution:
+Map data (c) OpenStreetMap contributors, available under the Open Database
+License (ODbL 1.0). See https://www.openstreetmap.org/copyright.

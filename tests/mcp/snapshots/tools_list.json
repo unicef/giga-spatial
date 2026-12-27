@@ -185,5 +185,85 @@
       "type": "object"
     },
     "name": "enrich_points"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Find each origin's nearest targets by road, such as each school's nearest clinic. At most 1,000 origins.",
+    "inputSchema": {
+      "properties": {
+        "default_speed_kph": {
+          "default": 30,
+          "description": "For roads with no known speed.",
+          "maximum": 130,
+          "minimum": 3,
+          "type": "number"
+        },
+        "max_distance_km": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 500,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only with minimise=distance."
+        },
+        "max_travel_time_min": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 600,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only with minimise=travel_time."
+        },
+        "minimise": {
+          "description": "What the routes minimise.",
+          "enum": [
+            "distance",
+            "travel_time"
+          ],
+          "type": "string"
+        },
+        "nearest_k": {
+          "default": 1,
+          "description": "Targets per origin.",
+          "maximum": 5,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "origins": {
+          "description": "Points artifact URI.",
+          "pattern": "^gigaspatial://artifacts/[0-9a-f]{16}$",
+          "type": "string"
+        },
+        "targets": {
+          "description": "Points artifact URI.",
+          "pattern": "^gigaspatial://artifacts/[0-9a-f]{16}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "origins",
+        "targets",
+        "minimise"
+      ],
+      "type": "object"
+    },
+    "name": "analyze_road_network"
   }
 ]

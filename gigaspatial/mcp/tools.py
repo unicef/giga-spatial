@@ -58,6 +58,8 @@ from gigaspatial.mcp.manifest import (
 )
 from gigaspatial.mcp.models import (
     MAX_GRID_CELLS,
+    MAX_ORIGINS,
+    MIN_VALUES_FOR_STATS,
     AreaTotal,
     ArtifactKind,
     ArtifactSummary,
@@ -70,12 +72,15 @@ from gigaspatial.mcp.models import (
     InspectResult,
     Model,
     PointMetric,
+    RoadNetworkResult,
     StepRecord,
     ToolWarning,
     sanitize_column_names,
 )
 from gigaspatial.mcp.paths import ValidatedInputFile
 from gigaspatial.mcp.scripts import (
+    MAX_ROAD_INSERT_DISTANCE_M,
+    ROAD_CONNECTION_SPEED_KPH,
     format_radius_label,
     population_radius_column,
     render_step_script,
@@ -87,9 +92,11 @@ from gigaspatial.mcp.summaries import (
 )
 from gigaspatial.mcp.workspace import Workspace
 from gigaspatial.processing.geo import detect_coordinate_columns
+from gigaspatial.processing.network.core import SpatialNetwork
 from gigaspatial.processing.tif_processor import TifProcessor
 
 __all__ = [
+    "run_analyze_road_network",
     "run_build_h3_view",
     "run_enrich_points",
     "run_inspect_dataset",
@@ -102,6 +109,13 @@ _POPULATION_1KM_MAX_H3_RES = 6
 _CELL_EXTENSION_WARN_THRESHOLD = 0.01
 _MIN_RADIUS_M = 100.0
 _MAX_RADIUS_M = 20_000.0
+_MIN_NEAREST_K = 1
+_MAX_NEAREST_K = 5
+_MAX_DISTANCE_KM = 500.0
+_MAX_TRAVEL_TIME_MIN = 600.0
+_MIN_DEFAULT_SPEED_KPH = 3.0
+_MAX_DEFAULT_SPEED_KPH = 130.0
+_ROAD_NETWORK_SUBDIR = "network"
 _POINT_METRIC_ROLES: dict[PointMetric, Literal["population", "buildings"]] = {
     "population_in_radius": "population",
     "nearest_building": "buildings",
@@ -1286,4 +1300,589 @@ def run_enrich_points(
         if stored_res is not None:
             return stored_res
         return result.model_copy(update={"artifact": saved})
+    return result
+
+
+@dataclass(frozen=True)
+class _ValidatedPointsArtifact:
+    artifact_id: str
+    summary: ArtifactSummary
+    table: gpd.GeoDataFrame
+    valid_mask: np.ndarray
+    valid_points: gpd.GeoDataFrame
+
+
+def _load_validated_points_artifact(
+    workspace: Workspace,
+    uri: str,
+    *,
+    role_label: str,
+) -> _ValidatedPointsArtifact:
+    """Read and validate a ``points`` artifact, returning valid single-Point rows in WGS84."""
+    artifact_id = parse_artifact_uri(uri)
+    summary = workspace.artifacts.read_summary(uri)
+    if summary.kind != "points":
+        raise McpToolError(
+            "invalid_argument",
+            f"{role_label.capitalize()} artifact has kind '{summary.kind}', expected 'points'",
+            f"This artifact has kind '{summary.kind}'. "
+            "Pass a file of points through inspect_dataset first.",
+        )
+
+    table = workspace.artifacts.read_table(uri)
+    if not isinstance(table, gpd.GeoDataFrame) or table.active_geometry_name is None:
+        raise McpToolError(
+            "invalid_argument",
+            f"{role_label.capitalize()} artifact does not contain point geometries",
+            "Pass a file of points through inspect_dataset first.",
+        )
+    if table.crs is None:
+        raise McpToolError(
+            "crs_missing",
+            f"{role_label.capitalize()} artifact does not declare a CRS",
+            "Pass the input file through inspect_dataset with its CRS first.",
+        )
+    if pyproj.CRS.from_user_input(table.crs) != WGS84:
+        table = table.to_crs(WGS84)
+
+    valid_mask = (~(table.geometry.isna() | table.geometry.is_empty)).to_numpy(dtype=bool)
+    if not valid_mask.any():
+        raise McpToolError(
+            "invalid_argument",
+            f"{role_label.capitalize()} artifact contains no rows with valid coordinates",
+            f"Provide a {role_label} file with at least one row that has valid coordinates.",
+        )
+
+    valid_points = table.loc[valid_mask]
+    if not set(valid_points.geometry.geom_type.unique()) <= {"Point"}:
+        raise McpToolError(
+            "invalid_argument",
+            f"{role_label.capitalize()} artifact contains MultiPoint or non-Point geometries",
+            "Provide single Point features before running analyze_road_network.",
+        )
+
+    return _ValidatedPointsArtifact(
+        artifact_id=artifact_id,
+        summary=summary,
+        table=table,
+        valid_mask=valid_mask,
+        valid_points=valid_points,
+    )
+
+
+def _insert_point_set(
+    network: SpatialNetwork,
+    points: _ValidatedPointsArtifact,
+    *,
+    id_prefix: str,
+) -> tuple[SpatialNetwork, list[str], list[str], int]:
+    """Insert valid points with deterministic ``{id_prefix}_{row}`` IDs into ``network``."""
+    point_ids = [f"{id_prefix}_{idx}" for idx, ok in enumerate(points.valid_mask) if ok]
+    point_gdf = gpd.GeoDataFrame(
+        {"_node_id": point_ids},
+        geometry=points.valid_points.geometry.to_numpy(),
+        crs=WGS84,
+    )
+    updated, skipped = network.insert_points(
+        point_gdf,
+        id_column="_node_id",
+        max_distance=MAX_ROAD_INSERT_DISTANCE_M,
+        return_skipped=True,
+    )
+    skipped_set = set(skipped["_node_id"].tolist())
+    connected_ids = [pid for pid in point_ids if pid not in skipped_set]
+    return updated, point_ids, connected_ids, len(skipped_set)
+
+
+def _validate_positive_bound(
+    value: Any,
+    *,
+    name: str,
+    upper: float,
+    unit: str,
+) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not (0.0 < float(value) <= upper)
+    ):
+        raise McpToolError(
+            "invalid_argument",
+            f"{name} must be a number greater than 0 and at most {upper:g} {unit}",
+            f"Pass {name} in {unit} within (0, {upper:g}].",
+        )
+    return float(value)
+
+
+def _build_road_network_titles(
+    origins_label: str,
+    targets_label: str,
+    *,
+    minimise: Literal["distance", "travel_time"],
+) -> tuple[str, str]:
+    metric_phrase = "travel time" if minimise == "travel_time" else "distance"
+    routes_title = f"Nearest routes from {origins_label} to {targets_label} by {metric_phrase}"
+    network_title = f"Road subnetwork from {origins_label} to {targets_label} by {metric_phrase}"
+    return routes_title, network_title
+
+
+def run_analyze_road_network(
+    workspace: Workspace,
+    manifest: DataManifestStore,
+    *,
+    origins: str,
+    targets: str,
+    minimise: Literal["distance", "travel_time"],
+    nearest_k: int = 1,
+    max_distance_km: Optional[float] = None,
+    max_travel_time_min: Optional[float] = None,
+    default_speed_kph: float = 30,
+) -> RoadNetworkResult:
+    """Find each origin's nearest targets by road using a pre-saved SpatialNetwork."""
+    if minimise not in ("distance", "travel_time"):
+        raise McpToolError(
+            "invalid_argument",
+            "minimise must be 'distance' or 'travel_time'",
+            "Pass minimise='distance' or minimise='travel_time'.",
+        )
+
+    if (
+        isinstance(nearest_k, bool)
+        or not isinstance(nearest_k, int)
+        or not (_MIN_NEAREST_K <= nearest_k <= _MAX_NEAREST_K)
+    ):
+        raise McpToolError(
+            "invalid_argument",
+            f"nearest_k must be an integer between {_MIN_NEAREST_K} and {_MAX_NEAREST_K}",
+            f"Pass nearest_k from {_MIN_NEAREST_K} to {_MAX_NEAREST_K}.",
+        )
+
+    resolved_max_distance_km: Optional[float] = None
+    if max_distance_km is not None:
+        if minimise != "distance":
+            raise McpToolError(
+                "invalid_argument",
+                "max_distance_km can only be used with minimise='distance'",
+                "Use max_travel_time_min with minimise='travel_time', or set minimise='distance'.",
+            )
+        resolved_max_distance_km = _validate_positive_bound(
+            max_distance_km,
+            name="max_distance_km",
+            upper=_MAX_DISTANCE_KM,
+            unit="km",
+        )
+
+    resolved_max_travel_time_min: Optional[float] = None
+    if max_travel_time_min is not None:
+        if minimise != "travel_time":
+            raise McpToolError(
+                "invalid_argument",
+                "max_travel_time_min can only be used with minimise='travel_time'",
+                "Use max_distance_km with minimise='distance', or set minimise='travel_time'.",
+            )
+        resolved_max_travel_time_min = _validate_positive_bound(
+            max_travel_time_min,
+            name="max_travel_time_min",
+            upper=_MAX_TRAVEL_TIME_MIN,
+            unit="minutes",
+        )
+
+    if (
+        isinstance(default_speed_kph, bool)
+        or not isinstance(default_speed_kph, (int, float))
+        or not math.isfinite(float(default_speed_kph))
+        or not (_MIN_DEFAULT_SPEED_KPH <= float(default_speed_kph) <= _MAX_DEFAULT_SPEED_KPH)
+    ):
+        raise McpToolError(
+            "invalid_argument",
+            f"default_speed_kph must be between {int(_MIN_DEFAULT_SPEED_KPH)} and "
+            f"{int(_MAX_DEFAULT_SPEED_KPH)} km/h",
+            f"Pass default_speed_kph from {int(_MIN_DEFAULT_SPEED_KPH)} to "
+            f"{int(_MAX_DEFAULT_SPEED_KPH)} km/h.",
+        )
+    resolved_default_speed_kph = float(default_speed_kph)
+
+    loaded_origins = _load_validated_points_artifact(workspace, origins, role_label="origins")
+    same_points = origins == targets
+    loaded_targets = (
+        loaded_origins
+        if same_points
+        else _load_validated_points_artifact(workspace, targets, role_label="targets")
+    )
+
+    origin_count = len(loaded_origins.valid_points)
+    if origin_count > MAX_ORIGINS:
+        raise McpToolError(
+            "too_many_origins",
+            f"Requested {origin_count:,} origins, exceeding the {MAX_ORIGINS:,}-origin limit",
+            f"The limit is {MAX_ORIGINS:,} origins. Split the origins into batches of at most "
+            f"{MAX_ORIGINS:,} points.",
+        )
+
+    # Check road dataset polygon coverage for every origin and target BEFORE loading roads.
+    if same_points:
+        roads_ds = manifest.select_covering_dataset_for_points(
+            "roads", loaded_origins.valid_points
+        )
+    else:
+        combined_geoms = np.concatenate(
+            [
+                loaded_origins.valid_points.geometry.to_numpy(),
+                loaded_targets.valid_points.geometry.to_numpy(),
+            ]
+        )
+        combined_points = gpd.GeoDataFrame(geometry=combined_geoms, crs=WGS84)
+        roads_ds = manifest.select_covering_dataset_for_points("roads", combined_points)
+
+    step_arguments: dict[str, Any] = {
+        "origins": origins,
+        "targets": targets,
+        "minimise": minimise,
+        "nearest_k": nearest_k,
+    }
+    if resolved_max_distance_km is not None:
+        step_arguments["max_distance_km"] = resolved_max_distance_km
+    if resolved_max_travel_time_min is not None:
+        step_arguments["max_travel_time_min"] = resolved_max_travel_time_min
+    if minimise == "travel_time":
+        step_arguments["default_speed_kph"] = resolved_default_speed_kph
+
+    step_inputs: dict[str, str] = {
+        "origins": loaded_origins.artifact_id,
+        "targets": loaded_targets.artifact_id,
+        "roads": roads_ds.sha256,
+    }
+    step_datasets = {"roads": roads_ds.dataset_id}
+
+    routes_step = StepRecord(
+        tool="analyze_road_network",
+        arguments=step_arguments,
+        inputs=step_inputs,
+        datasets=step_datasets,
+        output_role="routes",
+        library_version=gigaspatial.__version__,
+    )
+    network_step = StepRecord(
+        tool="analyze_road_network",
+        arguments=step_arguments,
+        inputs=step_inputs,
+        datasets=step_datasets,
+        output_role="network",
+        library_version=gigaspatial.__version__,
+    )
+    routes_artifact_id = compute_artifact_id(routes_step)
+    routes_uri = format_artifact_uri(routes_artifact_id)
+    network_artifact_id = compute_artifact_id(network_step)
+    network_uri = format_artifact_uri(network_artifact_id)
+
+    if workspace.artifacts.exists(routes_uri) and workspace.artifacts.exists(network_uri):
+        cached = _load_cached_result(workspace, routes_uri, RoadNetworkResult)
+        if cached is not None:
+            return cached
+
+    # Load saved SpatialNetwork exclusively by explicit path from manifest.json.
+    try:
+        roads = SpatialNetwork.load(roads_ds.path, data_store=manifest.data_store)
+    except Exception as err:
+        raise McpToolError(
+            "invalid_file",
+            f"Could not load road network '{roads_ds.dataset_id}' from the data directory",
+            "Verify the saved SpatialNetwork directory matches manifest.json.",
+        ) from err
+
+    if len(roads.edges) == 0:
+        raise McpToolError(
+            "invalid_file",
+            f"Road network '{roads_ds.dataset_id}' contains no road edges",
+            "Verify the saved SpatialNetwork in the data directory is non-empty.",
+        )
+
+    warnings_list: list[ToolWarning] = []
+    missing_origin_coords = len(loaded_origins.table) - origin_count
+    missing_target_coords = (
+        0 if same_points else (len(loaded_targets.table) - len(loaded_targets.valid_points))
+    )
+    total_missing_coords = missing_origin_coords + missing_target_coords
+    if total_missing_coords > 0:
+        warnings_list.append(
+            ToolWarning(
+                code="rows_without_coordinates",
+                message=(
+                    f"{total_missing_coords} row(s) have missing coordinates and were skipped."
+                ),
+            )
+        )
+
+    roads_with_points, origin_ids, connected_origin_ids, origins_not_connected = (
+        _insert_point_set(roads, loaded_origins, id_prefix="origin")
+    )
+    if same_points:
+        connected_target_ids = connected_origin_ids
+    else:
+        roads_with_points, _, connected_target_ids, _ = _insert_point_set(
+            roads_with_points, loaded_targets, id_prefix="target"
+        )
+
+    if origins_not_connected > 0:
+        noun = "origin is" if origins_not_connected == 1 else "origins are"
+        max_insert_km = MAX_ROAD_INSERT_DISTANCE_M / 1000.0
+        warnings_list.append(
+            ToolWarning(
+                code="origins_not_connected",
+                message=(
+                    f"{origins_not_connected} of {origin_count} {noun} more than "
+                    f"{max_insert_km:g} km from any road and could not be connected."
+                ),
+            )
+        )
+
+    speed_sources: Optional[dict[str, int]] = None
+    if minimise == "travel_time":
+        routed_net = roads_with_points.add_edge_speeds(
+            fallback=resolved_default_speed_kph,
+            connection_speed=ROAD_CONNECTION_SPEED_KPH,
+        ).add_edge_travel_times()
+        raw_counts = routed_net.metadata.get("speeds", {}).get("counts", {})
+        speed_sources = {str(k): int(v) for k, v in raw_counts.items()}
+
+        road_edge_count = sum(
+            count for rule, count in speed_sources.items() if rule != "connection_speed"
+        )
+        posted_count = speed_sources.get("maxspeed", 0)
+        assumed_count = road_edge_count - posted_count
+        if road_edge_count > 0 and assumed_count * 2 > road_edge_count:
+            assumed_pct = (assumed_count / road_edge_count) * 100.0
+            warnings_list.append(
+                ToolWarning(
+                    code="speeds_mostly_assumed",
+                    message=(
+                        f"{assumed_count:,} of {road_edge_count:,} road edges ({assumed_pct:.1f}%) "
+                        "had no posted maxspeed tag and used imputed or default speeds."
+                    ),
+                )
+            )
+
+        max_time_s = (
+            resolved_max_travel_time_min * 60.0
+            if resolved_max_travel_time_min is not None
+            else None
+        )
+        subnetwork, pairs = routed_net.nearest_targets_subnetwork(
+            connected_origin_ids,
+            connected_target_ids,
+            k=nearest_k,
+            max_distance=max_time_s,
+            weight="travel_time",
+            return_pairs=True,
+        )
+        if pairs.empty:
+            pair_lengths_m = np.empty(0, dtype=float)
+            pair_times_min = np.empty(0, dtype=float)
+        else:
+            pair_lengths_m = subnetwork.shortest_paths(
+                pairs["origin"].tolist(),
+                pairs["target"].tolist(),
+                pairwise=True,
+                weight="travel_time",
+                geometry=True,
+            )["length"].to_numpy(dtype=float)
+            pair_times_min = pairs["distance"].to_numpy(dtype=float) / 60.0
+    else:
+        max_dist_m = (
+            resolved_max_distance_km * 1000.0 if resolved_max_distance_km is not None else None
+        )
+        subnetwork, pairs = roads_with_points.nearest_targets_subnetwork(
+            connected_origin_ids,
+            connected_target_ids,
+            k=nearest_k,
+            max_distance=max_dist_m,
+            weight="length",
+            return_pairs=True,
+        )
+        pair_lengths_m = pairs["distance"].to_numpy(dtype=float)
+        pair_times_min = np.full(len(pairs), np.nan, dtype=float)
+
+    by_origin: dict[str, list[tuple[str, float, float]]] = {}
+    for oid, tid, dist_m, time_min in zip(
+        pairs["origin"].tolist(),
+        pairs["target"].tolist(),
+        pair_lengths_m.tolist(),
+        pair_times_min.tolist(),
+    ):
+        by_origin.setdefault(str(oid), []).append((str(tid), float(dist_m), float(time_min)))
+
+    route_origins: list[str] = []
+    route_targets: list[Optional[str]] = []
+    route_ranks: list[Any] = []
+    route_distances: list[float] = []
+    route_times: list[float] = []
+    origins_without_target = 0
+
+    for oid in origin_ids:
+        matches = by_origin.get(oid)
+        if matches:
+            for rank, (tid, dist_m, time_min) in enumerate(matches, start=1):
+                route_origins.append(oid)
+                route_targets.append(tid)
+                route_ranks.append(rank)
+                route_distances.append(dist_m)
+                route_times.append(time_min)
+        else:
+            origins_without_target += 1
+            route_origins.append(oid)
+            route_targets.append(None)
+            route_ranks.append(pd.NA)
+            route_distances.append(np.nan)
+            route_times.append(np.nan)
+
+    if origins_without_target > 0:
+        noun = "origin" if origins_without_target == 1 else "origins"
+        detail = (
+            f" (including {origins_not_connected} not connected to a road)"
+            if origins_not_connected > 0
+            else ""
+        )
+        warnings_list.append(
+            ToolWarning(
+                code="origins_without_target",
+                message=(
+                    f"{origins_without_target} of {origin_count} {noun} reached no target{detail}."
+                ),
+            )
+        )
+
+    routes_df = pd.DataFrame(
+        {
+            "origin": pd.Series(route_origins, dtype="string"),
+            "target": pd.Series(route_targets, dtype="string"),
+            "rank": pd.array(route_ranks, dtype="Int64"),
+            "distance_m": np.array(route_distances, dtype="float64"),
+            "travel_time_min": np.array(route_times, dtype="float64"),
+        }
+    )
+
+    nearest_rows = routes_df.loc[(routes_df["rank"] == 1).fillna(False)]
+    if len(nearest_rows) >= MIN_VALUES_FOR_STATS:
+        median_distance_m: Optional[float] = float(
+            np.median(nearest_rows["distance_m"].to_numpy(dtype=float))
+        )
+        median_travel_time_min: Optional[float] = (
+            float(np.median(nearest_rows["travel_time_min"].to_numpy(dtype=float)))
+            if minimise == "travel_time"
+            else None
+        )
+    else:
+        median_distance_m = None
+        median_travel_time_min = None
+
+    derived_inputs = [origins] if same_points else [origins, targets]
+    derived_from = [*derived_inputs, roads_ds.dataset_id]
+    is_private = is_derived_private(workspace.artifacts, derived_inputs)
+
+    origins_label = _points_source_label(workspace, origins, loaded_origins.summary)
+    targets_label = (
+        origins_label
+        if same_points
+        else _points_source_label(workspace, targets, loaded_targets.summary)
+    )
+    routes_title, network_title = _build_road_network_titles(
+        origins_label,
+        targets_label,
+        minimise=minimise,
+    )
+
+    network_edges = subnetwork.edges_gdf
+    network_units: dict[str, str] = {"length": "m"}
+    if "speed_kph" in network_edges.columns:
+        network_units["speed_kph"] = "km/h"
+    if "travel_time" in network_edges.columns:
+        network_units["travel_time"] = "s"
+    net_bounds = subnetwork.bounds
+    raw_network_bbox = (
+        (
+            float(net_bounds[0]),
+            float(net_bounds[1]),
+            float(net_bounds[2]),
+            float(net_bounds[3]),
+        )
+        if all(math.isfinite(v) for v in net_bounds)
+        else None
+    )
+
+    network_built = build_artifact_summary(
+        network_edges,
+        uri=network_uri,
+        kind="network",
+        title=network_title,
+        private=is_private,
+        data_path=f"artifacts/{network_artifact_id}/{_ROAD_NETWORK_SUBDIR}",
+        script_path=f"artifacts/{network_artifact_id}/{SCRIPT_FILENAME}",
+        media_type="inode/directory",
+        derived_from=derived_from,
+        units=network_units,
+        id_columns=("u", "v", "key", "osmid"),
+        geometry_type="LineString",
+        crs="EPSG:4326",
+        bbox=raw_network_bbox,
+    )
+    routes_built = build_artifact_summary(
+        routes_df,
+        uri=routes_uri,
+        kind="table",
+        title=routes_title,
+        private=is_private,
+        data_path=f"artifacts/{routes_artifact_id}/{DATA_PARQUET_FILENAME}",
+        script_path=f"artifacts/{routes_artifact_id}/{SCRIPT_FILENAME}",
+        media_type="application/vnd.apache.parquet",
+        derived_from=derived_from,
+        units={"distance_m": "m", "travel_time_min": "min"},
+        id_columns=("origin", "target"),
+    )
+
+    network_script = render_step_script(
+        workspace,
+        manifest,
+        step=network_step,
+        summary=network_built.summary,
+    )
+    routes_script = render_step_script(
+        workspace,
+        manifest,
+        step=routes_step,
+        summary=routes_built.summary,
+    )
+
+    result = RoadNetworkResult(
+        routes=routes_built.summary,
+        network=network_built.summary,
+        minimise=minimise,
+        origin_count=origin_count,
+        origins_without_target=origins_without_target,
+        median_distance_m=median_distance_m,
+        median_travel_time_min=median_travel_time_min,
+        speed_sources=speed_sources,
+        datasets=[roads_ds.to_dataset_used()],
+        warnings=warnings_list,
+    )
+
+    saved_network = workspace.artifacts.save_directory_artifact(
+        step=network_step,
+        write_data=lambda store, subdir: subnetwork.save(subdir, data_store=store),
+        summary=network_built.summary,
+        script=network_script,
+        data_subdir=_ROAD_NETWORK_SUBDIR,
+    )
+    saved_routes = workspace.artifacts.save_table_artifact(
+        step=routes_step,
+        df=routes_df,
+        summary=routes_built.summary,
+        result=result,
+        script=routes_script,
+    )
+    if saved_routes != routes_built.summary or saved_network != network_built.summary:
+        stored_res = _load_cached_result(workspace, routes_uri, RoadNetworkResult)
+        if stored_res is not None:
+            return stored_res
+        return result.model_copy(update={"routes": saved_routes, "network": saved_network})
     return result

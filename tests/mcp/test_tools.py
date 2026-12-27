@@ -1,9 +1,10 @@
-"""Tests for offline list_catalog, inspect_dataset, build_h3_view, and enrich_points tool logic (no mcp package needed)."""
+"""Tests for offline list_catalog, inspect_dataset, build_h3_view, enrich_points, and analyze_road_network tool logic (no mcp package needed)."""
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 import geopandas as gpd
@@ -17,6 +18,7 @@ from shapely.geometry import LineString, MultiPoint, Point, Polygon
 from gigaspatial.mcp.crs import buffer_geometries_meters
 from gigaspatial.mcp.errors import McpToolError
 from gigaspatial.mcp.tools import (
+    run_analyze_road_network,
     run_build_h3_view,
     run_enrich_points,
     run_inspect_dataset,
@@ -24,13 +26,17 @@ from gigaspatial.mcp.tools import (
 )
 from gigaspatial.mcp.workspace import Workspace
 from gigaspatial.processing.geodesy import haversine
+from gigaspatial.processing.network import SpatialNetwork
 from tests.mcp.conftest import (
+    KIGALI_ROADS_FIXTURE,
     PRIVATE_MARKERS,
     SECTOR_BOUNDARY_POLYGON,
+    block_roads_optional_deps,
     readonly_tree,
     write_h3_data_bundle,
     write_manifest_json,
     write_private_marker_csv,
+    write_roads_data_bundle,
     write_sample_data_bundle,
 )
 
@@ -1398,3 +1404,717 @@ def test_enrich_points_argument_validation(
     with pytest.raises(McpToolError) as exc_info:
         run_enrich_points(ws, manifest, points=insp_mp.artifact.uri, metrics=["nearest_building"])
     assert exc_info.value.code == "invalid_argument"
+
+
+# ----- analyze_road_network tests
+
+
+def _write_kigali_origins_csv(
+    path: Path,
+    *,
+    rows: int = 6,
+    include_far_point: bool = False,
+    include_missing: bool = False,
+) -> Path:
+    coords = [
+        (-1.9445, 30.0585),
+        (-1.9465, 30.0625),
+        (-1.9485, 30.0665),
+        (-1.9515, 30.0605),
+        (-1.9535, 30.0695),
+        (-1.9565, 30.0645),
+    ][:rows]
+    data: dict[str, list] = {
+        "school_id": [f"SCH_{i}" for i in range(len(coords))],
+        "latitude": [lat for lat, _ in coords],
+        "longitude": [lon for _, lon in coords],
+    }
+    if include_far_point:
+        # Inside l_shaped_coverage_polygon (x=30.15, y=-1.95) but > 8 km from the Kigali road fixture.
+        data["school_id"].append("SCH_FAR")
+        data["latitude"].append(-1.9500)
+        data["longitude"].append(30.1500)
+    if include_missing:
+        data["school_id"].append("SCH_MISSING")
+        data["latitude"].append(None)
+        data["longitude"].append(30.0625)
+    pd.DataFrame(data).to_csv(path, index=False)
+    return path
+
+
+def _write_kigali_targets_csv(path: Path) -> Path:
+    pd.DataFrame(
+        {
+            "clinic_id": ["CLN_0", "CLN_1", "CLN_2"],
+            "latitude": [-1.9490, -1.9450, -1.9550],
+            "longitude": [30.0610, 30.0680, 30.0650],
+        }
+    ).to_csv(path, index=False)
+    return path
+
+
+def test_kigali_roads_fixture_has_extract_date_and_odbl_notice(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    attribution_path = KIGALI_ROADS_FIXTURE / "ATTRIBUTION"
+    assert attribution_path.is_file()
+    attribution_text = attribution_path.read_text(encoding="utf-8")
+    assert "2026-10-26" in attribution_text
+    assert "ODbL" in attribution_text
+    assert "OpenStreetMap contributors" in attribution_text
+
+    net = SpatialNetwork.load(KIGALI_ROADS_FIXTURE)
+    assert net.metadata["extract"]["date"] == "2026-10-26"
+    assert len(net.nodes) > 0 and len(net.edges) > 0
+
+
+def test_analyze_road_network_distance_and_travel_time_without_roads_extra(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    data_dir = write_roads_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    _write_kigali_origins_csv(ws.root / "inputs" / "schools.csv", rows=6)
+    _write_kigali_targets_csv(ws.root / "inputs" / "clinics.csv")
+    orig_insp = run_inspect_dataset(ws, file_name="schools.csv")
+    targ_insp = run_inspect_dataset(ws, file_name="clinics.csv")
+
+    # 1. minimise="distance", nearest_k=2
+    dist_res = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig_insp.artifact.uri,
+        targets=targ_insp.artifact.uri,
+        minimise="distance",
+        nearest_k=2,
+    )
+    assert dist_res.minimise == "distance"
+    assert dist_res.origin_count == 6
+    assert dist_res.origins_without_target == 0
+    assert dist_res.median_distance_m is not None and dist_res.median_distance_m > 0
+    assert dist_res.median_travel_time_min is None
+    assert dist_res.speed_sources is None
+    assert [d.dataset_id for d in dist_res.datasets] == ["osm-rwa-kigali-roads"]
+    assert dist_res.routes.kind == "table"
+    assert dist_res.routes.media_type == "application/vnd.apache.parquet"
+    assert dist_res.routes.private is True
+    assert dist_res.routes.row_count == 12
+    assert dist_res.network.kind == "network"
+    assert dist_res.network.media_type == "inode/directory"
+    assert dist_res.network.private is True
+    assert dist_res.network.geometry_type == "LineString"
+    assert dist_res.network.crs == "EPSG:4326"
+    assert dist_res.routes.uri != dist_res.network.uri
+
+    routes_df = ws.artifacts.read_table(dist_res.routes.uri)
+    assert list(routes_df.columns) == [
+        "origin",
+        "target",
+        "rank",
+        "distance_m",
+        "travel_time_min",
+    ]
+    assert routes_df["travel_time_min"].isna().all()
+    nearest_only = routes_df.loc[routes_df["rank"] == 1]
+    assert len(nearest_only) == 6
+    assert dist_res.median_distance_m == pytest.approx(
+        float(nearest_only["distance_m"].median())
+    )
+
+    # Independent ground truth via direct SpatialNetwork loading & routing
+    ref_net = SpatialNetwork.load(data_dir / "roads" / "kigali")
+    orig_tbl = ws.artifacts.read_table(orig_insp.artifact.uri)
+    targ_tbl = ws.artifacts.read_table(targ_insp.artifact.uri)
+    ref_o = gpd.GeoDataFrame(
+        {"_node_id": [f"origin_{i}" for i in range(len(orig_tbl))]},
+        geometry=orig_tbl.geometry.to_numpy(),
+        crs="EPSG:4326",
+    )
+    ref_t = gpd.GeoDataFrame(
+        {"_node_id": [f"target_{i}" for i in range(len(targ_tbl))]},
+        geometry=targ_tbl.geometry.to_numpy(),
+        crs="EPSG:4326",
+    )
+    ref_joined = ref_net.insert_points(ref_o, id_column="_node_id", max_distance=2000)
+    ref_joined = ref_joined.insert_points(ref_t, id_column="_node_id", max_distance=2000)
+    ref_sub, ref_pairs = ref_joined.nearest_targets_subnetwork(
+        ref_o["_node_id"].tolist(),
+        ref_t["_node_id"].tolist(),
+        k=2,
+        weight="length",
+        return_pairs=True,
+    )
+    assert routes_df["distance_m"].tolist() == pytest.approx(
+        ref_pairs["distance"].tolist(), rel=1e-9
+    )
+    saved_sub = SpatialNetwork.load(ws.root / dist_res.network.data_path)
+    assert len(saved_sub.nodes) == len(ref_sub.nodes)
+    assert len(saved_sub.edges) == len(ref_sub.edges)
+    assert "geometry" in saved_sub.edges_gdf.columns
+
+    # 2. minimise="travel_time" with default_speed_kph=25
+    time_res = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig_insp.artifact.uri,
+        targets=targ_insp.artifact.uri,
+        minimise="travel_time",
+        nearest_k=2,
+        default_speed_kph=25,
+    )
+    assert time_res.minimise == "travel_time"
+    assert time_res.origin_count == 6
+    assert time_res.origins_without_target == 0
+    assert time_res.median_distance_m is not None and time_res.median_distance_m > 0
+    assert time_res.median_travel_time_min is not None and time_res.median_travel_time_min > 0
+    assert time_res.speed_sources is not None
+    assert time_res.speed_sources["connection_speed"] > 0
+    assert any(w.code == "speeds_mostly_assumed" for w in time_res.warnings)
+
+    time_routes = ws.artifacts.read_table(time_res.routes.uri)
+    assert time_routes["distance_m"].notna().all()
+    assert time_routes["travel_time_min"].notna().all()
+    time_nearest = time_routes.loc[time_routes["rank"] == 1]
+    assert time_res.median_distance_m == pytest.approx(
+        float(time_nearest["distance_m"].median())
+    )
+    assert time_res.median_travel_time_min == pytest.approx(
+        float(time_nearest["travel_time_min"].median())
+    )
+
+    # Independent ground truth for travel_time (add_edge_speeds fallback=25, connection_speed=5)
+    ref_timed = ref_joined.add_edge_speeds(fallback=25, connection_speed=5).add_edge_travel_times()
+    ref_tsub, ref_tpairs = ref_timed.nearest_targets_subnetwork(
+        ref_o["_node_id"].tolist(),
+        ref_t["_node_id"].tolist(),
+        k=2,
+        weight="travel_time",
+        return_pairs=True,
+    )
+    assert time_res.speed_sources == ref_timed.metadata["speeds"]["counts"]
+    assert time_routes["travel_time_min"].tolist() == pytest.approx(
+        (ref_tpairs["distance"].to_numpy() / 60.0).tolist(), rel=1e-9
+    )
+    ref_tlengths = ref_timed.shortest_paths(
+        ref_tpairs["origin"].tolist(),
+        ref_tpairs["target"].tolist(),
+        pairwise=True,
+        weight="travel_time",
+        geometry=True,
+    )["length"].to_numpy(dtype=float)
+    assert time_routes["distance_m"].tolist() == pytest.approx(
+        ref_tlengths.tolist(), rel=1e-9
+    )
+
+    # Cache hit: repeating call returns stored result.json without reloading SpatialNetwork
+    def _should_not_load(*args, **kwargs):
+        raise AssertionError("Cache hit must return stored result.json without loading roads")
+
+    monkeypatch.setattr("gigaspatial.mcp.tools.SpatialNetwork.load", _should_not_load)
+    cached = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig_insp.artifact.uri,
+        targets=targ_insp.artifact.uri,
+        minimise="travel_time",
+        nearest_k=2,
+        default_speed_kph=25.0,
+    )
+    assert cached == time_res
+
+
+def test_analyze_road_network_disconnected_origins_limits_and_median_floor(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    data_dir = write_roads_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # 4 connected origins + 1 origin > 2 km from any road (inside coverage) + 1 missing-coord row
+    _write_kigali_origins_csv(
+        ws.root / "inputs" / "schools.csv",
+        rows=4,
+        include_far_point=True,
+        include_missing=True,
+    )
+    _write_kigali_targets_csv(ws.root / "inputs" / "clinics.csv")
+    orig_insp = run_inspect_dataset(ws, file_name="schools.csv")
+    targ_insp = run_inspect_dataset(ws, file_name="clinics.csv")
+
+    res = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig_insp.artifact.uri,
+        targets=targ_insp.artifact.uri,
+        minimise="distance",
+        nearest_k=2,
+    )
+    assert res.origin_count == 5  # 4 near + 1 far; missing-coord row skipped
+    assert res.origins_without_target == 1
+    # Only 4 origins have a target (< 5 privacy floor) -> medians must be None
+    assert res.median_distance_m is None
+    assert res.median_travel_time_min is None
+
+    warning_codes = {w.code for w in res.warnings}
+    assert "rows_without_coordinates" in warning_codes
+    assert "origins_not_connected" in warning_codes
+    assert "origins_without_target" in warning_codes
+    not_conn = next(w for w in res.warnings if w.code == "origins_not_connected")
+    assert "1 of 5" in not_conn.message
+
+    routes_df = ws.artifacts.read_table(res.routes.uri)
+    # 4 connected origins * 2 targets + 1 unconnected origin with 1 null row = 9 rows
+    assert len(routes_df) == 9
+    far_rows = routes_df.loc[routes_df["origin"] == "origin_4"]
+    assert len(far_rows) == 1
+    assert pd.isna(far_rows["target"].iloc[0])
+    assert pd.isna(far_rows["rank"].iloc[0])
+    assert pd.isna(far_rows["distance_m"].iloc[0])
+    assert pd.isna(far_rows["travel_time_min"].iloc[0])
+
+    # Tight max_distance_km leaves additional connected origins without a target
+    tight_dist = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig_insp.artifact.uri,
+        targets=targ_insp.artifact.uri,
+        minimise="distance",
+        nearest_k=2,
+        max_distance_km=0.05,
+    )
+    assert tight_dist.origins_without_target == 5
+    assert tight_dist.median_distance_m is None
+    tight_df = ws.artifacts.read_table(tight_dist.routes.uri)
+    assert len(tight_df) == 5
+    assert tight_df["target"].isna().all()
+    assert tight_df["rank"].isna().all()
+    assert tight_df["distance_m"].isna().all()
+    # Saved subnetwork with 0 edges still loads cleanly
+    empty_sub = SpatialNetwork.load(ws.root / tight_dist.network.data_path)
+    assert len(empty_sub.edges) == 0
+
+    # Tight max_travel_time_min works in minutes (converted to seconds internally)
+    tight_time = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig_insp.artifact.uri,
+        targets=targ_insp.artifact.uri,
+        minimise="travel_time",
+        nearest_k=1,
+        max_travel_time_min=0.05,
+    )
+    assert tight_time.origins_without_target == 5
+    assert tight_time.median_distance_m is None
+    assert tight_time.median_travel_time_min is None
+
+
+def test_analyze_road_network_speeds_mostly_assumed_threshold(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    # Synthetic 4-edge road network where ALL road edges have posted maxspeed="50":
+    # even with 12+ connection edges (connection_speed=5), 0% of roads are assumed -> no warning.
+    nodes = pd.DataFrame(
+        {
+            "node_id": [1, 2, 3],
+            "x": [30.060, 30.065, 30.070],
+            "y": [-1.950, -1.950, -1.950],
+        }
+    )
+    edges_posted = pd.DataFrame(
+        {
+            "u": [1, 2, 2, 3],
+            "v": [2, 1, 3, 2],
+            "highway": ["primary"] * 4,
+            "maxspeed": ["50", "50", "50", "50"],
+        }
+    )
+    net_dir = tmp_path / "posted_roads"
+    SpatialNetwork(nodes, edges_posted, directed=True).save(net_dir)
+
+    data_dir = write_roads_data_bundle(
+        tmp_path / "data_posted",
+        l_shaped_coverage_polygon,
+        roads_source=net_dir,
+    )
+    ws = Workspace(tmp_path / "ws_posted", data_dir=data_dir)
+    manifest = ws.load_manifest()
+    pd.DataFrame(
+        {
+            "id": [f"O{i}" for i in range(6)],
+            "latitude": [-1.9501] * 6,
+            "longitude": [30.0605 + i * 0.0005 for i in range(6)],
+        }
+    ).to_csv(ws.root / "inputs" / "o.csv", index=False)
+    pd.DataFrame(
+        {"id": ["T0"], "latitude": [-1.9501], "longitude": [30.0695]}
+    ).to_csv(ws.root / "inputs" / "t.csv", index=False)
+    o_uri = run_inspect_dataset(ws, file_name="o.csv").artifact.uri
+    t_uri = run_inspect_dataset(ws, file_name="t.csv").artifact.uri
+
+    res_posted = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=o_uri,
+        targets=t_uri,
+        minimise="travel_time",
+    )
+    assert not any(w.code == "speeds_mostly_assumed" for w in res_posted.warnings)
+    assert res_posted.speed_sources is not None
+    assert res_posted.speed_sources["maxspeed"] > 0
+    assert res_posted.speed_sources["fallback"] == 0
+
+
+def test_analyze_road_network_origin_cap_and_out_of_coverage_refusals(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    data_dir = write_roads_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    _write_kigali_targets_csv(ws.root / "inputs" / "clinics.csv")
+    targ_uri = run_inspect_dataset(ws, file_name="clinics.csv").artifact.uri
+
+    # 1. 1,001 valid origins -> too_many_origins BEFORE loading road network
+    pd.DataFrame(
+        {
+            "school_id": [f"S{i}" for i in range(1_001)],
+            "latitude": [-1.950] * 1_001,
+            "longitude": [30.060 + (i % 100) * 0.0001 for i in range(1_001)],
+        }
+    ).to_csv(ws.root / "inputs" / "many_origins.csv", index=False)
+    many_uri = run_inspect_dataset(ws, file_name="many_origins.csv").artifact.uri
+
+    # 2. Origins inside coverage + 2 points in the L-shaped cutout (inside bbox, outside polygon)
+    pd.DataFrame(
+        {
+            "facility_id": ["MARKER_ID_0", "MARKER_ID_1", "MARKER_ID_2"],
+            "latitude": [-1.950, -1.700, -1.650],
+            "longitude": [30.060, 30.300, 30.350],
+        }
+    ).to_csv(ws.root / "inputs" / "outside_origins.csv", index=False)
+    out_orig_uri = run_inspect_dataset(ws, file_name="outside_origins.csv").artifact.uri
+
+    pd.DataFrame(
+        {
+            "facility_id": ["MARKER_ID_3", "MARKER_ID_4"],
+            "latitude": [-1.950, -1.720],
+            "longitude": [30.065, 30.320],
+        }
+    ).to_csv(ws.root / "inputs" / "outside_targets.csv", index=False)
+    out_targ_uri = run_inspect_dataset(ws, file_name="outside_targets.csv").artifact.uri
+
+    artifacts_before = {s.uri for s in ws.artifacts.list_summaries()}
+
+    def _should_not_load(*args, **kwargs):
+        raise AssertionError("Refusals must trigger before loading SpatialNetwork")
+
+    monkeypatch.setattr("gigaspatial.mcp.tools.SpatialNetwork.load", _should_not_load)
+
+    # Cap refusal
+    with pytest.raises(McpToolError) as cap_exc:
+        run_analyze_road_network(
+            ws,
+            manifest,
+            origins=many_uri,
+            targets=targ_uri,
+            minimise="distance",
+        )
+    assert cap_exc.value.code == "too_many_origins"
+    assert "1,000" in str(cap_exc.value)
+    assert cap_exc.value.hint is not None and "1,000" in cap_exc.value.hint
+
+    # Out-of-coverage refusal across both origins (2 outside) and targets (1 outside) = 3 points
+    with pytest.raises(McpToolError) as cov_exc:
+        run_analyze_road_network(
+            ws,
+            manifest,
+            origins=out_orig_uri,
+            targets=out_targ_uri,
+            minimise="distance",
+        )
+    assert cov_exc.value.code == "out_of_coverage"
+    err_text = str(cov_exc.value)
+    assert "3 points" in err_text
+    assert "Rwanda" in err_text
+    assert "MARKER_ID_" not in err_text
+    assert "30.3" not in err_text
+
+    # Same URI passed for origins and targets does not double-count outside points
+    with pytest.raises(McpToolError) as same_cov_exc:
+        run_analyze_road_network(
+            ws,
+            manifest,
+            origins=out_orig_uri,
+            targets=out_orig_uri,
+            minimise="distance",
+        )
+    assert same_cov_exc.value.code == "out_of_coverage"
+    assert "2 points" in str(same_cov_exc.value)
+
+    # Zero new artifacts were written on any refusal
+    assert {s.uri for s in ws.artifacts.list_summaries()} == artifacts_before
+
+
+def test_analyze_road_network_privacy_same_uri_reserved_columns_and_readonly_parity(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    data_dir = write_roads_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+
+    def _write_private_inputs(inputs_dir: Path) -> None:
+        long_col = "x_" + "MARKER_LONG_" * 6
+        # Even row count (6) with PRIVATE_MARKERS plus reserved SpatialNetwork columns x, y, kind
+        pd.DataFrame(
+            {
+                "facility_id": [f"MARKER_ID_{i}" for i in range(6)],
+                "facility_name": [f"MARKER_NAME_{i}" for i in range(6)],
+                "tier": ["public", "public", "public", "public", "public", "MARKER_RARE"],
+                "budget": [10111, 20222, 30333, 40444, 50555, 60666],
+                "kind": ["school"] * 6,
+                "x": [1, 2, 3, 4, 5, 6],
+                "y": [6, 5, 4, 3, 2, 1],
+                long_col: [1, 2, 3, 4, 5, 6],
+                "latitude": [-1.9445, -1.9465, -1.9485, -1.9515, -1.9535, -1.9565],
+                "longitude": [30.0585, 30.0625, 30.0665, 30.0605, 30.0695, 30.0645],
+            }
+        ).to_csv(inputs_dir / "private_origins.csv", index=False)
+        pd.DataFrame(
+            {
+                "facility_id": ["MARKER_ID_0", "MARKER_ID_1", "MARKER_ID_2"],
+                "kind": ["clinic"] * 3,
+                "latitude": [-1.9490, -1.9450, -1.9550],
+                "longitude": [30.0610, 30.0680, 30.0650],
+            }
+        ).to_csv(inputs_dir / "private_targets.csv", index=False)
+
+    # 1. Read-write run
+    ws_rw = Workspace(tmp_path / "ws_rw", data_dir=data_dir)
+    manifest_rw = ws_rw.load_manifest()
+    _write_private_inputs(ws_rw.root / "inputs")
+    o_rw = run_inspect_dataset(
+        ws_rw,
+        file_name="private_origins.csv",
+        latitude_column="latitude",
+        longitude_column="longitude",
+    ).artifact.uri
+    t_rw = run_inspect_dataset(ws_rw, file_name="private_targets.csv").artifact.uri
+
+    rw_res = run_analyze_road_network(
+        ws_rw,
+        manifest_rw,
+        origins=o_rw,
+        targets=t_rw,
+        minimise="travel_time",
+        nearest_k=2,
+        default_speed_kph=30,
+    )
+
+    # Zero private markers or absolute paths leak into result, summaries, or scripts
+    leaked_surface = "\n".join(
+        [
+            json.dumps(rw_res.model_dump(mode="json")),
+            ws_rw.artifacts.read_script(rw_res.routes.uri) or "",
+            ws_rw.artifacts.read_script(rw_res.network.uri) or "",
+        ]
+    )
+    assert str(tmp_path) not in leaked_surface
+    for marker in PRIVATE_MARKERS:
+        if marker.isdigit():
+            assert not re.search(rf"(?<![\d.]){re.escape(marker)}(?!\d)", leaked_surface)
+        else:
+            assert marker not in leaked_surface
+
+    # Private routes summary hides min/max and hides values/stats on origin/target ID columns
+    r_cols = {c.name: c for c in rw_res.routes.columns}
+    assert r_cols["origin"].values is None and r_cols["origin"].stats is None
+    assert r_cols["target"].values is None and r_cols["target"].stats is None
+    assert r_cols["distance_m"].unit == "m"
+    assert r_cols["distance_m"].stats is not None
+    assert r_cols["distance_m"].stats.min is None and r_cols["distance_m"].stats.max is None
+    assert r_cols["travel_time_min"].unit == "min"
+    assert r_cols["travel_time_min"].stats is not None
+    assert r_cols["travel_time_min"].stats.min is None and r_cols["travel_time_min"].stats.max is None
+
+    # Private network summary rounds bbox outwards to 0.1 degrees and hides u/v/key/osmid
+    assert rw_res.network.bbox is not None
+    for coord in rw_res.network.bbox:
+        assert round(coord * 10) == pytest.approx(coord * 10)
+    n_cols = {c.name: c for c in rw_res.network.columns}
+    for id_col in ("u", "v", "key", "osmid"):
+        assert n_cols[id_col].values is None and n_cols[id_col].stats is None
+    assert n_cols["length"].unit == "m"
+    assert n_cols["speed_kph"].unit == "km/h"
+    assert n_cols["travel_time"].unit == "s"
+
+    # 2. Same URI for origins and targets -> each origin routes to nearest OTHER origin
+    same_res = run_analyze_road_network(
+        ws_rw,
+        manifest_rw,
+        origins=o_rw,
+        targets=o_rw,
+        minimise="distance",
+        nearest_k=1,
+    )
+    same_df = ws_rw.artifacts.read_table(same_res.routes.uri)
+    assert len(same_df) == 6
+    assert (same_df["origin"] != same_df["target"]).all()
+    assert (same_df["distance_m"] > 0).all()
+    assert same_res.routes.derived_from == [o_rw, "osm-rwa-kigali-roads"]
+
+    # 3. Read-only data_dir produces identical results, routes table, and saved subnetwork
+    with readonly_tree(data_dir):
+        ws_ro = Workspace(tmp_path / "ws_ro", data_dir=data_dir)
+        manifest_ro = ws_ro.load_manifest()
+        _write_private_inputs(ws_ro.root / "inputs")
+        o_ro = run_inspect_dataset(
+            ws_ro,
+            file_name="private_origins.csv",
+            latitude_column="latitude",
+            longitude_column="longitude",
+        ).artifact.uri
+        t_ro = run_inspect_dataset(ws_ro, file_name="private_targets.csv").artifact.uri
+        ro_res = run_analyze_road_network(
+            ws_ro,
+            manifest_ro,
+            origins=o_ro,
+            targets=t_ro,
+            minimise="travel_time",
+            nearest_k=2,
+            default_speed_kph=30,
+        )
+
+    assert ro_res == rw_res
+    pd.testing.assert_frame_equal(
+        ws_rw.artifacts.read_table(rw_res.routes.uri),
+        ws_ro.artifacts.read_table(ro_res.routes.uri),
+    )
+    net_rw = SpatialNetwork.load(ws_rw.root / rw_res.network.data_path)
+    net_ro = SpatialNetwork.load(ws_ro.root / ro_res.network.data_path)
+    pd.testing.assert_frame_equal(net_rw.nodes, net_ro.nodes)
+    pd.testing.assert_frame_equal(
+        net_rw.edges.drop(columns=["geometry"], errors="ignore"),
+        net_ro.edges.drop(columns=["geometry"], errors="ignore"),
+    )
+
+
+def test_analyze_road_network_argument_and_artifact_validation(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    data_dir = write_roads_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    _write_kigali_origins_csv(ws.root / "inputs" / "schools.csv", rows=3)
+    _write_kigali_targets_csv(ws.root / "inputs" / "clinics.csv")
+    o_uri = run_inspect_dataset(ws, file_name="schools.csv").artifact.uri
+    t_uri = run_inspect_dataset(ws, file_name="clinics.csv").artifact.uri
+
+    # Mismatched limit combinations -> invalid_argument
+    with pytest.raises(McpToolError) as exc1:
+        run_analyze_road_network(
+            ws,
+            manifest,
+            origins=o_uri,
+            targets=t_uri,
+            minimise="travel_time",
+            max_distance_km=5.0,
+        )
+    assert exc1.value.code == "invalid_argument"
+
+    with pytest.raises(McpToolError) as exc2:
+        run_analyze_road_network(
+            ws,
+            manifest,
+            origins=o_uri,
+            targets=t_uri,
+            minimise="distance",
+            max_travel_time_min=15.0,
+        )
+    assert exc2.value.code == "invalid_argument"
+
+    # Bad parameter values / bounds
+    for bad_kwargs in (
+        {"minimise": "cost"},
+        {"minimise": "distance", "nearest_k": 0},
+        {"minimise": "distance", "nearest_k": 6},
+        {"minimise": "distance", "nearest_k": True},
+        {"minimise": "distance", "max_distance_km": 0},
+        {"minimise": "distance", "max_distance_km": 501},
+        {"minimise": "distance", "max_distance_km": float("nan")},
+        {"minimise": "travel_time", "max_travel_time_min": -1},
+        {"minimise": "travel_time", "max_travel_time_min": 601},
+        {"minimise": "travel_time", "default_speed_kph": 2},
+        {"minimise": "travel_time", "default_speed_kph": 131},
+        {"minimise": "travel_time", "default_speed_kph": True},
+    ):
+        with pytest.raises(McpToolError) as bad_exc:
+            run_analyze_road_network(
+                ws,
+                manifest,
+                origins=o_uri,
+                targets=t_uri,
+                **bad_kwargs,  # type: ignore[arg-type]
+            )
+        assert bad_exc.value.code == "invalid_argument"
+
+    # Non-points artifact -> invalid_argument with hint naming kind
+    pd.DataFrame({"a": [1, 2]}).to_parquet(ws.root / "inputs" / "plain.parquet")
+    table_uri = run_inspect_dataset(ws, file_name="plain.parquet").artifact.uri
+    for kwargs in (
+        {"origins": table_uri, "targets": t_uri},
+        {"origins": o_uri, "targets": table_uri},
+    ):
+        with pytest.raises(McpToolError) as kind_exc:
+            run_analyze_road_network(ws, manifest, minimise="distance", **kwargs)
+        assert kind_exc.value.code == "invalid_argument"
+        assert kind_exc.value.hint is not None and "table" in kind_exc.value.hint
+
+    # Unknown URI -> unknown_dataset
+    with pytest.raises(McpToolError) as unk_exc:
+        run_analyze_road_network(
+            ws,
+            manifest,
+            origins="gigaspatial://artifacts/0000000000000000",
+            targets=t_uri,
+            minimise="distance",
+        )
+    assert unk_exc.value.code == "unknown_dataset"
+
+    # Manifest without any roads dataset -> unknown_dataset
+    no_roads_dir = write_sample_data_bundle(tmp_path / "data_no_roads", l_shaped_coverage_polygon)
+    no_roads_manifest = Workspace(tmp_path / "ws_no_roads", data_dir=no_roads_dir).load_manifest()
+    with pytest.raises(McpToolError) as no_roads_exc:
+        run_analyze_road_network(
+            ws,
+            no_roads_manifest,
+            origins=o_uri,
+            targets=t_uri,
+            minimise="distance",
+        )
+    assert no_roads_exc.value.code == "unknown_dataset"

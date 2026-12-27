@@ -23,18 +23,29 @@ SKILL_FILES = [
     f"{SKILL_ROOT}/SKILL.md",
     f"{SKILL_ROOT}/references/grids-and-population.md",
     f"{SKILL_ROOT}/references/points-and-buildings.md",
+    f"{SKILL_ROOT}/references/road-networks.md",
 ]
 
 # Names in the skill that are not gigaspatial's, and the columns of its views.
-OTHER_NAMES = {"GeoDataFrame", "ValueError", "gigaspatial"}
+OTHER_NAMES = {"GeoDataFrame", "ValueError", "gigaspatial", "osmnx", "osmium"}
 COLUMNS = {
     "building_count",
     "building_within_1000m",
+    "distance",
+    "kind",
+    "length",
+    "maxspeed",
     "nearest_building_distance",
     "nearest_building_distance_m",
     "nearest_building_id",
+    "origin",
     "poi_id",
     "population",
+    "speed_kph",
+    "target",
+    "travel_time",
+    "x",
+    "y",
     "zone_id",
 }
 
@@ -65,9 +76,16 @@ def _check_code(code):
                 imported[alias.asname or alias.name] = _resolve(f"{node.module}.{alias.name}")
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            target_id = node.targets[0].id if isinstance(node.targets[0], ast.Name) else None
+            if target_id is None:
+                continue
             cls = imported.get(getattr(node.value.func, "id", None))
             if inspect.isclass(cls):
-                instances[node.targets[0].id] = cls
+                instances[target_id] = cls
+            elif isinstance(node.value.func, ast.Attribute):
+                owner = imported.get(getattr(node.value.func.value, "id", None))
+                if inspect.isclass(owner) and hasattr(owner, node.value.func.attr):
+                    instances[target_id] = owner
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and getattr(node.value, "id", None) in instances:
             getattr(instances[node.value.id], node.attr)
@@ -77,6 +95,8 @@ def _check_code(code):
                 target = imported[func.id]
             elif isinstance(func, ast.Attribute) and getattr(func.value, "id", None) in instances:
                 target, receiver = getattr(instances[func.value.id], func.attr), [None]
+            elif isinstance(func, ast.Attribute) and getattr(func.value, "id", None) in imported:
+                target = getattr(imported[func.value.id], func.attr)
             else:
                 continue
             inspect.signature(target).bind(
@@ -117,9 +137,14 @@ def test_every_name_in_the_skill_exists(skill_file):
             continue
         name, member, rest = match.groups()
         if name in gigaspatial.__all__:
-            objects.update(_check_code(f"from gigaspatial import {name}\n{name}{rest or ''}"))
-            if member and not hasattr(objects[name], member):
-                unknown.append(span)
+            if member:
+                objects.update(_check_code(f"from gigaspatial import {name}"))
+                if not hasattr(objects[name], member):
+                    unknown.append(span)
+                elif rest and rest != "()":
+                    _check_code(f"from gigaspatial import {name}\n{name}.{member}{rest}")
+            else:
+                objects.update(_check_code(f"from gigaspatial import {name}\n{name}{rest or ''}"))
         elif name[0].isupper():
             if name not in settings:
                 unknown.append(span)

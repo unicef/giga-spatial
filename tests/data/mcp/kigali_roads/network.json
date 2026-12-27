@@ -1,0 +1,35 @@
+{
+  "format": "gigaspatial.spatial_network",
+  "format_version": 1,
+  "directed": true,
+  "crs": "EPSG:4326",
+  "weight": "length",
+  "node_ids": "native",
+  "metadata": {
+    "extract": {
+      "id": "kigali",
+      "date": "2026-10-26",
+      "url": null,
+      "replication_timestamp": "2026-10-26T21:24:46Z"
+    },
+    "build": {
+      "builder": "OSMRoadsHandler",
+      "version": 2,
+      "network_type": "drive_service",
+      "tags": null,
+      "simplified": true,
+      "retain_all": true,
+      "node_index": "flex_mem",
+      "pyosmium": "4.3.2",
+      "osmnx_rules": "2.0.6",
+      "largest_component_node": 279244409
+    },
+    "load": {
+      "retain_all": false,
+      "truncate_by_edge": false,
+      "cropped": false
+    }
+  },
+  "library_version": "0.15.0",
+  "created": "2026-12-27T12:36:49+00:00"
+}
