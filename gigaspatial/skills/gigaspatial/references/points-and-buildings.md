@@ -76,7 +76,7 @@ With a radius, `map_wp_pop()` uses 1000 m pixels and counts every pixel that the
 ## Pitfalls
 
 - Pass `map_radius_meters` for population. Without it, the result is the one pixel under the point.
-- `find_nearest_buildings()` can return a distance longer than `search_radius`. The radius only limits which files are read, so a building in another file may be nearer. Trust the distance where `building_within_1000m` is true.
+- In `find_nearest_buildings()`, points with no building within `search_radius` get NaN for `nearest_building_distance_m` and False for `building_within_{search_radius}m`. Pass `find_nearest_globally=True` to search farther.
 - To compare several radii for buildings, call `find_nearest_buildings()` once with the largest and compare the distances yourself. A second call raises `ValueError`, because the distance column exists.
 - To compare several radii for population, name each column, such as `output_column="population_5000m"`.
 - Distances go to the building's centroid, along a great circle. The wall is nearer, and the way by road is longer.
