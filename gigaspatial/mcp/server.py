@@ -39,8 +39,8 @@ from gigaspatial.mcp._stdio import divert_stdio_stdout
 from gigaspatial.mcp.artifacts import parse_artifact_uri
 from gigaspatial.mcp.errors import McpToolError
 from gigaspatial.mcp.manifest import DataManifestStore
-from gigaspatial.mcp.models import TOOL_ANNOTATIONS, DatasetKind, ToolResult
-from gigaspatial.mcp.tools import run_inspect_dataset, run_list_catalog
+from gigaspatial.mcp.models import TOOL_ANNOTATIONS, DatasetKind, GridMetric, ToolResult
+from gigaspatial.mcp.tools import run_build_h3_view, run_inspect_dataset, run_list_catalog
 from gigaspatial.mcp.workspace import Workspace
 
 __all__ = [
@@ -164,6 +164,38 @@ class GigaSpatialMCPServer(MCPServer):
                 ),
             )
 
+        async def build_h3_view(
+            area: Annotated[
+                str,
+                Field(
+                    description="Boundary dataset_id from list_catalog, or a zones artifact URI.",
+                ),
+            ],
+            h3_resolution: Annotated[
+                int,
+                Field(
+                    ge=4,
+                    le=9,
+                    description="Cell area: 6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2.",
+                ),
+            ],
+            metrics: Annotated[
+                list[GridMetric],
+                Field(min_length=1, max_length=2),
+            ],
+        ) -> CallToolResult:
+            """Total population or building counts for an area, and map them on H3 hexagons. For points such as schools, use enrich_points."""
+            return await self._run_tool_sync(
+                "build_h3_view",
+                lambda: run_build_h3_view(
+                    self.workspace,
+                    self.manifest,
+                    area=area,
+                    h3_resolution=h3_resolution,
+                    metrics=metrics,
+                ),
+            )
+
         self.add_tool(
             list_catalog,
             annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["list_catalog"]),
@@ -172,6 +204,11 @@ class GigaSpatialMCPServer(MCPServer):
         self.add_tool(
             inspect_dataset,
             annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["inspect_dataset"]),
+            structured_output=False,
+        )
+        self.add_tool(
+            build_h3_view,
+            annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["build_h3_view"]),
             structured_output=False,
         )
 

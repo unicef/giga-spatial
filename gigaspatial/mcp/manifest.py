@@ -327,6 +327,51 @@ class DataManifestStore:
         actual = hash_path_in_store(self.data_store, dataset.path)
         return actual == dataset.sha256
 
+    def select_covering_dataset(
+        self,
+        kind: DatasetKind,
+        area_geom: BaseGeometry,
+        *,
+        target_resolution_m: Optional[float] = None,
+    ) -> LoadedDataset:
+        """Select the manifest dataset of ``kind`` covering ``area_geom`` before computing."""
+        candidates = self.list_datasets(kind=kind)
+        if not candidates:
+            raise McpToolError(
+                "unknown_dataset",
+                f"No {kind} dataset is available in the data manifest",
+                "Call list_catalog to see what datasets are available.",
+            )
+
+        covering = [
+            (idx, ds) for idx, ds in enumerate(candidates) if _area_is_covered(area_geom, ds)
+        ]
+        if not covering:
+            labels = self.coverage_labels_for_kind(kind)
+            if len(labels) == 1:
+                check_area_coverage(area_geom, candidates[0], available_labels=labels)
+            raise McpToolError(
+                "out_of_coverage",
+                f"The area is outside available {kind} coverage ({', '.join(labels)})",
+                "Call list_catalog to see what is available.",
+            )
+
+        if target_resolution_m is not None:
+            return min(
+                covering,
+                key=lambda item: (
+                    0 if item[1].entry.resolution_m is not None else 1,
+                    abs((item[1].entry.resolution_m or 0.0) - target_resolution_m),
+                    -(item[1].entry.year or 0),
+                    item[0],
+                ),
+            )[1]
+
+        return min(
+            covering,
+            key=lambda item: (-(item[1].entry.year or 0), item[0]),
+        )[1]
+
 
 def _format_coverage_phrase(
     dataset: LoadedDataset,
@@ -345,6 +390,27 @@ def _format_coverage_phrase(
     return f"outside {dataset.coverage_label} coverage for {dataset.kind} data"
 
 
+def _area_is_covered(
+    area_geom: BaseGeometry,
+    dataset: LoadedDataset,
+) -> bool:
+    """Return True if a non-empty WGS84 area geometry lies within ``dataset.coverage``."""
+    if area_geom is None or area_geom.is_empty:
+        return False
+
+    if shapely.covers(dataset.coverage, area_geom):
+        return True
+
+    outside = area_geom.difference(dataset.coverage)
+    if outside.is_empty:
+        return True
+    return bool(
+        area_geom.area > 0
+        and outside.area / area_geom.area <= _AREA_SLIVER_REL_TOL
+        and outside.area <= _AREA_SLIVER_ABS_TOL
+    )
+
+
 def check_area_coverage(
     area_geom: BaseGeometry,
     dataset: LoadedDataset,
@@ -359,17 +425,7 @@ def check_area_coverage(
             "Provide a non-empty boundary dataset or zones artifact.",
         )
 
-    if shapely.covers(dataset.coverage, area_geom):
-        return
-
-    outside = area_geom.difference(dataset.coverage)
-    if outside.is_empty:
-        return
-    if (
-        area_geom.area > 0
-        and outside.area / area_geom.area <= _AREA_SLIVER_REL_TOL
-        and outside.area <= _AREA_SLIVER_ABS_TOL
-    ):
+    if _area_is_covered(area_geom, dataset):
         return
 
     phrase = _format_coverage_phrase(dataset, available_labels)

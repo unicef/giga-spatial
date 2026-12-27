@@ -27,7 +27,9 @@ from gigaspatial.mcp.errors import McpToolError  # noqa: E402
 from gigaspatial.mcp.server import create_mcp_server  # noqa: E402
 from tests.mcp.conftest import (  # noqa: E402
     PRIVATE_MARKERS,
+    SUBPROCESS_SOCKET_BLOCKER,
     readonly_tree,
+    write_h3_data_bundle,
     write_manifest_json,
     write_private_marker_csv,
     write_sample_data_bundle,
@@ -35,44 +37,11 @@ from tests.mcp.conftest import (  # noqa: E402
 
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "snapshots" / "tools_list.json"
 
-_SUBPROCESS_SOCKET_BLOCKER = """\
-import socket as _socket
-
-_orig_socket = _socket.socket
-
-class _LocalOnlySocket(_orig_socket):
-    def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
-        af_unix = getattr(_socket, "AF_UNIX", None)
-        if af_unix is not None and family == af_unix and fileno is not None:
-            super().__init__(family, type, proto, fileno)
-            return
-        raise OSError("External network access is blocked in offline MCP subprocess test")
-
-    def connect(self, *args, **kwargs):
-        raise OSError("External network access is blocked in offline MCP subprocess test")
-
-    def connect_ex(self, *args, **kwargs):
-        raise OSError("External network access is blocked in offline MCP subprocess test")
-
-    def sendto(self, *args, **kwargs):
-        raise OSError("External network access is blocked in offline MCP subprocess test")
-
-def _blocked(*args, **kwargs):
-    raise OSError("External network access is blocked in offline MCP subprocess test")
-
-_socket.socket = _LocalOnlySocket
-_socket.create_connection = _blocked
-_socket.getaddrinfo = _blocked
-_socket.gethostbyname = _blocked
-_socket.gethostbyname_ex = _blocked
-_socket.gethostbyaddr = _blocked
-"""
-
 
 def _write_sitecustomize(directory: Path, extra_code: str = "") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "sitecustomize.py").write_text(
-        _SUBPROCESS_SOCKET_BLOCKER + "\n" + extra_code,
+        SUBPROCESS_SOCKET_BLOCKER + "\n" + extra_code,
         encoding="utf-8",
     )
     return directory
@@ -274,28 +243,113 @@ def test_read_only_data_dir_produces_identical_tool_results(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
 ):
-    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
 
     ws_rw = tmp_path / "ws_rw"
     server_rw = create_mcp_server(ws_rw, data_dir=data_dir)
     write_private_marker_csv(ws_rw / "inputs" / "schools.csv")
 
-    async def _run_tools(client: ClientSession) -> tuple[dict, dict]:
+    async def _run_tools(client: ClientSession) -> tuple[dict, dict, dict]:
         cat = await client.call_tool("list_catalog", {})
         insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
-        assert not cat.is_error and not insp.is_error
-        return cat.structured_content, insp.structured_content
+        h3 = await client.call_tool(
+            "build_h3_view",
+            {
+                "area": "geoboundaries-rwa-sector",
+                "h3_resolution": 7,
+                "metrics": ["population", "building_count"],
+            },
+        )
+        assert not cat.is_error and not insp.is_error and not h3.is_error
+        return cat.structured_content, insp.structured_content, h3.structured_content
 
-    rw_cat, rw_insp = _run_in_memory_session(server_rw, _run_tools)
+    rw_cat, rw_insp, rw_h3 = _run_in_memory_session(server_rw, _run_tools)
 
     with readonly_tree(data_dir):
         ws_ro = tmp_path / "ws_ro"
         server_ro = create_mcp_server(ws_ro, data_dir=data_dir)
         write_private_marker_csv(ws_ro / "inputs" / "schools.csv")
-        ro_cat, ro_insp = _run_in_memory_session(server_ro, _run_tools)
+        ro_cat, ro_insp, ro_h3 = _run_in_memory_session(server_ro, _run_tools)
 
     assert ro_cat == rw_cat
     assert ro_insp == rw_insp
+    assert ro_h3 == rw_h3
+
+
+def test_build_h3_view_mcp_tool_public_private_and_refusals(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws_dir = tmp_path / "ws"
+    server = create_mcp_server(ws_dir, data_dir=data_dir)
+
+    inside_zones = gpd.GeoDataFrame(
+        {"label": ["MARKER_NAME_INSIDE"]},
+        geometry=[Polygon([(30.05, -1.95), (30.14, -1.95), (30.14, -1.86), (30.05, -1.86)])],
+        crs="EPSG:4326",
+    )
+    inside_zones.to_file(ws_dir / "inputs" / "inside.geojson", driver="GeoJSON")
+
+    outside_zones = gpd.GeoDataFrame(
+        {"label": ["outside"]},
+        geometry=[Polygon([(30.25, -1.75), (30.35, -1.75), (30.35, -1.65), (30.25, -1.65)])],
+        crs="EPSG:4326",
+    )
+    outside_zones.to_file(ws_dir / "inputs" / "outside.geojson", driver="GeoJSON")
+
+    async def _exercise(client: ClientSession) -> None:
+        # 1. Public boundary returns top_cells and matching text/structuredContent
+        pub = await client.call_tool(
+            "build_h3_view",
+            {
+                "area": "geoboundaries-rwa-sector",
+                "h3_resolution": 7,
+                "metrics": ["population", "building_count"],
+            },
+        )
+        assert not pub.is_error
+        assert pub.structured_content is not None
+        assert json.loads(pub.content[0].text) == pub.structured_content
+        assert pub.structured_content["artifact"]["private"] is False
+        assert pub.structured_content["artifact"]["script_path"].endswith("/script.py")
+        assert pub.structured_content["top_cells"] is not None
+        assert len(pub.structured_content["top_cells"]) == 2
+
+        # 2. User-uploaded zones artifact -> private=True and top_cells is None
+        insp_in = await client.call_tool("inspect_dataset", {"file_name": "inside.geojson"})
+        assert not insp_in.is_error
+        priv = await client.call_tool(
+            "build_h3_view",
+            {
+                "area": insp_in.structured_content["artifact"]["uri"],
+                "h3_resolution": 7,
+                "metrics": ["population"],
+            },
+        )
+        assert not priv.is_error
+        assert priv.structured_content is not None
+        assert priv.structured_content["artifact"]["private"] is True
+        assert priv.structured_content["top_cells"] is None
+        assert "MARKER_NAME_INSIDE" not in priv.content[0].text
+
+        # 3. Out-of-coverage user polygon -> isError=True with out_of_coverage
+        insp_out = await client.call_tool("inspect_dataset", {"file_name": "outside.geojson"})
+        assert not insp_out.is_error
+        refused = await client.call_tool(
+            "build_h3_view",
+            {
+                "area": insp_out.structured_content["artifact"]["uri"],
+                "h3_resolution": 7,
+                "metrics": ["population"],
+            },
+        )
+        assert refused.is_error is True
+        assert refused.content[0].text.startswith(
+            "Error executing tool build_h3_view: out_of_coverage:"
+        )
+
+    _run_in_memory_session(server, _exercise)
 
 
 def test_tools_run_on_worker_thread_one_at_a_time(
@@ -354,7 +408,7 @@ def test_subprocess_mcp_session_with_blocked_sockets(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
 ):
-    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
     ws_dir = tmp_path / "ws"
     (ws_dir / "inputs").mkdir(parents=True)
     write_private_marker_csv(ws_dir / "inputs" / "schools.csv")
@@ -393,7 +447,7 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                     # 2. list_catalog works completely offline
                     cat = await client.call_tool("list_catalog", {})
                     assert not cat.is_error
-                    assert len(cat.structured_content["datasets"]) == 2
+                    assert len(cat.structured_content["datasets"]) == 4
 
                     # 3. inspect_dataset creates private artifact without leaking markers
                     insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
@@ -403,10 +457,24 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                     assert "MARKER_ID_" not in insp.content[0].text
                     assert "MARKER_RARE" not in insp.content[0].text
 
-                    # 4. resources/list & resources/read have cacheScope="private" and summary only
+                    # 4. build_h3_view runs offline with blocked sockets and populates top_cells
+                    h3_call = await client.call_tool(
+                        "build_h3_view",
+                        {
+                            "area": "geoboundaries-rwa-sector",
+                            "h3_resolution": 7,
+                            "metrics": ["population", "building_count"],
+                        },
+                    )
+                    assert not h3_call.is_error
+                    h3_uri = h3_call.structured_content["artifact"]["uri"]
+                    assert h3_call.structured_content["artifact"]["kind"] == "h3_view"
+                    assert h3_call.structured_content["top_cells"] is not None
+
+                    # 5. resources/list & resources/read have cacheScope="private" and summary only
                     res_list = await client.list_resources()
                     assert res_list.cache_scope == "private"
-                    assert [str(r.uri) for r in res_list.resources] == [uri]
+                    assert set(str(r.uri) for r in res_list.resources) == {uri, h3_uri}
 
                     res_read = await client.read_resource(uri)
                     assert res_read.cache_scope == "private"
@@ -414,12 +482,12 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                     assert json.loads(res_read.contents[0].text) == insp.structured_content["artifact"]
                     assert "MARKER_NAME_" not in res_read.contents[0].text
 
-                    # 5. Unknown resource URI returns protocol resource-not-found error
+                    # 6. Unknown resource URI returns protocol resource-not-found error
                     with pytest.raises(MCPError) as exc_info:
                         await client.read_resource("gigaspatial://artifacts/0000000000000000")
                     assert exc_info.value.code == types.INVALID_PARAMS
 
-                    # 6. Domain tool error returns isError=True cleanly
+                    # 7. Domain tool error returns isError=True cleanly
                     bad = await client.call_tool("inspect_dataset", {"file_name": "../escape.csv"})
                     assert bad.is_error is True
                     assert "invalid_file:" in bad.content[0].text

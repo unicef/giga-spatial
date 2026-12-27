@@ -395,6 +395,7 @@ class StepRecord(Model):
     arguments: dict[str, Any] = Field(default_factory=dict)
     inputs: dict[str, str] = Field(default_factory=dict)
     library_version: str = Field(min_length=1)
+    datasets: Optional[dict[str, str]] = None
     output_role: Optional[str] = None
     column_name_map: Optional[dict[str, str]] = None
     added_columns: Optional[list[str]] = None
@@ -402,6 +403,8 @@ class StepRecord(Model):
     def to_canonical_dict(self) -> dict[str, Any]:
         """Return the exact dict written to ``step.json`` and hashed for the ID."""
         payload = self.model_dump(mode="json", exclude_none=True)
+        if payload.get("datasets") == {}:
+            payload.pop("datasets", None)
         if payload.get("column_name_map") == {}:
             payload.pop("column_name_map", None)
         if payload.get("added_columns") == []:

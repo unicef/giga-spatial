@@ -1,4 +1,4 @@
-"""Tests for offline list_catalog and inspect_dataset tool logic (no mcp package needed)."""
+"""Tests for offline list_catalog, inspect_dataset, and build_h3_view tool logic (no mcp package needed)."""
 
 from __future__ import annotations
 
@@ -10,13 +10,18 @@ import geopandas as gpd
 import pandas as pd
 import pyproj
 import pytest
+import rasterio
+from rasterio.mask import mask as rasterio_mask
 from shapely.geometry import LineString, Point, Polygon
 
 from gigaspatial.mcp.errors import McpToolError
-from gigaspatial.mcp.tools import run_inspect_dataset, run_list_catalog
+from gigaspatial.mcp.tools import run_build_h3_view, run_inspect_dataset, run_list_catalog
 from gigaspatial.mcp.workspace import Workspace
 from tests.mcp.conftest import (
     PRIVATE_MARKERS,
+    SECTOR_BOUNDARY_POLYGON,
+    readonly_tree,
+    write_h3_data_bundle,
     write_manifest_json,
     write_private_marker_csv,
     write_sample_data_bundle,
@@ -79,7 +84,9 @@ def test_inspect_dataset_csv_assumes_epsg4326_preserves_missing_rows_and_is_idem
     assert art.crs == "EPSG:4326"
     assert art.geometry_type == "Point"
     assert art.row_count == 6
-    assert art.script_path is None
+    aid = art.uri.rsplit("/", 1)[-1]
+    assert art.script_path == f"artifacts/{aid}/script.py"
+    assert (tmp_path / "ws" / art.script_path).is_file()
     assert art.derived_from == []
     assert art.bbox == (30.0, -2.0, 30.1, -1.9)
 
@@ -94,7 +101,6 @@ def test_inspect_dataset_csv_assumes_epsg4326_preserves_missing_rows_and_is_idem
     assert stored.geometry.iloc[5] is None
 
     # Repeating the identical call returns the exact same artifact and result (cache hit)
-    aid = art.uri.rsplit("/", 1)[-1]
     summary_file = tmp_path / "ws" / "artifacts" / aid / "summary.json"
     orig_inode = summary_file.stat().st_ino
 
@@ -318,3 +324,373 @@ def test_inspect_dataset_rejects_csv_only_args_on_non_csv_and_bad_files(tmp_path
         assert str(tmp_path) not in str(exc_info.value)
 
     assert ws.artifacts.list_summaries() == []
+
+
+def _direct_rasterio_mask_sum(tif_path: Path, geom: Polygon) -> float:
+    with rasterio.open(tif_path) as src:
+        out_image, _ = rasterio_mask(src, [geom], crop=True, filled=False, all_touched=False)
+        return float(out_image.compressed().sum())
+
+
+def test_build_h3_view_population_matches_rasterio_mask_warnings_top_cells_and_cache(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    res = run_build_h3_view(
+        ws,
+        manifest,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=7,
+        metrics=["population"],
+    )
+
+    assert res.h3_resolution == 7
+    assert res.area_km2 > 100.0
+    assert res.cell_count > 0
+    assert res.artifact.kind == "h3_view"
+    assert res.artifact.private is False
+    assert res.artifact.geometry_type == "H3"
+    assert res.artifact.crs == "EPSG:4326"
+    assert res.artifact.bbox is not None
+    assert res.artifact.row_count == res.cell_count
+
+    # Independent ground truth: in_area equals direct rasterio.mask sum on 100 m GeoTIFF
+    expected_in_area = _direct_rasterio_mask_sum(
+        data_dir / "population" / "worldpop_2025_100m.tif",
+        SECTOR_BOUNDARY_POLYGON,
+    )
+    assert len(res.totals) == 1
+    pop_total = res.totals[0]
+    assert pop_total.metric == "population"
+    assert pop_total.unit == "people"
+    assert pop_total.in_area == pytest.approx(expected_in_area, rel=1e-6)
+    assert pop_total.in_cells > pop_total.in_area
+
+    # Stored table has zone_id + population only (no geometry), nulls preserved (not 0)
+    stored = ws.artifacts.read_table(res.artifact.uri)
+    assert not isinstance(stored, gpd.GeoDataFrame)
+    assert list(stored.columns) == ["zone_id", "population"]
+    assert len(stored) == res.cell_count
+    assert stored["population"].isna().sum() > 0
+    assert pop_total.in_cells == pytest.approx(float(stored["population"].sum()), rel=1e-6)
+
+    # Warnings: both border overhang (>1%) and nodata cells must be reported
+    warning_codes = {w.code for w in res.warnings}
+    assert "cells_extend_beyond_area" in warning_codes
+    assert "cells_without_data" in warning_codes
+
+    # Public area includes top_cells (up to 5, descending by value, ties by zone_id, no nulls)
+    assert res.top_cells is not None
+    assert len(res.top_cells) == 1
+    assert res.top_cells[0].metric == "population"
+    top_rows = res.top_cells[0].cells
+    assert 1 <= len(top_rows) <= 5
+    non_null = stored.dropna(subset=["population"]).copy()
+    expected_top = sorted(
+        ((str(z), float(v)) for z, v in zip(non_null["zone_id"], non_null["population"])),
+        key=lambda item: (-item[1], item[0]),
+    )[:5]
+    assert [(c.zone_id, c.value) for c in top_rows] == expected_top
+
+    # Datasets report the 100 m population raster and boundary dataset
+    ds_ids = [d.dataset_id for d in res.datasets]
+    assert "worldpop-rwa-2025-100m" in ds_ids
+    assert "geoboundaries-rwa-sector" in ds_ids
+
+    # Cache hit returns identical result without recomputing H3ViewGenerator
+    def _should_not_run(*args, **kwargs):
+        raise AssertionError("Cache hit must return stored result.json without recomputing")
+
+    monkeypatch.setattr("gigaspatial.mcp.tools.H3ViewGenerator", _should_not_run)
+    assert (
+        run_build_h3_view(
+            ws,
+            manifest,
+            area="geoboundaries-rwa-sector",
+            h3_resolution=7,
+            metrics=["population"],
+        )
+        == res
+    )
+
+
+def test_build_h3_view_auto_selects_worldpop_resolution(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    res6 = run_build_h3_view(
+        ws,
+        manifest,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=6,
+        metrics=["population"],
+    )
+    res7 = run_build_h3_view(
+        ws,
+        manifest,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=7,
+        metrics=["population"],
+    )
+
+    pop_ds_6 = [d for d in res6.datasets if d.dataset_id.startswith("worldpop-")]
+    pop_ds_7 = [d for d in res7.datasets if d.dataset_id.startswith("worldpop-")]
+    assert len(pop_ds_6) == 1 and pop_ds_6[0].dataset_id == "worldpop-rwa-2025-1km"
+    assert pop_ds_6[0].resolution_m == 1000.0
+    assert len(pop_ds_7) == 1 and pop_ds_7[0].dataset_id == "worldpop-rwa-2025-100m"
+    assert pop_ds_7[0].resolution_m == 100.0
+
+    # Verify the actual 1 km vs 100 m rasters were sampled (matching direct rasterio.mask)
+    expected_1km = _direct_rasterio_mask_sum(
+        data_dir / "population" / "worldpop_2025_1km.tif",
+        SECTOR_BOUNDARY_POLYGON,
+    )
+    expected_100m = _direct_rasterio_mask_sum(
+        data_dir / "population" / "worldpop_2025_100m.tif",
+        SECTOR_BOUNDARY_POLYGON,
+    )
+    assert res6.totals[0].in_area == pytest.approx(expected_1km, rel=1e-6)
+    assert res7.totals[0].in_area == pytest.approx(expected_100m, rel=1e-6)
+    assert res6.totals[0].in_area != pytest.approx(res7.totals[0].in_area, rel=1e-2)
+
+
+@pytest.mark.parametrize("buildings_encoding", ["WKB", "geoarrow"])
+def test_build_h3_view_buildings_and_read_only_data_dir_parity(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    buildings_encoding: str,
+):
+    data_dir = write_h3_data_bundle(
+        tmp_path / "data",
+        l_shaped_coverage_polygon,
+        buildings_encoding=buildings_encoding,  # type: ignore[arg-type]
+    )
+
+    ws_rw = Workspace(tmp_path / "ws_rw", data_dir=data_dir)
+    manifest_rw = ws_rw.load_manifest()
+    rw_res = run_build_h3_view(
+        ws_rw,
+        manifest_rw,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=7,
+        metrics=["population", "building_count"],
+    )
+
+    with readonly_tree(data_dir):
+        ws_ro = Workspace(tmp_path / "ws_ro", data_dir=data_dir)
+        manifest_ro = ws_ro.load_manifest()
+        ro_res = run_build_h3_view(
+            ws_ro,
+            manifest_ro,
+            area="geoboundaries-rwa-sector",
+            h3_resolution=7,
+            metrics=["population", "building_count"],
+        )
+
+    assert ro_res == rw_res
+    bld_total = next(t for t in rw_res.totals if t.metric == "building_count")
+    assert bld_total.unit == "buildings"
+    assert bld_total.in_area == 26.0
+    assert bld_total.in_cells == 31.0
+
+    rw_table = ws_rw.artifacts.read_table(rw_res.artifact.uri)
+    ro_table = ws_ro.artifacts.read_table(ro_res.artifact.uri)
+    assert list(rw_table.columns) == ["zone_id", "population", "building_count"]
+    pd.testing.assert_frame_equal(rw_table, ro_table)
+
+
+def test_build_h3_view_private_user_zones_sets_top_cells_none_and_unions_polygons(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # Two user polygons inside coverage with private marker attributes
+    poly_west = Polygon([(30.05, -1.95), (30.10, -1.95), (30.10, -1.85), (30.05, -1.85)])
+    poly_east = Polygon([(30.10, -1.95), (30.15, -1.95), (30.15, -1.85), (30.10, -1.85)])
+    zones_gdf = gpd.GeoDataFrame(
+        {"zone_name": ["MARKER_NAME_WEST", "MARKER_NAME_EAST"]},
+        geometry=[poly_west, poly_east],
+        crs="EPSG:4326",
+    )
+    zones_gdf.to_file(tmp_path / "ws" / "inputs" / "user_zones.geojson", driver="GeoJSON")
+
+    insp = run_inspect_dataset(ws, file_name="user_zones.geojson")
+    assert insp.artifact.kind == "zones"
+    assert insp.artifact.private is True
+
+    res = run_build_h3_view(
+        ws,
+        manifest,
+        area=insp.artifact.uri,
+        h3_resolution=7,
+        metrics=["population", "building_count"],
+    )
+
+    assert res.artifact.private is True
+    assert res.top_cells is None
+    assert insp.artifact.uri in res.artifact.derived_from
+
+    # Bounding box must be rounded outwards to 0.1 degrees and min/max stats must be None
+    assert res.artifact.bbox is not None
+    for coord in res.artifact.bbox:
+        assert math.isclose(round(coord * 10), coord * 10, abs_tol=1e-9)
+    for col in res.artifact.columns:
+        if col.stats is not None:
+            assert col.stats.min is None
+            assert col.stats.max is None
+
+    # in_area equals direct rasterio.mask over the union of both polygons
+    union_geom = zones_gdf.union_all()
+    expected_pop = _direct_rasterio_mask_sum(
+        data_dir / "population" / "worldpop_2025_100m.tif",
+        union_geom,
+    )
+    pop_total = next(t for t in res.totals if t.metric == "population")
+    assert pop_total.in_area == pytest.approx(expected_pop, rel=1e-6)
+
+    # Zero marker strings leak into result JSON
+    payload = json.dumps(res.model_dump(mode="json"))
+    assert "MARKER_NAME_WEST" not in payload
+    assert "MARKER_NAME_EAST" not in payload
+
+
+def test_build_h3_view_refuses_over_50000_cells_before_computing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # 1 deg x 1 deg square near equator (~12,300 km2):
+    # res 9 estimates ~116,800 cells (> 50,000), while res 8 estimates ~16,680 (fits!)
+    large_poly = Polygon([(30.0, -2.0), (31.0, -2.0), (31.0, -1.0), (30.0, -1.0)])
+    data_dir = write_h3_data_bundle(
+        tmp_path / "data",
+        coverage_poly=large_poly,
+        boundary_poly=large_poly,
+        include_1km=False,
+        include_buildings=False,
+    )
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    def _should_not_compute(*args, **kwargs):
+        raise AssertionError("Cell cap must refuse before generating H3 cells")
+
+    monkeypatch.setattr("gigaspatial.mcp.tools.H3Hexagons.from_geometry", _should_not_compute)
+    monkeypatch.setattr("gigaspatial.mcp.tools.H3ViewGenerator", _should_not_compute)
+
+    with pytest.raises(McpToolError) as exc_info:
+        run_build_h3_view(
+            ws,
+            manifest,
+            area="geoboundaries-rwa-sector",
+            h3_resolution=9,
+            metrics=["population"],
+        )
+
+    assert exc_info.value.code == "too_many_cells"
+    err_text = str(exc_info.value)
+    assert "50,000" in err_text
+    assert "8" in err_text
+    assert ws.artifacts.list_summaries() == []
+
+
+def test_build_h3_view_refuses_out_of_coverage_and_invalid_inputs_without_artifacts(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # 1. User polygon inside coverage bbox but in the L-shape cutout -> out_of_coverage
+    cutout_gdf = gpd.GeoDataFrame(
+        {"name": ["cutout"]},
+        geometry=[Polygon([(30.25, -1.75), (30.35, -1.75), (30.35, -1.65), (30.25, -1.65)])],
+        crs="EPSG:4326",
+    )
+    cutout_gdf.to_file(tmp_path / "ws" / "inputs" / "outside.geojson", driver="GeoJSON")
+    insp_out = run_inspect_dataset(ws, file_name="outside.geojson")
+    before_artifacts = {s.uri for s in ws.artifacts.list_summaries()}
+
+    with pytest.raises(McpToolError) as exc_info:
+        run_build_h3_view(
+            ws,
+            manifest,
+            area=insp_out.artifact.uri,
+            h3_resolution=7,
+            metrics=["population"],
+        )
+    assert exc_info.value.code == "out_of_coverage"
+    assert "Rwanda" in str(exc_info.value)
+    assert "list_catalog" in str(exc_info.value)
+    assert {s.uri for s in ws.artifacts.list_summaries()} == before_artifacts
+
+    # 2. Passing a points artifact as area -> invalid_argument
+    (tmp_path / "ws" / "inputs" / "pts.csv").write_text(
+        "id,latitude,longitude\n1,-1.9,30.1\n", encoding="utf-8"
+    )
+    insp_pts = run_inspect_dataset(ws, file_name="pts.csv")
+    with pytest.raises(McpToolError) as exc_info:
+        run_build_h3_view(
+            ws,
+            manifest,
+            area=insp_pts.artifact.uri,
+            h3_resolution=7,
+            metrics=["population"],
+        )
+    assert exc_info.value.code == "invalid_argument"
+
+    # 3. Passing a non-boundary catalog dataset -> invalid_argument
+    with pytest.raises(McpToolError) as exc_info:
+        run_build_h3_view(
+            ws,
+            manifest,
+            area="worldpop-rwa-2025-100m",
+            h3_resolution=7,
+            metrics=["population"],
+        )
+    assert exc_info.value.code == "invalid_argument"
+
+    # 4. Unknown dataset -> unknown_dataset
+    with pytest.raises(McpToolError) as exc_info:
+        run_build_h3_view(
+            ws,
+            manifest,
+            area="does-not-exist",
+            h3_resolution=7,
+            metrics=["population"],
+        )
+    assert exc_info.value.code == "unknown_dataset"
+
+    # 5. Duplicate metrics & out-of-bounds resolution -> invalid_argument
+    with pytest.raises(McpToolError) as exc_info:
+        run_build_h3_view(
+            ws,
+            manifest,
+            area="geoboundaries-rwa-sector",
+            h3_resolution=7,
+            metrics=["population", "population"],
+        )
+    assert exc_info.value.code == "invalid_argument"
+
+    for bad_res in (3, 10):
+        with pytest.raises(McpToolError) as exc_info:
+            run_build_h3_view(
+                ws,
+                manifest,
+                area="geoboundaries-rwa-sector",
+                h3_resolution=bad_res,
+                metrics=["population"],
+            )
+        assert exc_info.value.code == "invalid_argument"
