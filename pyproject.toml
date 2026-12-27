@@ -166,6 +166,9 @@ version = { attr = "gigaspatial.__init__.__version__" }
 where = ["."]
 include = ["gigaspatial*"]
 
+[tool.setuptools.package-data]
+gigaspatial = ["skills/**/*.md"]
+
 [tool.pytest.ini_options]
 markers = [
     "live: reaches a real data source over the network; run with -m live",
