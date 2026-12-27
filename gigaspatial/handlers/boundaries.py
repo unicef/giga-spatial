@@ -8,11 +8,14 @@ admin levels.
 """
 from __future__ import annotations
 
+import json
+import logging
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import List, ClassVar, Dict, Optional, Union
 from urllib.error import HTTPError
-import logging
+from urllib.parse import urlparse
 
 import geopandas as gpd
 import pycountry
@@ -30,7 +33,7 @@ class AdminBoundaries(AdminBoundaryTable):
     Handler for administrative boundary data from multiple external sources.
 
     Extends `AdminBoundaryTable` with factory methods that resolve and ingest
-    boundaries from GADM, GeoRepo (UNICEF), geoBoundaries (HDX), Natural Earth,
+    boundaries from GADM, GeoRepo (UNICEF), geoBoundaries (HDX / API), Natural Earth,
     and internal data stores.
 
     Examples:
@@ -39,6 +42,7 @@ class AdminBoundaries(AdminBoundaryTable):
     """
 
     logger: ClassVar[logging.Logger] = global_config.get_logger("AdminBoundaries")
+    _GEOBOUNDARIES_API_TIMEOUT: ClassVar[int] = 30
 
     # ------------------------------------------------------------------
     # Field mapping: source column names → AdminBoundary field names
@@ -244,13 +248,82 @@ class AdminBoundaries(AdminBoundaryTable):
         return cls.from_dataframe(df, entity_class=AdminBoundary, clean=True)
 
     @classmethod
+    def _fetch_geoboundaries_bytes(cls, url: str) -> bytes:
+        req = urllib.request.Request(url, headers={"User-Agent": "giga-spatial"})
+        with urllib.request.urlopen(
+            req, timeout=cls._GEOBOUNDARIES_API_TIMEOUT
+        ) as resp:
+            return resp.read()
+
+    @classmethod
+    def _load_geoboundaries_from_hdx(
+        cls,
+        iso3: str,
+        admin_level: int,
+    ) -> gpd.GeoDataFrame:
+        resource_name = f"geoBoundaries-{iso3}-ADM{admin_level}.geojson"
+        country_datasets = HDXConfig.search_datasets(
+            query=f'organization:"geoboundaries" AND groups:"{iso3.lower()}"',
+            rows=1,
+        )
+        if not country_datasets:
+            raise ValueError(f"No geoBoundaries dataset found on HDX for {iso3}.")
+
+        resources = [
+            r
+            for r in country_datasets[0].get_resources()
+            if r.data.get("name") == resource_name
+        ]
+        if not resources:
+            raise ValueError(
+                f"No geoBoundaries resource on HDX for {iso3} ADM{admin_level}."
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, local_path = resources[0].download(folder=tmpdir)
+            with open(local_path, "rb") as f:
+                return gpd.read_file(f)
+
+    @classmethod
+    def _load_geoboundaries_from_api(
+        cls,
+        iso3: str,
+        admin_level: int,
+    ) -> gpd.GeoDataFrame:
+        api_url = (
+            f"https://www.geoboundaries.org/api/current/gbOpen/"
+            f"{iso3}/ADM{admin_level}/"
+        )
+        cls.logger.info(
+            f"Fetching geoBoundaries metadata for {iso3} ADM{admin_level} from {api_url}"
+        )
+        metadata = json.loads(cls._fetch_geoboundaries_bytes(api_url).decode("utf-8"))
+
+        gj_url = metadata.get("gjDownloadURL") if isinstance(metadata, dict) else None
+        if not isinstance(gj_url, str) or not gj_url.strip():
+            raise ValueError(
+                f"geoBoundaries API response for {iso3} ADM{admin_level} missing gjDownloadURL."
+            )
+        gj_url = gj_url.strip()
+        if urlparse(gj_url).scheme not in ("http", "https"):
+            raise ValueError(
+                f"Unsupported geoBoundaries download URL scheme: {gj_url!r}"
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_path = Path(tmpdir) / f"geoBoundaries-{iso3}-ADM{admin_level}.geojson"
+            local_path.write_bytes(cls._fetch_geoboundaries_bytes(gj_url))
+            with open(local_path, "rb") as f:
+                return gpd.read_file(f)
+
+    @classmethod
     def from_geoboundaries(
         cls,
         country_code: str,
         admin_level: int = 0,
     ) -> "AdminBoundaries":
         """
-        Load boundaries from the geoBoundaries dataset via HDX.
+        Load boundaries from geoBoundaries via HDX, falling back to the geoBoundaries API.
 
         Args:
             country_code: ISO 3166-1 alpha-3 country code.
@@ -260,46 +333,29 @@ class AdminBoundaries(AdminBoundaryTable):
             An AdminBoundaries instance populated from geoBoundaries.
 
         Raises:
-            ValueError: If no matching dataset or resource is found on HDX.
+            ValueError: If both HDX and the geoBoundaries API fail to provide the resource.
         """
+        iso3 = country_code.upper()
         cls.logger.info(
-            f"Searching HDX geoBoundaries for {country_code} level {admin_level}"
+            f"Searching HDX geoBoundaries for {iso3} level {admin_level}"
         )
-        country_datasets = HDXConfig.search_datasets(
-            query=(
-                'dataseries_name:"geoBoundaries - Subnational Administrative Boundaries"'
-                f' AND groups:"{country_code.lower()}"'
-            ),
-            rows=1,
-        )
-        if not country_datasets:
-            raise ValueError(f"No geoBoundaries dataset found for {country_code}.")
-
-        resources = [
-            r
-            for r in country_datasets[0].get_resources()
-            if r.data["name"]
-            == f"geoBoundaries-{country_code.upper()}-ADM{admin_level}.geojson"
-        ]
-        if not resources:
-            raise ValueError(
-                f"No geoBoundaries resource for {country_code} ADM{admin_level}."
-            )
-
         try:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                _, local_path = resources[0].download(folder=tmpdir)
-                with open(local_path, "rb") as f:
-                    gdf = gpd.read_file(f)
-
-            gdf = cls._map_fields(gdf, "geoBoundaries", admin_level)
-            return cls._gdf_to_table(gdf, admin_level)
-
-        except (ValueError, HTTPError, FileNotFoundError) as e:
+            gdf = cls._load_geoboundaries_from_hdx(iso3, admin_level)
+        except Exception as hdx_err:
             cls.logger.warning(
-                f"geoBoundaries load failed for {country_code} level {admin_level}: {e}"
+                f"HDX geoBoundaries load failed for {iso3} ADM{admin_level} ({hdx_err}); "
+                "falling back to geoBoundaries API."
             )
-            return cls._create_empty()
+            try:
+                gdf = cls._load_geoboundaries_from_api(iso3, admin_level)
+            except Exception as api_err:
+                raise ValueError(
+                    f"No geoBoundaries resource for {iso3} ADM{admin_level} "
+                    f"(HDX: {hdx_err}; geoBoundaries API: {api_err})."
+                ) from api_err
+
+        gdf = cls._map_fields(gdf, "geoBoundaries", admin_level)
+        return cls._gdf_to_table(gdf, admin_level)
 
     @classmethod
     def from_data_store(
