@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import shutil
 from pathlib import Path
 
 import geopandas as gpd
@@ -15,17 +16,21 @@ from shapely.geometry import Point, Polygon
 import gigaspatial
 from gigaspatial.mcp.scripts import render_artifact_script
 from gigaspatial.mcp.tools import (
+    run_analyze_road_network,
     run_build_h3_view,
     run_enrich_points,
     run_inspect_dataset,
 )
 from gigaspatial.mcp.workspace import Workspace
+from gigaspatial.processing.network import SpatialNetwork
 from tests.mcp.conftest import (
     PRIVATE_MARKERS,
+    block_roads_optional_deps,
     readonly_tree,
     run_exported_script,
     write_h3_data_bundle,
     write_private_marker_csv,
+    write_roads_data_bundle,
 )
 
 ALLOWED_GIGASPATIAL_IMPORT_ROOTS = {
@@ -766,4 +771,251 @@ def test_enrich_points_wide_extent_avoids_epsg3857_and_script_agrees(
     _assert_geodataframes_equal(
         gpd.read_parquet(ws.root / "enriched_points.parquet"),
         ws.artifacts.read_table(res_b.artifact.uri),
+    )
+
+
+def _assert_networks_equal(actual: SpatialNetwork, expected: SpatialNetwork) -> None:
+    assert actual.directed == expected.directed
+    assert actual.crs == expected.crs
+    assert actual.weight == expected.weight
+    pd.testing.assert_frame_equal(actual.nodes, expected.nodes)
+    pd.testing.assert_frame_equal(
+        actual.edges.drop(columns=["geometry"], errors="ignore"),
+        expected.edges.drop(columns=["geometry"], errors="ignore"),
+    )
+    actual_geoms = actual.edges_gdf.geometry
+    expected_geoms = expected.edges_gdf.geometry
+    assert actual_geoms.isna().tolist() == expected_geoms.isna().tolist()
+    valid = ~expected_geoms.isna()
+    for a_geom, e_geom in zip(actual_geoms.loc[valid], expected_geoms.loc[valid]):
+        assert a_geom.equals_exact(e_geom, tolerance=1e-9)
+
+
+def test_analyze_road_network_travel_time_script_executes_and_agrees(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    ws_dir = tmp_path / "ws"
+    data_dir = write_roads_data_bundle(ws_dir / "data", l_shaped_coverage_polygon)
+    ws = Workspace(ws_dir)
+    manifest = ws.load_manifest()
+
+    # Private origins CSV with markers, 1 far point (> 2 km from road), and 1 missing coord
+    pd.DataFrame(
+        {
+            "school_id": [f"MARKER_ID_{i}" for i in range(8)],
+            "school_name": [f"MARKER_NAME_{i}" for i in range(8)],
+            "tier": ["public"] * 7 + ["MARKER_RARE"],
+            "latitude": [
+                -1.9445,
+                -1.9465,
+                -1.9485,
+                -1.9515,
+                -1.9535,
+                -1.9565,
+                -1.9500,
+                None,
+            ],
+            "longitude": [
+                30.0585,
+                30.0625,
+                30.0665,
+                30.0605,
+                30.0695,
+                30.0645,
+                30.1500,
+                30.0625,
+            ],
+        }
+    ).to_csv(ws.root / "inputs" / "schools.csv", index=False)
+    pd.DataFrame(
+        {
+            "clinic_id": ["CLN_0", "CLN_1", "CLN_2"],
+            "latitude": [-1.9490, -1.9450, -1.9550],
+            "longitude": [30.0610, 30.0680, 30.0650],
+        }
+    ).to_csv(ws.root / "inputs" / "clinics.csv", index=False)
+
+    orig = run_inspect_dataset(ws, file_name="schools.csv")
+    targ = run_inspect_dataset(ws, file_name="clinics.csv")
+    res = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig.artifact.uri,
+        targets=targ.artifact.uri,
+        minimise="travel_time",
+        nearest_k=2,
+        max_travel_time_min=10.0,
+        default_speed_kph=25.0,
+    )
+
+    routes_script = ws.artifacts.read_script(res.routes.uri)
+    network_script = ws.artifacts.read_script(res.network.uri)
+    assert routes_script is not None and network_script is not None
+
+    tree = _assert_script_structure(routes_script, workspace_root=ws.root)
+    _assert_script_structure(network_script, workspace_root=ws.root)
+    assert 'DATA_DIR = "data"' in routes_script
+    assert 'ROADS_PATH = "roads/kigali"' in routes_script
+    assert "MAX_INSERT_DISTANCE_M = 2000.0" in routes_script
+    assert "DEFAULT_SPEED_KPH = 25.0" in routes_script
+    assert "CONNECTION_SPEED_KPH = 5.0" in routes_script
+    assert "MAX_TRAVEL_TIME_MIN = 10.0" in routes_script
+
+    for marker in PRIVATE_MARKERS:
+        assert marker not in routes_script
+        assert marker not in network_script
+
+    # Re-rendering from stored step.json + summary.json is byte-for-byte deterministic
+    assert render_artifact_script(ws, manifest, res.routes.uri) == routes_script
+    assert render_artifact_script(ws, manifest, res.network.uri) == network_script
+
+    assigned_names = {
+        node.targets[0].id
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    }
+    assert {"points", "points_2", "roads", "routes"}.issubset(assigned_names)
+
+    # Execute BOTH exported scripts (routes and network) with sockets blocked,
+    # osmnx/osmium blocked, and read-only data_dir.
+    tool_routes = ws.artifacts.read_table(res.routes.uri)
+    tool_net = SpatialNetwork.load(ws.root / res.network.data_path)
+    with readonly_tree(data_dir):
+        proc = run_exported_script(
+            ws.root / res.routes.script_path,
+            cwd=ws.root,
+            site_dir=tmp_path / "site",
+        )
+        assert not (ws.root / "points.parquet").exists()
+        assert not (ws.root / "points_2.parquet").exists()
+        pd.testing.assert_frame_equal(pd.read_parquet(ws.root / "routes.parquet"), tool_routes)
+        _assert_networks_equal(SpatialNetwork.load(ws.root / "network"), tool_net)
+
+        (ws.root / "routes.parquet").unlink()
+        shutil.rmtree(ws.root / "network")
+        run_exported_script(
+            ws.root / res.network.script_path,
+            cwd=ws.root,
+            site_dir=tmp_path / "site_net",
+        )
+        pd.testing.assert_frame_equal(pd.read_parquet(ws.root / "routes.parquet"), tool_routes)
+        _assert_networks_equal(SpatialNetwork.load(ws.root / "network"), tool_net)
+
+    assert f"Origins: {res.origin_count}, without target: {res.origins_without_target}" in proc.stdout
+    assert res.median_distance_m is not None
+    assert res.median_travel_time_min is not None
+    assert _extract_printed_number(proc.stdout, "Median distance (m):") == pytest.approx(
+        round(res.median_distance_m, 1), abs=0.11
+    )
+    assert _extract_printed_number(proc.stdout, "Median travel time (min):") == pytest.approx(
+        round(res.median_travel_time_min, 2), abs=0.011
+    )
+
+
+def test_analyze_road_network_distance_same_uri_and_enriched_chain_scripts_agree(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_roads_optional_deps(monkeypatch)
+
+    # Separate --data-dir outside workspace with population + buildings + roads
+    data_dir = write_h3_data_bundle(
+        tmp_path / "data",
+        l_shaped_coverage_polygon,
+        include_roads=True,
+    )
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    pd.DataFrame(
+        {
+            "school_id": [f"S{i}" for i in range(6)],
+            "latitude": [-1.9445, -1.9465, -1.9485, -1.9515, -1.9535, -1.9565],
+            "longitude": [30.0585, 30.0625, 30.0665, 30.0605, 30.0695, 30.0645],
+        }
+    ).to_csv(ws.root / "inputs" / "schools.csv", index=False)
+    pd.DataFrame(
+        {
+            "clinic_id": ["C0", "C1", "C2"],
+            "latitude": [-1.9490, -1.9450, -1.9550],
+            "longitude": [30.0610, 30.0680, 30.0650],
+        }
+    ).to_csv(ws.root / "inputs" / "clinics.csv", index=False)
+
+    orig = run_inspect_dataset(ws, file_name="schools.csv")
+    targ = run_inspect_dataset(ws, file_name="clinics.csv")
+
+    # 1. minimise="distance" with max_distance_km and same URI (origins == targets)
+    same_res = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=orig.artifact.uri,
+        targets=orig.artifact.uri,
+        minimise="distance",
+        nearest_k=2,
+        max_distance_km=1.2,
+    )
+    same_script = ws.artifacts.read_script(same_res.routes.uri)
+    assert same_script is not None
+    _assert_script_structure(same_script, workspace_root=ws.root)
+    assert 'DATA_DIR = "../data"' in same_script
+    assert "MAX_DISTANCE_KM = 1.2" in same_script
+    assert "DEFAULT_SPEED_KPH" not in same_script
+    assert "_connected_targets = _connected_origins" in same_script
+
+    run_exported_script(
+        ws.root / same_res.routes.script_path,
+        cwd=ws.root,
+        site_dir=tmp_path / "site_same",
+    )
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(ws.root / "routes.parquet"),
+        ws.artifacts.read_table(same_res.routes.uri),
+    )
+    _assert_networks_equal(
+        SpatialNetwork.load(ws.root / "network"),
+        SpatialNetwork.load(ws.root / same_res.network.data_path),
+    )
+
+    # 2. Multi-step chain: inspect -> enrich_points -> analyze_road_network
+    enriched = run_enrich_points(
+        ws,
+        manifest,
+        points=orig.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=500,
+    )
+    chained = run_analyze_road_network(
+        ws,
+        manifest,
+        origins=enriched.artifact.uri,
+        targets=targ.artifact.uri,
+        minimise="distance",
+        nearest_k=1,
+    )
+    chain_script = ws.artifacts.read_script(chained.routes.uri)
+    assert chain_script is not None
+    _assert_script_structure(chain_script, workspace_root=ws.root)
+    assert chain_script.count("DATA_DIR =") == 1
+    assert render_artifact_script(ws, manifest, chained.routes.uri) == chain_script
+
+    run_exported_script(
+        ws.root / chained.routes.script_path,
+        cwd=ws.root,
+        site_dir=tmp_path / "site_chain",
+    )
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(ws.root / "routes.parquet"),
+        ws.artifacts.read_table(chained.routes.uri),
+    )
+    _assert_networks_equal(
+        SpatialNetwork.load(ws.root / "network"),
+        SpatialNetwork.load(ws.root / chained.network.data_path),
     )

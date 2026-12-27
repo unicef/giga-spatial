@@ -1,6 +1,6 @@
 ---
 name: gigaspatial
-description: Write Python with the giga-spatial library (import gigaspatial). Use to map population, building footprints, or your own rasters and points onto H3 cells, S2 cells, map tiles, or administrative boundaries, or to add population within a radius and the nearest building to points such as clinics, schools, or cell sites.
+description: Write Python with the giga-spatial library (import gigaspatial). Use to map population, building footprints, or your own rasters and points onto H3 cells, S2 cells, map tiles, or administrative boundaries, to add population within a radius and the nearest building to points, or to route along road networks and plan connections.
 ---
 
 # GigaSpatial
@@ -17,6 +17,7 @@ Read the one that matches the task before writing code.
 | --- | --- |
 | Population, buildings, or a raster on H3 cells, other grids, administrative boundaries, or your own polygons | [references/grids-and-population.md](references/grids-and-population.md) |
 | Population around points, or the nearest building or other place to each point | [references/points-and-buildings.md](references/points-and-buildings.md) |
+| Road networks, travel times, nearest facilities by road, or fibre connection plans | [references/road-networks.md](references/road-networks.md) |
 | Anything else | The index of classes and guides at <https://unicef.github.io/giga-spatial/latest/llms.txt> |
 
 ## Rules for every workflow

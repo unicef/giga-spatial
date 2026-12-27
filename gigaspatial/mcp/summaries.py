@@ -247,7 +247,12 @@ def _summarize_categorical_values(
 
     # Count distinct values before stringifying so mixed raw types (e.g. int 1
     # and str "1") cannot merge past the private 5-row k-anonymity floor.
-    raw_counts = non_null.value_counts()
+    # List-typed or unhashable columns (such as Arrow list edge attributes)
+    # cannot be summarized as discrete categorical counts.
+    try:
+        raw_counts = non_null.value_counts()
+    except TypeError:
+        return None
     if len(raw_counts) > MAX_DISTINCT_VALUES:
         return None
 

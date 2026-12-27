@@ -23,17 +23,22 @@ from gigaspatial.mcp.artifacts import is_artifact_uri, walk_lineage_records
 from gigaspatial.mcp.crs import fits_utm_extent
 from gigaspatial.mcp.errors import McpToolError
 from gigaspatial.mcp.manifest import DataManifestStore, LoadedDataset
-from gigaspatial.mcp.models import ArtifactSummary, StepRecord
+from gigaspatial.mcp.models import MIN_VALUES_FOR_STATS, ArtifactSummary, StepRecord
 from gigaspatial.mcp.workspace import Workspace
 
 __all__ = [
     "LineageNode",
+    "MAX_ROAD_INSERT_DISTANCE_M",
+    "ROAD_CONNECTION_SPEED_KPH",
     "ScriptBuilder",
     "format_radius_label",
     "population_radius_column",
     "render_artifact_script",
     "render_step_script",
 ]
+
+MAX_ROAD_INSERT_DISTANCE_M = 2_000.0
+ROAD_CONNECTION_SPEED_KPH = 5.0
 
 
 def format_radius_label(radius_m: float) -> str:
@@ -58,6 +63,7 @@ _RESERVED_VAR_NAMES: frozenset[str] = frozenset(
         "data",
         "inputs",
         "population",
+        "roads",
     }
 )
 
@@ -623,6 +629,229 @@ def _render_enrich_points(
         )
 
 
+def _emit_point_insertion_lines(
+    source_var: str,
+    *,
+    role: str,
+    network_in_var: str,
+    max_insert_const: str,
+) -> list[str]:
+    return [
+        f"_{role}_valid = ~({source_var}.geometry.isna() | {source_var}.geometry.is_empty)",
+        f'_{role}_ids = [f"{role}_{{idx}}" for idx, ok in enumerate(_{role}_valid) if ok]',
+        f"_{role}_points = gpd.GeoDataFrame(",
+        f'    {{"_node_id": _{role}_ids}},',
+        f"    geometry={source_var}.loc[_{role}_valid].geometry.to_numpy(),",
+        '    crs="EPSG:4326",',
+        ")",
+        f"_roads_with_points, _skipped_{role}s = {network_in_var}.insert_points(",
+        f"    _{role}_points,",
+        '    id_column="_node_id",',
+        f"    max_distance={max_insert_const},",
+        "    return_skipped=True,",
+        ")",
+        f'_skipped_{role}_ids = set(_skipped_{role}s["_node_id"].tolist())',
+        f"_connected_{role}s = [pid for pid in _{role}_ids if pid not in _skipped_{role}_ids]",
+    ]
+
+
+def _render_analyze_road_network(
+    builder: ScriptBuilder,
+    node: LineageNode,
+    manifest: Optional[DataManifestStore],
+    *,
+    is_final: bool,
+) -> None:
+    args = node.step.arguments
+    origins_ref = str(args["origins"])
+    targets_ref = str(args["targets"])
+    minimise = str(args["minimise"])
+    nearest_k = int(args.get("nearest_k", 1))
+    max_distance_km = (
+        float(args["max_distance_km"]) if args.get("max_distance_km") is not None else None
+    )
+    max_travel_time_min = (
+        float(args["max_travel_time_min"])
+        if args.get("max_travel_time_min") is not None
+        else None
+    )
+    default_speed_kph = (
+        float(args["default_speed_kph"])
+        if args.get("default_speed_kph") is not None
+        else 30.0
+    )
+
+    same_points = origins_ref == targets_ref
+    origins_var = builder.var_for(origins_ref)
+    targets_var = origins_var if same_points else builder.var_for(targets_ref)
+
+    data_var = builder.ensure_data_store()
+    roads_ds = _resolve_manifest_dataset(node, manifest, role="roads")
+
+    builder.add_import("import geopandas as gpd")
+    builder.add_import("import numpy as np")
+    builder.add_import("import pandas as pd")
+    builder.add_gigaspatial_import("SpatialNetwork")
+
+    roads_const = builder.add_constant("ROADS_PATH", roads_ds.path)
+    k_const = builder.add_constant("NEAREST_K", nearest_k)
+    insert_const = builder.add_constant("MAX_INSERT_DISTANCE_M", MAX_ROAD_INSERT_DISTANCE_M)
+
+    max_dist_const: Optional[str] = None
+    max_time_const: Optional[str] = None
+    speed_const: Optional[str] = None
+    conn_speed_const: Optional[str] = None
+
+    if minimise == "distance":
+        if max_distance_km is not None:
+            max_dist_const = builder.add_constant("MAX_DISTANCE_KM", max_distance_km)
+    elif minimise == "travel_time":
+        speed_const = builder.add_constant("DEFAULT_SPEED_KPH", default_speed_kph)
+        conn_speed_const = builder.add_constant(
+            "CONNECTION_SPEED_KPH", ROAD_CONNECTION_SPEED_KPH
+        )
+        if max_travel_time_min is not None:
+            max_time_const = builder.add_constant("MAX_TRAVEL_TIME_MIN", max_travel_time_min)
+    else:
+        raise McpToolError(
+            "invalid_argument",
+            f"Unsupported minimise value '{minimise}' in step.json",
+            "minimise must be 'distance' or 'travel_time'.",
+        )
+
+    builder.add_section([f"roads = SpatialNetwork.load({roads_const}, data_store={data_var})"])
+
+    insert_lines = _emit_point_insertion_lines(
+        origins_var,
+        role="origin",
+        network_in_var="roads",
+        max_insert_const=insert_const,
+    )
+    if same_points:
+        insert_lines.append("_connected_targets = _connected_origins")
+    else:
+        insert_lines.extend(
+            _emit_point_insertion_lines(
+                targets_var,
+                role="target",
+                network_in_var="_roads_with_points",
+                max_insert_const=insert_const,
+            )
+        )
+    builder.add_section(insert_lines)
+
+    if node.step.output_role == "network":
+        network_var = builder.allocate_var(node.uri, "network")
+        routes_var = "routes"
+    else:
+        routes_var = builder.allocate_var(node.uri, "routes")
+        network_var = "network"
+
+    route_lines: list[str] = []
+    if minimise == "travel_time":
+        assert speed_const is not None and conn_speed_const is not None
+        limit_expr = f"{max_time_const} * 60.0" if max_time_const is not None else "None"
+        route_lines.extend(
+            [
+                "_roads_routed = _roads_with_points.add_edge_speeds(",
+                f"    fallback={speed_const},",
+                f"    connection_speed={conn_speed_const},",
+                ").add_edge_travel_times()",
+                f"{network_var}, _pairs = _roads_routed.nearest_targets_subnetwork(",
+                "    _connected_origins,",
+                "    _connected_targets,",
+                f"    k={k_const},",
+                f"    max_distance={limit_expr},",
+                '    weight="travel_time",',
+                "    return_pairs=True,",
+                ")",
+                "if _pairs.empty:",
+                "    _pair_lengths_m = np.empty(0, dtype=float)",
+                "    _pair_times_min = np.empty(0, dtype=float)",
+                "else:",
+                f"    _pair_lengths_m = {network_var}.shortest_paths(",
+                '        _pairs["origin"].tolist(),',
+                '        _pairs["target"].tolist(),',
+                "        pairwise=True,",
+                '        weight="travel_time",',
+                "        geometry=True,",
+                '    )["length"].to_numpy(dtype=float)',
+                '    _pair_times_min = _pairs["distance"].to_numpy(dtype=float) / 60.0',
+            ]
+        )
+    else:
+        limit_expr = f"{max_dist_const} * 1000.0" if max_dist_const is not None else "None"
+        route_lines.extend(
+            [
+                f"{network_var}, _pairs = _roads_with_points.nearest_targets_subnetwork(",
+                "    _connected_origins,",
+                "    _connected_targets,",
+                f"    k={k_const},",
+                f"    max_distance={limit_expr},",
+                '    weight="length",',
+                "    return_pairs=True,",
+                ")",
+                '_pair_lengths_m = _pairs["distance"].to_numpy(dtype=float)',
+                "_pair_times_min = np.full(len(_pairs), np.nan, dtype=float)",
+            ]
+        )
+
+    route_lines.extend(
+        [
+            "_by_origin = {}",
+            "for _oid, _tid, _dist_m, _time_min in zip(",
+            '    _pairs["origin"].tolist(),',
+            '    _pairs["target"].tolist(),',
+            "    _pair_lengths_m.tolist(),",
+            "    _pair_times_min.tolist(),",
+            "):",
+            "    _by_origin.setdefault(_oid, []).append((_tid, _dist_m, _time_min))",
+            "_route_origins, _route_targets, _route_ranks, _route_distances, _route_times = [], [], [], [], []",
+            "for _oid in _origin_ids:",
+            "    _matches = _by_origin.get(_oid)",
+            "    if _matches:",
+            "        for _rank, (_tid, _dist_m, _time_min) in enumerate(_matches, start=1):",
+            "            _route_origins.append(_oid)",
+            "            _route_targets.append(_tid)",
+            "            _route_ranks.append(_rank)",
+            "            _route_distances.append(_dist_m)",
+            "            _route_times.append(_time_min)",
+            "    else:",
+            "        _route_origins.append(_oid)",
+            "        _route_targets.append(None)",
+            "        _route_ranks.append(pd.NA)",
+            "        _route_distances.append(np.nan)",
+            "        _route_times.append(np.nan)",
+            f"{routes_var} = pd.DataFrame(",
+            "    {",
+            '        "origin": pd.Series(_route_origins, dtype="string"),',
+            '        "target": pd.Series(_route_targets, dtype="string"),',
+            '        "rank": pd.array(_route_ranks, dtype="Int64"),',
+            '        "distance_m": np.array(_route_distances, dtype="float64"),',
+            '        "travel_time_min": np.array(_route_times, dtype="float64"),',
+            "    }",
+            ")",
+        ]
+    )
+    if is_final:
+        route_lines.append(f'{routes_var}.to_parquet("{routes_var}.parquet")')
+        route_lines.append(f'{network_var}.save("{network_var}")')
+    builder.add_section(route_lines)
+
+    if is_final:
+        print_lines = [
+            f'_nearest = {routes_var}.loc[({routes_var}["rank"] == 1).fillna(False)]',
+            'print(f"Origins: {len(_origin_ids)}, without target: {len(_origin_ids) - len(_nearest)}")',
+            f"if len(_nearest) >= {MIN_VALUES_FOR_STATS}:",
+            "    print(f\"Median distance (m): {_nearest['distance_m'].median():.1f}\")",
+        ]
+        if minimise == "travel_time":
+            print_lines.append(
+                "    print(f\"Median travel time (min): {_nearest['travel_time_min'].median():.2f}\")"
+            )
+        builder.add_section(print_lines)
+
+
 def _render_node(
     builder: ScriptBuilder,
     node: LineageNode,
@@ -638,6 +867,9 @@ def _render_node(
         return
     if node.step.tool == "enrich_points":
         _render_enrich_points(builder, node, manifest, is_final=is_final)
+        return
+    if node.step.tool == "analyze_road_network":
+        _render_analyze_road_network(builder, node, manifest, is_final=is_final)
         return
     raise McpToolError(
         "invalid_argument",

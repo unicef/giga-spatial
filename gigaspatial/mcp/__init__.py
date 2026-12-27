@@ -114,6 +114,7 @@ __getattr__, __dir__, _exports = attach(
             "render_step_script",
         ],
         "gigaspatial.mcp.tools": [
+            "run_analyze_road_network",
             "run_build_h3_view",
             "run_enrich_points",
             "run_inspect_dataset",
@@ -239,6 +240,7 @@ if TYPE_CHECKING:
         sanitize_column_names,
     )
     from gigaspatial.mcp.tools import (
+        run_analyze_road_network,
         run_build_h3_view,
         run_enrich_points,
         run_inspect_dataset,

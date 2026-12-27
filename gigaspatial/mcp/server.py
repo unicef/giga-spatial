@@ -15,7 +15,7 @@ import json
 import logging
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Annotated, Any, Optional, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
 import anyio
 from mcp.server import MCPServer
@@ -48,6 +48,7 @@ from gigaspatial.mcp.models import (
     ToolResult,
 )
 from gigaspatial.mcp.tools import (
+    run_analyze_road_network,
     run_build_h3_view,
     run_enrich_points,
     run_inspect_dataset,
@@ -235,6 +236,46 @@ class GigaSpatialMCPServer(MCPServer):
                 ),
             )
 
+        async def analyze_road_network(
+            origins: PointsUri,
+            targets: PointsUri,
+            minimise: Annotated[
+                Literal["distance", "travel_time"],
+                Field(description="What the routes minimise."),
+            ],
+            nearest_k: Annotated[
+                int,
+                Field(ge=1, le=5, description="Targets per origin."),
+            ] = 1,
+            max_distance_km: Annotated[
+                Optional[float],
+                Field(gt=0, le=500, description="Only with minimise=distance."),
+            ] = None,
+            max_travel_time_min: Annotated[
+                Optional[float],
+                Field(gt=0, le=600, description="Only with minimise=travel_time."),
+            ] = None,
+            default_speed_kph: Annotated[
+                float,
+                Field(ge=3, le=130, description="For roads with no known speed."),
+            ] = 30,
+        ) -> CallToolResult:
+            """Find each origin's nearest targets by road, such as each school's nearest clinic. At most 1,000 origins."""
+            return await self._run_tool_sync(
+                "analyze_road_network",
+                lambda: run_analyze_road_network(
+                    self.workspace,
+                    self.manifest,
+                    origins=origins,
+                    targets=targets,
+                    minimise=minimise,
+                    nearest_k=nearest_k,
+                    max_distance_km=max_distance_km,
+                    max_travel_time_min=max_travel_time_min,
+                    default_speed_kph=default_speed_kph,
+                ),
+            )
+
         self.add_tool(
             list_catalog,
             annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["list_catalog"]),
@@ -253,6 +294,13 @@ class GigaSpatialMCPServer(MCPServer):
         self.add_tool(
             enrich_points,
             annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["enrich_points"]),
+            structured_output=False,
+        )
+        self.add_tool(
+            analyze_road_network,
+            annotations=ToolAnnotations.model_validate(
+                TOOL_ANNOTATIONS["analyze_road_network"]
+            ),
             structured_output=False,
         )
 

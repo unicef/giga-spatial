@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -255,6 +256,96 @@ _socket.gethostbyaddr = _blocked
 """
 
 
+KIGALI_ROADS_FIXTURE = Path(__file__).resolve().parents[1] / "data" / "mcp" / "kigali_roads"
+
+SUBPROCESS_ROADS_DEPS_BLOCKER = """\
+import sys as _sys
+
+
+class _BlockedRoadsDepsFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in ("osmnx", "osmium"):
+            raise ModuleNotFoundError(
+                f"Optional roads dependency {fullname!r} is blocked in offline MCP test"
+            )
+        return None
+
+
+for _mod_name in list(_sys.modules):
+    if _mod_name.split(".")[0] in ("osmnx", "osmium"):
+        _sys.modules[_mod_name] = None
+_sys.meta_path.insert(0, _BlockedRoadsDepsFinder())
+"""
+
+
+def block_roads_optional_deps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block importing optional roads dependencies (osmnx, osmium) in-process."""
+
+    class _BlockedRoadsDepsFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname.split(".")[0] in ("osmnx", "osmium"):
+                raise ModuleNotFoundError(
+                    f"Optional roads dependency {fullname!r} is blocked in offline MCP test"
+                )
+            return None
+
+    for mod_name in list(sys.modules):
+        if mod_name.split(".")[0] in ("osmnx", "osmium"):
+            monkeypatch.setitem(sys.modules, mod_name, None)
+    monkeypatch.setitem(sys.modules, "osmnx", None)
+    monkeypatch.setitem(sys.modules, "osmium", None)
+    monkeypatch.setattr(sys, "meta_path", [_BlockedRoadsDepsFinder(), *sys.meta_path])
+
+
+def _copy_roads_fixture_entry(
+    data_dir: Path,
+    store: LocalDataStore,
+    *,
+    roads_source: Path = KIGALI_ROADS_FIXTURE,
+    dataset_id: str = "osm-rwa-kigali-roads",
+    coverage_path: str = "coverage/rwanda.geojson",
+    coverage_label: str = "Rwanda",
+) -> dict:
+    """Copy a saved SpatialNetwork directory into data_dir and return its manifest entry."""
+    roads_dst = data_dir / "roads" / "kigali"
+    roads_dst.parent.mkdir(parents=True, exist_ok=True)
+    if roads_dst.exists():
+        shutil.rmtree(roads_dst)
+    roads_dst.mkdir(parents=True, exist_ok=True)
+    for filename in ("nodes.parquet", "edges.parquet", "network.json"):
+        shutil.copy2(roads_source / filename, roads_dst / filename)
+    return {
+        "dataset_id": dataset_id,
+        "kind": "roads",
+        "title": "OpenStreetMap Central Kigali Road Network (2026-10-26)",
+        "licence": "ODbL-1.0",
+        "attribution": "Map data (c) OpenStreetMap contributors (ODbL 1.0), extract 2026-10-26",
+        "source_url": "https://download.geofabrik.de/africa/rwanda.html",
+        "path": "roads/kigali",
+        "sha256": hash_path_in_store(store, "roads/kigali"),
+        "crs": "EPSG:4326",
+        "year": 2026,
+        "coverage_path": coverage_path,
+        "coverage_label": coverage_label,
+    }
+
+
+def write_roads_data_bundle(
+    data_dir: Path,
+    coverage_poly: Polygon,
+    *,
+    roads_source: Path = KIGALI_ROADS_FIXTURE,
+) -> Path:
+    """Write a small offline data bundle containing the Kigali road network."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cov_path = data_dir / "coverage" / "rwanda.geojson"
+    write_coverage_geojson(cov_path, coverage_poly)
+    store = LocalDataStore(base_path=data_dir)
+    entry = _copy_roads_fixture_entry(data_dir, store, roads_source=roads_source)
+    write_manifest_json(data_dir, [entry])
+    return data_dir
+
+
 def write_h3_data_bundle(
     data_dir: Path,
     coverage_poly: Polygon,
@@ -264,6 +355,7 @@ def write_h3_data_bundle(
     include_1km: bool = True,
     include_100m: bool = True,
     include_buildings: bool = True,
+    include_roads: bool = False,
 ) -> Path:
     """Write a small offline data bundle with real rasters, buildings, and boundaries."""
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -413,6 +505,9 @@ def write_h3_data_bundle(
             }
         )
 
+    if include_roads:
+        entries.append(_copy_roads_fixture_entry(data_dir, store))
+
     write_manifest_json(data_dir, entries)
     return data_dir
 
@@ -422,10 +517,14 @@ def run_exported_script(
     *,
     cwd: Path,
     site_dir: Path,
+    block_roads_deps: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Execute an exported script.py from ``cwd`` with external sockets blocked."""
     site_dir.mkdir(parents=True, exist_ok=True)
-    (site_dir / "sitecustomize.py").write_text(SUBPROCESS_SOCKET_BLOCKER, encoding="utf-8")
+    hook = SUBPROCESS_SOCKET_BLOCKER
+    if block_roads_deps:
+        hook = hook + "\n" + SUBPROCESS_ROADS_DEPS_BLOCKER
+    (site_dir / "sitecustomize.py").write_text(hook, encoding="utf-8")
 
     repo_root = Path(__file__).resolve().parents[2]
     env = dict(os.environ)
