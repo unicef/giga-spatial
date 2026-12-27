@@ -249,7 +249,7 @@ def test_read_only_data_dir_produces_identical_tool_results(
     server_rw = create_mcp_server(ws_rw, data_dir=data_dir)
     write_private_marker_csv(ws_rw / "inputs" / "schools.csv")
 
-    async def _run_tools(client: ClientSession) -> tuple[dict, dict, dict]:
+    async def _run_tools(client: ClientSession) -> tuple[dict, dict, dict, dict]:
         cat = await client.call_tool("list_catalog", {})
         insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
         h3 = await client.call_tool(
@@ -260,20 +260,34 @@ def test_read_only_data_dir_produces_identical_tool_results(
                 "metrics": ["population", "building_count"],
             },
         )
-        assert not cat.is_error and not insp.is_error and not h3.is_error
-        return cat.structured_content, insp.structured_content, h3.structured_content
+        enriched = await client.call_tool(
+            "enrich_points",
+            {
+                "points": insp.structured_content["artifact"]["uri"],
+                "metrics": ["population_in_radius", "nearest_building"],
+                "radius_m": 1000,
+            },
+        )
+        assert not cat.is_error and not insp.is_error and not h3.is_error and not enriched.is_error
+        return (
+            cat.structured_content,
+            insp.structured_content,
+            h3.structured_content,
+            enriched.structured_content,
+        )
 
-    rw_cat, rw_insp, rw_h3 = _run_in_memory_session(server_rw, _run_tools)
+    rw_cat, rw_insp, rw_h3, rw_enriched = _run_in_memory_session(server_rw, _run_tools)
 
     with readonly_tree(data_dir):
         ws_ro = tmp_path / "ws_ro"
         server_ro = create_mcp_server(ws_ro, data_dir=data_dir)
         write_private_marker_csv(ws_ro / "inputs" / "schools.csv")
-        ro_cat, ro_insp, ro_h3 = _run_in_memory_session(server_ro, _run_tools)
+        ro_cat, ro_insp, ro_h3, ro_enriched = _run_in_memory_session(server_ro, _run_tools)
 
     assert ro_cat == rw_cat
     assert ro_insp == rw_insp
     assert ro_h3 == rw_h3
+    assert ro_enriched == rw_enriched
 
 
 def test_build_h3_view_mcp_tool_public_private_and_refusals(
@@ -348,6 +362,132 @@ def test_build_h3_view_mcp_tool_public_private_and_refusals(
         assert refused.content[0].text.startswith(
             "Error executing tool build_h3_view: out_of_coverage:"
         )
+
+    _run_in_memory_session(server, _exercise)
+
+
+def test_enrich_points_mcp_tool_chaining_privacy_and_refusals(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws_dir = tmp_path / "ws"
+    server = create_mcp_server(ws_dir, data_dir=data_dir)
+
+    write_private_marker_csv(ws_dir / "inputs" / "facilities.csv", include_long_column=True)
+    (ws_dir / "inputs" / "outside_pts.csv").write_text(
+        "facility_id,latitude,longitude\nMARKER_ID_9,-1.70,30.30\n",
+        encoding="utf-8",
+    )
+    inside_zones = gpd.GeoDataFrame(
+        {"label": ["sector"]},
+        geometry=[Polygon([(30.05, -1.95), (30.14, -1.95), (30.14, -1.86), (30.05, -1.86)])],
+        crs="EPSG:4326",
+    )
+    inside_zones.to_file(ws_dir / "inputs" / "zones.geojson", driver="GeoJSON")
+
+    async def _exercise(client: ClientSession) -> None:
+        # 1. 3-step chain: inspect_dataset -> enrich_points(pop) -> enrich_points(nearest_building)
+        insp = await client.call_tool("inspect_dataset", {"file_name": "facilities.csv"})
+        assert not insp.is_error
+        pts_uri = insp.structured_content["artifact"]["uri"]
+
+        pop_call = await client.call_tool(
+            "enrich_points",
+            {
+                "points": pts_uri,
+                "metrics": ["population_in_radius"],
+                "radius_m": 1000,
+            },
+        )
+        assert not pop_call.is_error
+        assert pop_call.structured_content is not None
+        assert json.loads(pop_call.content[0].text) == pop_call.structured_content
+        pop_uri = pop_call.structured_content["artifact"]["uri"]
+        assert pop_call.structured_content["point_count"] == 6
+        assert pop_call.structured_content["radius_m"] == 1000.0
+        assert pop_call.structured_content["artifact"]["private"] is True
+
+        bld_call = await client.call_tool(
+            "enrich_points",
+            {
+                "points": pop_uri,
+                "metrics": ["nearest_building"],
+            },
+        )
+        assert not bld_call.is_error
+        assert bld_call.structured_content is not None
+        assert json.loads(bld_call.content[0].text) == bld_call.structured_content
+        bld_uri = bld_call.structured_content["artifact"]["uri"]
+        assert bld_call.structured_content["radius_m"] is None
+        assert "centroid" in bld_call.structured_content["artifact"]["title"].lower()
+        assert bld_call.structured_content["artifact"]["script_path"].endswith("/script.py")
+
+        # Privacy: zero markers leak in tool outputs or resources/read
+        read_res = await client.read_resource(bld_uri)
+        assert read_res.cache_scope == "private"
+        combined = "\n".join(
+            [pop_call.content[0].text, bld_call.content[0].text, read_res.contents[0].text]
+        )
+        for marker in (*PRIVATE_MARKERS, str(tmp_path)):
+            assert marker not in combined
+
+        # 2. Wrong artifact kind -> isError=True with invalid_argument + hint
+        insp_zones = await client.call_tool("inspect_dataset", {"file_name": "zones.geojson"})
+        assert not insp_zones.is_error
+        wrong_kind = await client.call_tool(
+            "enrich_points",
+            {
+                "points": insp_zones.structured_content["artifact"]["uri"],
+                "metrics": ["nearest_building"],
+            },
+        )
+        assert wrong_kind.is_error is True
+        wrong_text = wrong_kind.content[0].text
+        assert wrong_text.startswith("Error executing tool enrich_points: invalid_argument:")
+        assert "zones" in wrong_text
+        assert "inspect_dataset" in wrong_text
+
+        # 3. Unknown artifact URI -> isError=True with unknown_dataset
+        unknown = await client.call_tool(
+            "enrich_points",
+            {
+                "points": "gigaspatial://artifacts/ffffffffffffffff",
+                "metrics": ["nearest_building"],
+            },
+        )
+        assert unknown.is_error is True
+        assert unknown.content[0].text.startswith(
+            "Error executing tool enrich_points: unknown_dataset:"
+        )
+
+        # 4. Out-of-coverage point -> isError=True with out_of_coverage and no markers
+        insp_out = await client.call_tool("inspect_dataset", {"file_name": "outside_pts.csv"})
+        assert not insp_out.is_error
+        refused = await client.call_tool(
+            "enrich_points",
+            {
+                "points": insp_out.structured_content["artifact"]["uri"],
+                "metrics": ["population_in_radius"],
+                "radius_m": 1000,
+            },
+        )
+        assert refused.is_error is True
+        refused_text = refused.content[0].text
+        assert refused_text.startswith("Error executing tool enrich_points: out_of_coverage:")
+        assert "1 point" in refused_text
+        assert "MARKER_ID_9" not in refused_text
+
+        # 5. Schema validation rejects out-of-bounds radius_m
+        bad_schema = await client.call_tool(
+            "enrich_points",
+            {
+                "points": pts_uri,
+                "metrics": ["population_in_radius"],
+                "radius_m": 50,
+            },
+        )
+        assert bad_schema.is_error is True
 
     _run_in_memory_session(server, _exercise)
 
@@ -471,23 +611,52 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                     assert h3_call.structured_content["artifact"]["kind"] == "h3_view"
                     assert h3_call.structured_content["top_cells"] is not None
 
-                    # 5. resources/list & resources/read have cacheScope="private" and summary only
+                    # 5. enrich_points 2-step chain runs offline with blocked sockets without leaking markers
+                    pop_call = await client.call_tool(
+                        "enrich_points",
+                        {
+                            "points": uri,
+                            "metrics": ["population_in_radius"],
+                            "radius_m": 1000,
+                        },
+                    )
+                    assert not pop_call.is_error
+                    pop_uri = pop_call.structured_content["artifact"]["uri"]
+                    bld_call = await client.call_tool(
+                        "enrich_points",
+                        {
+                            "points": pop_uri,
+                            "metrics": ["nearest_building"],
+                        },
+                    )
+                    assert not bld_call.is_error
+                    bld_uri = bld_call.structured_content["artifact"]["uri"]
+                    for marker in PRIVATE_MARKERS:
+                        assert marker not in pop_call.content[0].text
+                        assert marker not in bld_call.content[0].text
+
+                    # 6. resources/list & resources/read have cacheScope="private" and summary only
                     res_list = await client.list_resources()
                     assert res_list.cache_scope == "private"
-                    assert set(str(r.uri) for r in res_list.resources) == {uri, h3_uri}
+                    assert set(str(r.uri) for r in res_list.resources) == {
+                        uri,
+                        h3_uri,
+                        pop_uri,
+                        bld_uri,
+                    }
 
-                    res_read = await client.read_resource(uri)
+                    res_read = await client.read_resource(bld_uri)
                     assert res_read.cache_scope == "private"
                     assert res_read.contents[0].mime_type == "application/json"
-                    assert json.loads(res_read.contents[0].text) == insp.structured_content["artifact"]
+                    assert json.loads(res_read.contents[0].text) == bld_call.structured_content["artifact"]
                     assert "MARKER_NAME_" not in res_read.contents[0].text
 
-                    # 6. Unknown resource URI returns protocol resource-not-found error
+                    # 7. Unknown resource URI returns protocol resource-not-found error
                     with pytest.raises(MCPError) as exc_info:
                         await client.read_resource("gigaspatial://artifacts/0000000000000000")
                     assert exc_info.value.code == types.INVALID_PARAMS
 
-                    # 7. Domain tool error returns isError=True cleanly
+                    # 8. Domain tool error returns isError=True cleanly
                     bad = await client.call_tool("inspect_dataset", {"file_name": "../escape.csv"})
                     assert bad.is_error is True
                     assert "invalid_file:" in bad.content[0].text

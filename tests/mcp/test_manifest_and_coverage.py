@@ -280,3 +280,56 @@ def test_buffer_crosses_coverage_warns_with_affected_count(
 
     # Tiny radius stays completely inside -> no warning
     assert check_buffer_coverage(pts, radius_m=50.0, dataset=pop) is None
+
+
+def test_select_covering_dataset_for_points_prefers_finest_and_refuses_partial_coverage(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    from tests.mcp.conftest import write_h3_data_bundle
+
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    manifest = DataManifestStore.from_data_dir(data_dir)
+
+    inside_pts = gpd.GeoDataFrame(
+        {"school_id": ["S1", "S2"]},
+        geometry=[Point(30.08, -1.90), Point(30.12, -1.88)],
+        crs="EPSG:4326",
+    )
+
+    # Population prefers finest covering resolution (100 m over 1 km)
+    pop_ds = manifest.select_covering_dataset_for_points(
+        "population",
+        inside_pts,
+        prefer_finest=True,
+    )
+    assert pop_ds.dataset_id == "worldpop-rwa-2025-100m"
+
+    # Buildings selects the covering buildings dataset
+    bld_ds = manifest.select_covering_dataset_for_points("buildings", inside_pts)
+    assert bld_ds.dataset_id == "vida-rwa-buildings"
+
+    # Missing kind raises unknown_dataset
+    with pytest.raises(McpToolError) as exc_info:
+        manifest.select_covering_dataset_for_points("elevation", inside_pts)
+    assert exc_info.value.code == "unknown_dataset"
+
+    # Partial coverage (1 inside, 2 in the L-shape cutout) refuses with count only
+    mixed_pts = gpd.GeoDataFrame(
+        {"school_id": ["MARKER_OK", "MARKER_OUT_1", "MARKER_OUT_2"]},
+        geometry=[Point(30.08, -1.90), Point(30.30, -1.70), Point(30.35, -1.65)],
+        crs="EPSG:4326",
+    )
+    with pytest.raises(McpToolError) as exc_info:
+        manifest.select_covering_dataset_for_points(
+            "population",
+            mixed_pts,
+            prefer_finest=True,
+        )
+    assert exc_info.value.code == "out_of_coverage"
+    err_text = str(exc_info.value)
+    assert "2 points" in err_text
+    assert "Rwanda" in err_text
+    assert "MARKER_OUT_1" not in err_text
+    assert "MARKER_OUT_2" not in err_text
+    assert "30.3" not in err_text
