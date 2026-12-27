@@ -89,3 +89,84 @@ def test_cli_reports_startup_error_cleanly_without_traceback(
     assert "manifest.json" in captured.err
     assert "Traceback" not in captured.err
     assert str(tmp_path) not in captured.err
+
+
+def test_fetch_parser_arguments_and_repeatable_kind():
+    parser = mcp_cli.build_fetch_parser()
+    parsed = parser.parse_args(
+        [
+            "RWA",
+            "--kind",
+            "population",
+            "--kind",
+            "buildings",
+            "--data-dir",
+            "./data",
+        ]
+    )
+    assert parsed.country == "RWA"
+    assert parsed.kinds == ["population", "buildings"]
+    assert parsed.data_dir == "./data"
+
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["RWA", "--data-dir", "./data"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["RWA", "--kind", "unknown", "--data-dir", "./data"])
+    assert exc_info.value.code == 2
+
+
+def test_fetch_cli_works_without_mcp_extra_installed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+):
+    monkeypatch.setattr(mcp_cli, "_has_mcp_sdk", lambda: False)
+
+    # Bad country code exercises the real fetch command path without touching network or requiring mcp
+    exit_code = mcp_cli.main(
+        ["fetch", "ZZZ", "--kind", "boundary", "--data-dir", str(tmp_path / "data")]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 1
+    assert captured.out == ""
+    assert "Unknown ISO 3166-1 alpha-3 country code" in captured.err
+    assert 'pip install "giga-spatial[mcp]"' not in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_subprocess_fetch_help_and_validation_without_mcp(tmp_path: Path):
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "gigaspatial.mcp", "fetch", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert "python -m gigaspatial.mcp fetch" in help_proc.stdout
+    assert "--kind" in help_proc.stdout
+    assert "--data-dir" in help_proc.stdout
+    assert 'pip install "giga-spatial[mcp]"' not in help_proc.stderr
+
+    err_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "gigaspatial.mcp",
+            "fetch",
+            "INVALID",
+            "--kind",
+            "boundary",
+            "--data-dir",
+            str(tmp_path / "data"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert err_proc.returncode == 1
+    assert "Invalid country code" in err_proc.stderr
+    assert 'pip install "giga-spatial[mcp]"' not in err_proc.stderr
+    assert "Traceback" not in err_proc.stderr
