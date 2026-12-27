@@ -562,7 +562,14 @@ class PoiViewGenerator(BaseViewGenerator):
         overwrite: bool = False,
         **kwargs,
     ) -> pd.DataFrame:
-        """Find the nearest building to each POI within a search radius and update ``self.view``."""
+        """Find the nearest building to each POI within a search radius and update ``self.view``.
+
+        When ``find_nearest_globally=False`` (default), points with no building within
+        ``search_radius`` meters receive ``NaN`` for ``nearest_building_distance_m``
+        and ``False`` for ``building_within_{search_radius}m``. Set
+        ``find_nearest_globally=True`` to search beyond ``search_radius`` using
+        progressive expansion (up to ``max_global_search``, default 10000 m).
+        """
         if find_nearest_globally:
             self.logger.info(
                 "Global nearest building search enabled. "
@@ -615,12 +622,13 @@ class PoiViewGenerator(BaseViewGenerator):
             logger=self.logger,
         )
 
-        distances_clean = result.distances_m.replace(np.inf, np.nan)
+        within_mask = result.distances_m <= search_radius
+        distances_clean = result.distances_m.where(within_mask, np.nan)
         result_df = pd.DataFrame(
             {
                 "poi_id": result.distances_m.index,
                 "nearest_building_distance_m": distances_clean,
-                within_col: result.distances_m <= search_radius,
+                within_col: within_mask,
             }
         )
 

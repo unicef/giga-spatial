@@ -979,9 +979,15 @@ class BaseViewGenerator:
         does passing ``"intersects"``, ``"fractional"``, or ``"within"`` on a bare
         ``PoiViewGenerator`` without ``map_radius_meters``.
 
-        ``"intersects"`` uses raster touch semantics (``all_touched=True``), and on
-        zonal generators ``"centroid_within"`` warns when at least 10% of zones are
-        smaller than one raster pixel (zones without a pixel centroid remain ``NaN``).
+        ``"intersects"`` uses raster touch semantics (``all_touched=True``), so every
+        pixel a geometry touches is included. For buffered POIs summing population,
+        when ``map_radius_meters`` is at most twice the raster resolution (for example,
+        the default ``resolution=1000`` with a 1000 m buffer), ``"intersects"``
+        overcounts population and logs a warning; pass ``resolution=100`` with
+        ``predicate="centroid_within"``, or use ``predicate="fractional"`` at 1000 m
+        resolution, for tighter catchment totals. On zonal generators,
+        ``"centroid_within"`` warns when at least 10% of zones are smaller than one
+        raster pixel (zones without a pixel centroid remain ``NaN``).
         """
         resolved_predicate = self._resolve_predicate(
             predicate,
@@ -1017,6 +1023,21 @@ class BaseViewGenerator:
         resolved_predicate = self._resolve_100m_fractional_fallback(
             resolved_predicate, handler.config.resolution
         )
+
+        if (
+            self._is_point_generator
+            and stat == "sum"
+            and map_radius_meters is not None
+            and resolved_predicate == "intersects"
+            and 0 < map_radius_meters <= 2 * handler.config.resolution
+        ):
+            self.logger.warning(
+                f"map_wp_pop with predicate='intersects' (all_touched=True) overcounts "
+                f"population when map_radius_meters ({map_radius_meters:g}m) is close to "
+                f"the {handler.config.resolution}m raster pixel size. Use resolution=100 "
+                f"with predicate='centroid_within', or use predicate='fractional' at "
+                f"1000m resolution."
+            )
 
         if resolved_predicate in ("at_point", "centroid_within", "intersects"):
             all_touched = resolved_predicate == "intersects"

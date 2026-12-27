@@ -12,6 +12,8 @@ All notable changes to this project will be documented in this file.
 
 -   **Breaking:** `MapboxImageDownloader`, `SnowflakeDataStore`, `ADLSDataStore`, and `DBConnection` read credentials left as `None` from `config` when they are created. Passing `None` used to mean no credential; pass `""` for that, for example `ADLSDataStore(connection_string="", ...)` to use a SAS token while `ADLS_CONNECTION_STRING` is set. The `DBConnection.DB_CONFIG` class attribute is gone; use `config.DB_CONFIG`.
 
+-   `PoiViewGenerator.map_wp_pop` now logs a warning when `predicate="intersects"` (including the buffered-POI default) is used with `map_radius_meters <= 2 * resolution`, explaining that `all_touched=True` overcounts population at small radii and suggesting `resolution=100` with `predicate="centroid_within"`, or `predicate="fractional"` at 1000 m. Default parameter values are unchanged.
+
 ### Fixed
 
 -   `GoogleMSBuildingsHandler.load_centroids` now decodes GeoArrow-encoded GeoParquet geometry columns (in addition to WKB binary), handles empty Parquet files, and falls back to returning centroids in memory with a warning when writing `*_centroids.npz` fails with `PermissionError` or `OSError` (for example in a read-only data directory). `GoogleMSBuildingsEngine.count_buildings_in_zones` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` now raise `RuntimeError` with the failing file path when `load_centroids` fails instead of silently returning zero counts or `inf` distances.
@@ -19,6 +21,8 @@ All notable changes to this project will be documented in this file.
 -   H3, S2 and Mercator grid filters now retain matching cells when given an iterator or generator.
 
 -   `H3Hexagons.from_geometry` now deduplicates H3 cells in order, so multi-part geometries whose parts overlap the same cells no longer make `H3ViewGenerator` fail with a duplicate zone-ID `ValueError`. Bumped the `h3` dependency floor to `>=4.5.1` for upstream `h3-py` fixes on multi-polygon duplicates, empty polygons, closed rings, and antimeridian handling.
+
+-   `PoiViewGenerator.find_nearest_buildings` now masks `nearest_building_distance_m` to `NaN` when the nearest building in the loaded file or tile is farther than `search_radius` (with `find_nearest_globally=False`), matching `building_within_{search_radius}m == False` and the user guide. Global searches (`find_nearest_globally=True`) are unchanged.
 
 ### Security
 
