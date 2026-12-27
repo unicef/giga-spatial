@@ -1,0 +1,293 @@
+"""Offline STDIO MCP server for GigaSpatial.
+
+This is the only module in ``gigaspatial.mcp`` that imports the optional
+``mcp`` SDK. All blocking geospatial work executes on a worker thread, one
+tool call at a time, while OS file descriptor 1 is duplicated for the JSON-RPC
+protocol wire and redirected to stderr so GDAL, rasterio, or stray prints
+cannot corrupt protocol framing.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import logging
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
+from typing import Annotated, Any, Optional, Union
+
+import anyio
+from mcp.server import MCPServer
+from mcp.server.caching import CacheHint
+from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import (
+    ResourceError,
+    ResourceNotFoundError,
+    ToolError,
+    UnexpectedResourceError,
+)
+from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR, CallToolResult, TextContent, ToolAnnotations
+from mcp.types import Resource as MCPResource
+from pydantic import AnyUrl, Field
+
+import gigaspatial
+from gigaspatial.mcp._stdio import divert_stdio_stdout
+from gigaspatial.mcp.artifacts import parse_artifact_uri
+from gigaspatial.mcp.errors import McpToolError
+from gigaspatial.mcp.manifest import DataManifestStore
+from gigaspatial.mcp.models import TOOL_ANNOTATIONS, DatasetKind, ToolResult
+from gigaspatial.mcp.tools import run_inspect_dataset, run_list_catalog
+from gigaspatial.mcp.workspace import Workspace
+
+__all__ = [
+    "GigaSpatialMCPServer",
+    "create_mcp_server",
+    "protect_stdio_stdout",
+    "run_stdio_server",
+]
+
+logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def protect_stdio_stdout() -> Iterator[anyio.AsyncFile[str]]:
+    """Duplicate OS fd 1 for the MCP protocol stream and divert fd 1 to stderr."""
+    with divert_stdio_stdout() as text_stream:
+        yield anyio.wrap_file(text_stream)
+
+
+def _to_call_tool_result(result: ToolResult) -> CallToolResult:
+    """Serialize a contract ``ToolResult`` to both text content and structured content."""
+    payload = result.model_dump(mode="json")
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload))],
+        structured_content=payload,
+    )
+
+
+class GigaSpatialMCPServer(MCPServer):
+    """Offline GigaSpatial MCP server exposing task tools and artifact summary resources."""
+
+    def __init__(
+        self,
+        workspace: Workspace,
+        manifest: DataManifestStore,
+    ) -> None:
+        self.workspace: Workspace = workspace
+        self.manifest: DataManifestStore = manifest
+        self._tool_limiter: anyio.CapacityLimiter = anyio.CapacityLimiter(1)
+
+        super().__init__(
+            name="gigaspatial",
+            version=gigaspatial.__version__,
+            subscriptions=False,
+            cache_hints={
+                "resources/list": CacheHint(scope="private"),
+                "resources/read": CacheHint(scope="private"),
+            },
+        )
+        self._register_tools()
+
+    async def _run_tool_sync(
+        self,
+        tool_name: str,
+        fn: Callable[[], ToolResult],
+    ) -> CallToolResult:
+        """Execute blocking tool work on a worker thread, serialized one at a time."""
+        try:
+            result = await anyio.to_thread.run_sync(fn, limiter=self._tool_limiter)
+        except McpToolError as err:
+            raise ToolError(err.format_text()) from err
+        except (ToolError, ResourceError, MCPError):
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected error in tool %r", tool_name)
+            raise ToolError(
+                McpToolError(
+                    "internal_error",
+                    "An unexpected internal error occurred.",
+                ).format_text()
+            ) from exc
+        return _to_call_tool_result(result)
+
+    def _register_tools(self) -> None:
+        async def list_catalog(
+            kind: Annotated[
+                Optional[DatasetKind],
+                Field(description="Only datasets of this kind."),
+            ] = None,
+        ) -> CallToolResult:
+            """List the datasets available here, with coverage, year, resolution, and licence. Call this first."""
+            return await self._run_tool_sync(
+                "list_catalog",
+                lambda: run_list_catalog(self.manifest, kind=kind),
+            )
+
+        async def inspect_dataset(
+            file_name: Annotated[
+                str,
+                Field(
+                    min_length=1,
+                    max_length=255,
+                    description="File in the workspace's inputs folder, such as schools.csv.",
+                ),
+            ],
+            latitude_column: Annotated[
+                Optional[str],
+                Field(description="CSV only, if not detected."),
+            ] = None,
+            longitude_column: Annotated[
+                Optional[str],
+                Field(description="CSV only, if not detected."),
+            ] = None,
+            crs: Annotated[
+                Optional[str],
+                Field(
+                    pattern=r"^EPSG:\d{4,6}$",
+                    description="Only if the file does not state its CRS.",
+                ),
+            ] = None,
+        ) -> CallToolResult:
+            """Read one of the user's files and register it as an artifact. Returns its schema, row count, and CRS, never its rows."""
+            return await self._run_tool_sync(
+                "inspect_dataset",
+                lambda: run_inspect_dataset(
+                    self.workspace,
+                    file_name=file_name,
+                    latitude_column=latitude_column,
+                    longitude_column=longitude_column,
+                    crs=crs,
+                ),
+            )
+
+        self.add_tool(
+            list_catalog,
+            annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["list_catalog"]),
+            structured_output=False,
+        )
+        self.add_tool(
+            inspect_dataset,
+            annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["inspect_dataset"]),
+            structured_output=False,
+        )
+
+    async def list_resources(self) -> list[MCPResource]:
+        """List completed workspace artifacts newest first (summary metadata only)."""
+        try:
+            summaries = await anyio.to_thread.run_sync(self.workspace.artifacts.list_summaries)
+        except McpToolError as err:
+            raise MCPError(code=INTERNAL_ERROR, message=err.format_text()) from err
+        except MCPError:
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected error listing workspace resources")
+            raise MCPError(
+                code=INTERNAL_ERROR,
+                message=McpToolError(
+                    "internal_error",
+                    "Could not list workspace artifact resources.",
+                ).format_text(),
+            ) from exc
+
+        return [
+            MCPResource(
+                uri=summary.uri,
+                name=parse_artifact_uri(summary.uri),
+                title=summary.title,
+                description=f"{summary.kind} artifact summary ({summary.row_count} rows)",
+                mime_type="application/json",
+            )
+            for summary in summaries
+        ]
+
+    async def read_resource(
+        self,
+        uri: AnyUrl | str,
+        context: Context[Any, Any] | None = None,
+    ) -> Iterable[ReadResourceContents]:
+        """Return ``summary.json`` for an artifact URI; never returns raw data rows."""
+        uri_str = str(uri)
+
+        def _read_summary_json() -> str:
+            parse_artifact_uri(uri_str)
+            if not self.workspace.artifacts.exists(uri_str):
+                raise McpToolError(
+                    "unknown_dataset",
+                    "No artifact with that URI exists in the workspace",
+                    "Call resources/list to see available artifacts.",
+                )
+            summary = self.workspace.artifacts.read_summary(uri_str)
+            return json.dumps(summary.model_dump(mode="json"), indent=2, sort_keys=True)
+
+        try:
+            payload = await anyio.to_thread.run_sync(_read_summary_json)
+        except McpToolError as err:
+            if err.code == "unknown_dataset":
+                raise ResourceNotFoundError("Unknown artifact resource") from err
+            raise ResourceError(err.format_text()) from err
+        except (ResourceError, MCPError):
+            raise
+        except Exception as exc:
+            raise UnexpectedResourceError(f"Error reading resource {uri_str}") from exc
+
+        return [ReadResourceContents(content=payload, mime_type="application/json")]
+
+    async def run_streams(self, read_stream: Any, write_stream: Any) -> None:
+        """Serve MCP requests over an explicit pair of transport streams."""
+        await self._lowlevel_server.run(
+            read_stream,
+            write_stream,
+            self._lowlevel_server.create_initialization_options(),
+        )
+
+    async def serve_stdio(
+        self,
+        *,
+        stdout: Optional[anyio.AsyncFile[str]] = None,
+    ) -> None:
+        """Serve MCP JSON-RPC over STDIO using an already-protected stdout stream."""
+        async with stdio_server(stdout=stdout) as (read_stream, write_stream):
+            await self.run_streams(read_stream, write_stream)
+
+
+def create_mcp_server(
+    workspace_dir: Union[str, Path],
+    *,
+    data_dir: Optional[Union[str, Path]] = None,
+    verify_checksums: bool = False,
+) -> GigaSpatialMCPServer:
+    """Initialize a workspace, load its read-only manifest, and build the MCP server."""
+    workspace = Workspace(workspace_dir, data_dir=data_dir)
+    manifest = workspace.load_manifest(verify_checksums=verify_checksums)
+    return GigaSpatialMCPServer(workspace=workspace, manifest=manifest)
+
+
+def run_stdio_server(
+    workspace_dir: Union[str, Path],
+    *,
+    data_dir: Optional[Union[str, Path]] = None,
+    verify_checksums: bool = False,
+    protocol_stream: Optional[io.TextIOWrapper] = None,
+) -> None:
+    """Protect fd 1 (if not already diverted), initialize the server, and serve STDIO."""
+    if protocol_stream is not None:
+        server = create_mcp_server(
+            workspace_dir,
+            data_dir=data_dir,
+            verify_checksums=verify_checksums,
+        )
+        wrapped = anyio.wrap_file(protocol_stream)
+        anyio.run(lambda: server.serve_stdio(stdout=wrapped))
+        return
+
+    with protect_stdio_stdout() as protocol_stdout:
+        server = create_mcp_server(
+            workspace_dir,
+            data_dir=data_dir,
+            verify_checksums=verify_checksums,
+        )
+        anyio.run(lambda: server.serve_stdio(stdout=protocol_stdout))

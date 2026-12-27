@@ -36,3 +36,29 @@ jobs:
 
       - name: Run offline tests
         run: python -m pytest -ra
+
+  mcp-tests:
+    name: MCP server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package with mcp extra and test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[mcp]" pytest tiktoken
+
+      - name: Warm tiktoken cache for tools/list budget check
+        run: python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"
+
+      - name: Run MCP tests
+        run: python -m pytest tests/mcp -ra

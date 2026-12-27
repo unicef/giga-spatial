@@ -1,0 +1,97 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List the datasets available here, with coverage, year, resolution, and licence. Call this first.",
+    "inputSchema": {
+      "properties": {
+        "kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "boundary",
+                "population",
+                "buildings",
+                "roads",
+                "elevation"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only datasets of this kind."
+        }
+      },
+      "type": "object"
+    },
+    "name": "list_catalog"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Read one of the user's files and register it as an artifact. Returns its schema, row count, and CRS, never its rows.",
+    "inputSchema": {
+      "properties": {
+        "crs": {
+          "anyOf": [
+            {
+              "pattern": "^EPSG:\\d{4,6}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only if the file does not state its CRS."
+        },
+        "file_name": {
+          "description": "File in the workspace's inputs folder, such as schools.csv.",
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "latitude_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CSV only, if not detected."
+        },
+        "longitude_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CSV only, if not detected."
+        }
+      },
+      "required": [
+        "file_name"
+      ],
+      "type": "object"
+    },
+    "name": "inspect_dataset"
+  }
+]

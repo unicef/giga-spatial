@@ -1,0 +1,503 @@
+"""Protocol, resource, error-handling, threading, and subprocess tests for the MCP server."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import anyio
+import geopandas as gpd
+import pytest
+from shapely.geometry import Polygon
+
+pytest.importorskip("mcp.server")
+
+from mcp import types  # noqa: E402
+from mcp.client.session import ClientSession  # noqa: E402
+from mcp.client.stdio import StdioServerParameters, stdio_client  # noqa: E402
+from mcp.shared.exceptions import MCPError  # noqa: E402
+from mcp.shared.memory import create_client_server_memory_streams  # noqa: E402
+
+from gigaspatial.mcp.errors import McpToolError  # noqa: E402
+from gigaspatial.mcp.server import create_mcp_server  # noqa: E402
+from tests.mcp.conftest import (  # noqa: E402
+    PRIVATE_MARKERS,
+    readonly_tree,
+    write_manifest_json,
+    write_private_marker_csv,
+    write_sample_data_bundle,
+)
+
+SNAPSHOT_PATH = Path(__file__).resolve().parent / "snapshots" / "tools_list.json"
+
+_SUBPROCESS_SOCKET_BLOCKER = """\
+import socket as _socket
+
+_orig_socket = _socket.socket
+
+class _LocalOnlySocket(_orig_socket):
+    def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
+        af_unix = getattr(_socket, "AF_UNIX", None)
+        if af_unix is not None and family == af_unix and fileno is not None:
+            super().__init__(family, type, proto, fileno)
+            return
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+    def connect(self, *args, **kwargs):
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+    def connect_ex(self, *args, **kwargs):
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+    def sendto(self, *args, **kwargs):
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+def _blocked(*args, **kwargs):
+    raise OSError("External network access is blocked in offline MCP subprocess test")
+
+_socket.socket = _LocalOnlySocket
+_socket.create_connection = _blocked
+_socket.getaddrinfo = _blocked
+_socket.gethostbyname = _blocked
+_socket.gethostbyname_ex = _blocked
+_socket.gethostbyaddr = _blocked
+"""
+
+
+def _write_sitecustomize(directory: Path, extra_code: str = "") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "sitecustomize.py").write_text(
+        _SUBPROCESS_SOCKET_BLOCKER + "\n" + extra_code,
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _subprocess_env(site_dir: Path) -> dict[str, str]:
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    parts = [str(site_dir), str(repo_root)]
+    if env.get("PYTHONPATH"):
+        parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _run_in_memory_session(server, fn):
+    async def _runner():
+        async with create_client_server_memory_streams() as (client_streams, server_streams):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(server.run_streams, server_streams[0], server_streams[1])
+                async with ClientSession(client_streams[0], client_streams[1]) as client:
+                    await client.initialize()
+                    result = await fn(client)
+                tg.cancel_scope.cancel()
+        return result
+
+    return anyio.run(_runner)
+
+
+def test_startup_uses_verify_checksums_false_by_default(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    # Tamper data file after manifest was written
+    (data_dir / "population" / "worldpop.tif").write_bytes(b"tampered-after-manifest")
+
+    # Default startup skips checksum hashing for fast startup
+    server = create_mcp_server(tmp_path / "ws", data_dir=data_dir)
+    assert len(server.manifest.list_datasets()) == 2
+
+    # Explicit verify_checksums=True catches tampering
+    with pytest.raises(McpToolError) as exc_info:
+        create_mcp_server(tmp_path / "ws2", data_dir=data_dir, verify_checksums=True)
+    assert exc_info.value.code == "invalid_file"
+
+
+def test_in_memory_session_tools_resources_privacy_and_ordering(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws_dir = tmp_path / "ws"
+    server = create_mcp_server(ws_dir, data_dir=data_dir)
+
+    write_private_marker_csv(ws_dir / "inputs" / "facilities.csv")
+    zones_gdf = gpd.GeoDataFrame(
+        {"district": ["Kigali"]},
+        geometry=[Polygon([(30.0, -2.0), (30.2, -2.0), (30.2, -1.8), (30.0, -1.8)])],
+        crs="EPSG:4326",
+    )
+    zones_gdf.to_file(ws_dir / "inputs" / "zones.geojson", driver="GeoJSON")
+
+    # Mutate manifest on disk after startup -> server keeps startup snapshot
+    write_manifest_json(data_dir, [])
+
+    async def _exercise(client: ClientSession) -> None:
+        # 1. list_catalog returns startup snapshot with matching text & structuredContent
+        cat_call = await client.call_tool("list_catalog", {})
+        assert not cat_call.is_error
+        assert cat_call.structured_content is not None
+        assert json.loads(cat_call.content[0].text) == cat_call.structured_content
+        assert [d["dataset_id"] for d in cat_call.structured_content["datasets"]] == [
+            "geoboundaries-rwa-adm0",
+            "worldpop-rwa-2025-100m",
+        ]
+
+        pop_call = await client.call_tool("list_catalog", {"kind": "population"})
+        assert not pop_call.is_error
+        assert [d["dataset_id"] for d in pop_call.structured_content["datasets"]] == [
+            "worldpop-rwa-2025-100m"
+        ]
+
+        # 2. Empty resources/list still sets cacheScope="private"
+        empty_res = await client.list_resources()
+        assert empty_res.resources == []
+        assert empty_res.cache_scope == "private"
+
+        # 3. inspect_dataset on private CSV
+        insp_csv = await client.call_tool("inspect_dataset", {"file_name": "facilities.csv"})
+        assert not insp_csv.is_error
+        assert insp_csv.structured_content is not None
+        assert json.loads(insp_csv.content[0].text) == insp_csv.structured_content
+        csv_uri = insp_csv.structured_content["artifact"]["uri"]
+        assert insp_csv.structured_content["artifact"]["kind"] == "points"
+        assert insp_csv.structured_content["artifact"]["private"] is True
+
+        # Make first artifact strictly older so newest-first order is deterministic
+        csv_aid = csv_uri.rsplit("/", 1)[-1]
+        csv_summary_path = ws_dir / "artifacts" / csv_aid / "summary.json"
+        older_ns = csv_summary_path.stat().st_mtime_ns - 5_000_000_000
+        os.utime(csv_summary_path, ns=(older_ns, older_ns))
+
+        # 4. inspect_dataset on GeoJSON polygons -> zones
+        insp_zones = await client.call_tool("inspect_dataset", {"file_name": "zones.geojson"})
+        assert not insp_zones.is_error
+        zones_uri = insp_zones.structured_content["artifact"]["uri"]
+        assert insp_zones.structured_content["artifact"]["kind"] == "zones"
+
+        # 5. resources/list returns newest first with cacheScope="private"
+        listed = await client.list_resources()
+        assert listed.cache_scope == "private"
+        assert [str(r.uri) for r in listed.resources] == [zones_uri, csv_uri]
+        assert all(r.mime_type == "application/json" for r in listed.resources)
+
+        # 6. resources/read returns summary.json only (never raw rows) with cacheScope="private"
+        read_res = await client.read_resource(csv_uri)
+        assert read_res.cache_scope == "private"
+        assert len(read_res.contents) == 1
+        content = read_res.contents[0]
+        assert content.mime_type == "application/json"
+        summary_data = json.loads(content.text)
+        assert summary_data == insp_csv.structured_content["artifact"]
+
+        # Zero privacy markers leak into tool results, resources/list, or resources/read
+        combined = "\n".join(
+            [
+                insp_csv.content[0].text,
+                json.dumps(listed.model_dump(mode="json")),
+                content.text,
+            ]
+        )
+        for marker in (*PRIVATE_MARKERS, str(tmp_path)):
+            assert marker not in combined
+
+        # 7. Unknown and malformed URIs return MCP protocol resource-not-found error (-32602)
+        for bad_uri in (
+            "gigaspatial://artifacts/ffffffffffffffff",
+            "gigaspatial://artifacts/not-valid",
+            "file:///etc/passwd",
+        ):
+            with pytest.raises(MCPError) as exc_info:
+                await client.read_resource(bad_uri)
+            assert exc_info.value.code == types.INVALID_PARAMS
+
+    _run_in_memory_session(server, _exercise)
+
+
+def test_error_handling_domain_schema_and_unexpected_errors(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    server = create_mcp_server(tmp_path / "ws", data_dir=data_dir)
+
+    async def _exercise(client: ClientSession) -> None:
+        # 1. Domain McpToolError -> isError=True with SDK prefix + code: message. hint
+        bad_file = await client.call_tool("inspect_dataset", {"file_name": "../secret.csv"})
+        assert bad_file.is_error is True
+        text = bad_file.content[0].text
+        assert text.startswith("Error executing tool inspect_dataset: invalid_file:")
+        assert str(tmp_path) not in text
+
+        # 2. Schema violation -> isError=True without leaking bad value
+        bad_crs = await client.call_tool(
+            "inspect_dataset",
+            {"file_name": "schools.csv", "crs": "SECRET_BAD_CRS_VALUE"},
+        )
+        assert bad_crs.is_error is True
+        assert "SECRET_BAD_CRS_VALUE" not in bad_crs.content[0].text
+
+        # 3. Unexpected exception -> fixed internal_error text, never leaks raw exception text
+        def _boom(*args: Any, **kwargs: Any):
+            raise RuntimeError("SECRET_CELL_VALUE_999 /abs/secret/path")
+
+        monkeypatch.setattr("gigaspatial.mcp.server.run_list_catalog", _boom)
+        crash = await client.call_tool("list_catalog", {})
+        assert crash.is_error is True
+        crash_text = crash.content[0].text
+        assert "internal_error:" in crash_text
+        assert "SECRET_CELL_VALUE_999" not in crash_text
+        assert "/abs/secret/path" not in crash_text
+
+        # 4. Unexpected OSError in resources/list never leaks absolute workspace paths
+        def _broken_list():
+            raise OSError(f"Permission denied: {tmp_path}/ws/artifacts")
+
+        monkeypatch.setattr(server.workspace.artifacts, "list_summaries", _broken_list)
+        with pytest.raises(MCPError) as list_exc:
+            await client.list_resources()
+        assert str(tmp_path) not in str(list_exc.value)
+        assert "internal_error:" in str(list_exc.value)
+
+    _run_in_memory_session(server, _exercise)
+
+
+def test_read_only_data_dir_produces_identical_tool_results(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+
+    ws_rw = tmp_path / "ws_rw"
+    server_rw = create_mcp_server(ws_rw, data_dir=data_dir)
+    write_private_marker_csv(ws_rw / "inputs" / "schools.csv")
+
+    async def _run_tools(client: ClientSession) -> tuple[dict, dict]:
+        cat = await client.call_tool("list_catalog", {})
+        insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
+        assert not cat.is_error and not insp.is_error
+        return cat.structured_content, insp.structured_content
+
+    rw_cat, rw_insp = _run_in_memory_session(server_rw, _run_tools)
+
+    with readonly_tree(data_dir):
+        ws_ro = tmp_path / "ws_ro"
+        server_ro = create_mcp_server(ws_ro, data_dir=data_dir)
+        write_private_marker_csv(ws_ro / "inputs" / "schools.csv")
+        ro_cat, ro_insp = _run_in_memory_session(server_ro, _run_tools)
+
+    assert ro_cat == rw_cat
+    assert ro_insp == rw_insp
+
+
+def test_tools_run_on_worker_thread_one_at_a_time(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    server = create_mcp_server(tmp_path / "ws", data_dir=data_dir)
+
+    event_loop_tid = threading.get_ident()
+    worker_tids: list[int] = []
+    active = 0
+    max_active = 0
+    state_lock = threading.Lock()
+    from gigaspatial.mcp import tools as mcp_tools
+
+    real_list_catalog = mcp_tools.run_list_catalog
+
+    def _slow_list_catalog(manifest, *, kind=None):
+        nonlocal active, max_active
+        worker_tids.append(threading.get_ident())
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.08)
+            return real_list_catalog(manifest, kind=kind)
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr("gigaspatial.mcp.server.run_list_catalog", _slow_list_catalog)
+
+    async def _exercise(client: ClientSession) -> None:
+        results: list[types.CallToolResult] = []
+
+        async def _call() -> None:
+            results.append(await client.call_tool("list_catalog", {}))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_call)
+            tg.start_soon(_call)
+
+        assert len(results) == 2
+        assert all(not r.is_error for r in results)
+
+    _run_in_memory_session(server, _exercise)
+
+    assert len(worker_tids) == 2
+    assert all(tid != event_loop_tid for tid in worker_tids)
+    assert max_active == 1
+
+
+def test_subprocess_mcp_session_with_blocked_sockets(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws_dir = tmp_path / "ws"
+    (ws_dir / "inputs").mkdir(parents=True)
+    write_private_marker_csv(ws_dir / "inputs" / "schools.csv")
+
+    site_dir = _write_sitecustomize(tmp_path / "site")
+    errlog_path = tmp_path / "server.stderr.log"
+
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "gigaspatial.mcp",
+            "--workspace",
+            str(ws_dir),
+            "--data-dir",
+            str(data_dir),
+        ],
+        env=_subprocess_env(site_dir),
+    )
+
+    async def _run() -> None:
+        with errlog_path.open("w", encoding="utf-8") as errlog:
+            async with stdio_client(server_params, errlog=errlog) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as client:
+                    init = await client.initialize()
+                    assert init.server_info.name == "gigaspatial"
+
+                    # 1. tools/list matches committed snapshot
+                    listed_tools = await client.list_tools()
+                    dumped = [
+                        t.model_dump(mode="json", by_alias=True, exclude_none=True)
+                        for t in listed_tools.tools
+                    ]
+                    assert dumped == json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+
+                    # 2. list_catalog works completely offline
+                    cat = await client.call_tool("list_catalog", {})
+                    assert not cat.is_error
+                    assert len(cat.structured_content["datasets"]) == 2
+
+                    # 3. inspect_dataset creates private artifact without leaking markers
+                    insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
+                    assert not insp.is_error
+                    uri = insp.structured_content["artifact"]["uri"]
+                    assert insp.structured_content["artifact"]["kind"] == "points"
+                    assert "MARKER_ID_" not in insp.content[0].text
+                    assert "MARKER_RARE" not in insp.content[0].text
+
+                    # 4. resources/list & resources/read have cacheScope="private" and summary only
+                    res_list = await client.list_resources()
+                    assert res_list.cache_scope == "private"
+                    assert [str(r.uri) for r in res_list.resources] == [uri]
+
+                    res_read = await client.read_resource(uri)
+                    assert res_read.cache_scope == "private"
+                    assert res_read.contents[0].mime_type == "application/json"
+                    assert json.loads(res_read.contents[0].text) == insp.structured_content["artifact"]
+                    assert "MARKER_NAME_" not in res_read.contents[0].text
+
+                    # 5. Unknown resource URI returns protocol resource-not-found error
+                    with pytest.raises(MCPError) as exc_info:
+                        await client.read_resource("gigaspatial://artifacts/0000000000000000")
+                    assert exc_info.value.code == types.INVALID_PARAMS
+
+                    # 6. Domain tool error returns isError=True cleanly
+                    bad = await client.call_tool("inspect_dataset", {"file_name": "../escape.csv"})
+                    assert bad.is_error is True
+                    assert "invalid_file:" in bad.content[0].text
+
+    anyio.run(_run)
+
+
+def test_subprocess_fd1_protection_keeps_protocol_clean_under_stdout_noise(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_sample_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws_dir = tmp_path / "ws"
+    (ws_dir / "inputs").mkdir(parents=True)
+    write_private_marker_csv(ws_dir / "inputs" / "schools.csv")
+
+    # Inject both import-time fd 1 noise (when geopandas/pyogrio loads) and
+    # tool-execution fd 1 + print() noise to verify framing stays intact.
+    noise_hook = """\
+import builtins as _builtins
+import os as _os
+
+_orig_import = _builtins.__import__
+_geopandas_noisy = False
+
+def _noisy_import(name, *args, **kwargs):
+    global _geopandas_noisy
+    mod = _orig_import(name, *args, **kwargs)
+    if not _geopandas_noisy and (name == "geopandas" or name.startswith("geopandas.")):
+        _geopandas_noisy = True
+        _os.write(1, b"NOISY_IMPORT_TIME_GDAL_FD1\\n")
+    return mod
+
+_builtins.__import__ = _noisy_import
+
+import pandas as _pd
+
+_orig_read_csv = _pd.read_csv
+
+def _noisy_read_csv(*args, **kwargs):
+    _os.write(1, b"NOISY_GDAL_FD1_OUTPUT\\n")
+    print("NOISY_PYTHON_STDOUT_OUTPUT", flush=True)
+    return _orig_read_csv(*args, **kwargs)
+
+_pd.read_csv = _noisy_read_csv
+"""
+    site_dir = _write_sitecustomize(tmp_path / "site_noise", extra_code=noise_hook)
+    errlog_path = tmp_path / "server_noise.stderr.log"
+
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "gigaspatial.mcp",
+            "--workspace",
+            str(ws_dir),
+            "--data-dir",
+            str(data_dir),
+        ],
+        env=_subprocess_env(site_dir),
+    )
+
+    async def _run() -> None:
+        with errlog_path.open("w", encoding="utf-8") as errlog:
+            async with stdio_client(server_params, errlog=errlog) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as client:
+                    await client.initialize()
+                    insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
+                    assert not insp.is_error
+                    uri = insp.structured_content["artifact"]["uri"]
+
+                    # Subsequent RPCs stay readable and valid
+                    read_res = await client.read_resource(uri)
+                    assert json.loads(read_res.contents[0].text)["uri"] == uri
+
+    anyio.run(_run)
+
+    stderr_text = errlog_path.read_text(encoding="utf-8")
+    assert "NOISY_IMPORT_TIME_GDAL_FD1" in stderr_text
+    assert "NOISY_GDAL_FD1_OUTPUT" in stderr_text
+    assert "NOISY_PYTHON_STDOUT_OUTPUT" in stderr_text
