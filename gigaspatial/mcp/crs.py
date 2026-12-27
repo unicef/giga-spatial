@@ -387,7 +387,8 @@ def _local_aeqd_crs(lon: float, lat: float) -> pyproj.CRS:
     )
 
 
-def _fits_utm_extent(minx: float, miny: float, maxx: float, maxy: float) -> bool:
+def fits_utm_extent(minx: float, miny: float, maxx: float, maxy: float) -> bool:
+    """Return True if WGS84 bounds fit within UTM latitude limits and a 6-degree span."""
     return -80.0 <= miny and maxy <= 84.0 and (maxx - minx) <= _MAX_UTM_LON_SPAN_DEG
 
 
@@ -421,7 +422,7 @@ def select_metric_crs(gdf: gpd.GeoDataFrame) -> pyproj.CRS:
     center_lon = float((minx + maxx) / 2.0)
     center_lat = float((miny + maxy) / 2.0)
 
-    if _fits_utm_extent(float(minx), float(miny), float(maxx), float(maxy)):
+    if fits_utm_extent(float(minx), float(miny), float(maxx), float(maxy)):
         try:
             utm = gdf_wgs84.estimate_utm_crs()
             if utm is not None and pyproj.CRS.from_user_input(utm) != WEB_MERCATOR:
@@ -435,6 +436,8 @@ def select_metric_crs(gdf: gpd.GeoDataFrame) -> pyproj.CRS:
 def buffer_geometries_meters(
     gdf: gpd.GeoDataFrame,
     radius_m: float,
+    *,
+    force_local_aeqd: bool = False,
 ) -> gpd.GeoDataFrame:
     """Buffer geometries in metres without ever falling back to ``EPSG:3857``.
 
@@ -466,7 +469,7 @@ def buffer_geometries_meters(
     minx, miny, maxx, maxy = valid_wgs84.total_bounds
 
     out_geoms: list[Optional[BaseGeometry]] = list(work_wgs84.geometry)
-    if _fits_utm_extent(float(minx), float(miny), float(maxx), float(maxy)):
+    if not force_local_aeqd and fits_utm_extent(float(minx), float(miny), float(maxx), float(maxy)):
         metric_crs = select_metric_crs(valid_wgs84)
         projected = valid_wgs84.to_crs(metric_crs)
         buffered_valid = gpd.GeoSeries(

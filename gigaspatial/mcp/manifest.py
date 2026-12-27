@@ -372,6 +372,97 @@ class DataManifestStore:
             key=lambda item: (-(item[1].entry.year or 0), item[0]),
         )[1]
 
+    def select_covering_dataset_for_points(
+        self,
+        kind: DatasetKind,
+        points: Union[gpd.GeoDataFrame, Sequence[Optional[BaseGeometry]]],
+        *,
+        prefer_finest: bool = False,
+        point_label: str = "point",
+    ) -> LoadedDataset:
+        """Select the manifest dataset of ``kind`` covering every non-null point."""
+        candidates = self.list_datasets(kind=kind)
+        if not candidates:
+            raise McpToolError(
+                "unknown_dataset",
+                f"No {kind} dataset is available in the data manifest",
+                "Call list_catalog to see what datasets are available.",
+            )
+
+        geoms, _ = _extract_wgs84_points(points)
+        if geoms.size == 0:
+            raise McpToolError(
+                "invalid_argument",
+                f"No valid {point_label} geometries were provided for coverage checking",
+                "Provide at least one row with valid coordinates.",
+            )
+
+        covering: list[tuple[int, LoadedDataset]] = []
+        outside_counts: list[tuple[int, int, LoadedDataset]] = []
+        any_covered = np.zeros(geoms.size, dtype=bool)
+        for idx, ds in enumerate(candidates):
+            covered = shapely.covers(ds.coverage, geoms)
+            any_covered |= covered
+            outside = int(np.count_nonzero(~covered))
+            if outside == 0:
+                covering.append((idx, ds))
+            else:
+                outside_counts.append((outside, idx, ds))
+
+        if not covering:
+            labels = self.coverage_labels_for_kind(kind)
+            if len(labels) == 1:
+                _, _, best_ds = min(outside_counts, key=lambda item: (item[0], item[1]))
+                check_points_coverage(
+                    points,
+                    best_ds,
+                    available_labels=labels,
+                    point_label=point_label,
+                )
+
+            outside_all = int(np.count_nonzero(~any_covered))
+            if outside_all > 0:
+                subject = (
+                    f"1 {point_label} is"
+                    if outside_all == 1
+                    else f"{outside_all} {point_label}s are"
+                )
+                raise McpToolError(
+                    "out_of_coverage",
+                    f"{subject} outside available {kind} coverage ({', '.join(labels)})",
+                    "Call list_catalog to see what is available.",
+                )
+
+            min_outside, _, _ = min(outside_counts, key=lambda item: (item[0], item[1]))
+            subject = (
+                f"1 {point_label} lies"
+                if min_outside == 1
+                else f"{min_outside} {point_label}s lie"
+            )
+            raise McpToolError(
+                "out_of_coverage",
+                f"{subject} outside any single {kind} dataset ({', '.join(labels)})",
+                "Split the points by coverage area or call list_catalog to see what is available.",
+            )
+
+        if prefer_finest:
+            return min(
+                covering,
+                key=lambda item: (
+                    0 if item[1].entry.resolution_m is not None else 1,
+                    item[1].entry.resolution_m
+                    if item[1].entry.resolution_m is not None
+                    else float("inf"),
+                    -(item[1].entry.year or 0),
+                    item[0],
+                ),
+            )[1]
+
+        return min(
+            covering,
+            key=lambda item: (-(item[1].entry.year or 0), item[0]),
+        )[1]
+
 
 def _format_coverage_phrase(
     dataset: LoadedDataset,

@@ -39,8 +39,20 @@ from gigaspatial.mcp._stdio import divert_stdio_stdout
 from gigaspatial.mcp.artifacts import parse_artifact_uri
 from gigaspatial.mcp.errors import McpToolError
 from gigaspatial.mcp.manifest import DataManifestStore
-from gigaspatial.mcp.models import TOOL_ANNOTATIONS, DatasetKind, GridMetric, ToolResult
-from gigaspatial.mcp.tools import run_build_h3_view, run_inspect_dataset, run_list_catalog
+from gigaspatial.mcp.models import (
+    TOOL_ANNOTATIONS,
+    DatasetKind,
+    GridMetric,
+    PointMetric,
+    PointsUri,
+    ToolResult,
+)
+from gigaspatial.mcp.tools import (
+    run_build_h3_view,
+    run_enrich_points,
+    run_inspect_dataset,
+    run_list_catalog,
+)
 from gigaspatial.mcp.workspace import Workspace
 
 __all__ = [
@@ -196,6 +208,33 @@ class GigaSpatialMCPServer(MCPServer):
                 ),
             )
 
+        async def enrich_points(
+            points: PointsUri,
+            metrics: Annotated[
+                list[PointMetric],
+                Field(min_length=1, max_length=2),
+            ],
+            radius_m: Annotated[
+                Optional[float],
+                Field(
+                    ge=100,
+                    le=20_000,
+                    description="Metres. Required for population_in_radius.",
+                ),
+            ] = None,
+        ) -> CallToolResult:
+            """Add to each point the population within a radius, or the straight-line distance to the nearest building."""
+            return await self._run_tool_sync(
+                "enrich_points",
+                lambda: run_enrich_points(
+                    self.workspace,
+                    self.manifest,
+                    points=points,
+                    metrics=metrics,
+                    radius_m=radius_m,
+                ),
+            )
+
         self.add_tool(
             list_catalog,
             annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["list_catalog"]),
@@ -209,6 +248,11 @@ class GigaSpatialMCPServer(MCPServer):
         self.add_tool(
             build_h3_view,
             annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["build_h3_view"]),
+            structured_output=False,
+        )
+        self.add_tool(
+            enrich_points,
+            annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["enrich_points"]),
             structured_output=False,
         )
 

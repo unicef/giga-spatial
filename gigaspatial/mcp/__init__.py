@@ -115,6 +115,7 @@ __getattr__, __dir__, _exports = attach(
         ],
         "gigaspatial.mcp.tools": [
             "run_build_h3_view",
+            "run_enrich_points",
             "run_inspect_dataset",
             "run_list_catalog",
         ],
@@ -239,6 +240,7 @@ if TYPE_CHECKING:
     )
     from gigaspatial.mcp.tools import (
         run_build_h3_view,
+        run_enrich_points,
         run_inspect_dataset,
         run_list_catalog,
     )

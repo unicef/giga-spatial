@@ -16,6 +16,7 @@ from typing import Any, Literal, Optional, Sequence, TypeVar, Union
 
 import geopandas as gpd
 import h3
+import numpy as np
 import pandas as pd
 import pyproj
 import shapely
@@ -24,54 +25,87 @@ from shapely.geometry.base import BaseGeometry
 
 import gigaspatial
 from gigaspatial.core.io.readers import read_dataset
+from gigaspatial.generators.poi import PoiViewGenerator
 from gigaspatial.generators.zonal.base import ZonalViewGenerator
 from gigaspatial.generators.zonal.h3 import H3ViewGenerator
 from gigaspatial.grid.h3 import H3Hexagons
 from gigaspatial.mcp.artifacts import (
     DATA_PARQUET_FILENAME,
     SCRIPT_FILENAME,
+    collect_added_columns,
+    collect_column_name_map,
     compute_artifact_id,
     compute_artifact_uri,
     format_artifact_uri,
     is_artifact_uri,
     is_derived_private,
     parse_artifact_uri,
+    walk_lineage_records,
 )
 from gigaspatial.mcp.crs import (
     WGS84,
+    buffer_geometries_meters,
+    fits_utm_extent,
     geodesic_area_km2,
     normalize_csv_points,
     normalize_geodataframe_crs,
 )
 from gigaspatial.mcp.errors import McpToolError
-from gigaspatial.mcp.manifest import DataManifestStore, LoadedDataset
+from gigaspatial.mcp.manifest import (
+    DataManifestStore,
+    LoadedDataset,
+    check_buffer_coverage,
+)
 from gigaspatial.mcp.models import (
     MAX_GRID_CELLS,
     AreaTotal,
     ArtifactKind,
+    ArtifactSummary,
     CatalogResult,
     DatasetKind,
     DatasetUsed,
+    EnrichPointsResult,
     GridMetric,
     H3ViewResult,
     InspectResult,
     Model,
+    PointMetric,
     StepRecord,
     ToolWarning,
     sanitize_column_names,
 )
 from gigaspatial.mcp.paths import ValidatedInputFile
-from gigaspatial.mcp.scripts import render_step_script
-from gigaspatial.mcp.summaries import build_artifact_summary, compute_top_cells
+from gigaspatial.mcp.scripts import (
+    format_radius_label,
+    population_radius_column,
+    render_step_script,
+)
+from gigaspatial.mcp.summaries import (
+    build_artifact_summary,
+    compute_top_cells,
+    round_bbox_outwards,
+)
 from gigaspatial.mcp.workspace import Workspace
+from gigaspatial.processing.geo import detect_coordinate_columns
 from gigaspatial.processing.tif_processor import TifProcessor
 
-__all__ = ["run_build_h3_view", "run_inspect_dataset", "run_list_catalog"]
+__all__ = [
+    "run_build_h3_view",
+    "run_enrich_points",
+    "run_inspect_dataset",
+    "run_list_catalog",
+]
 
 _MIN_H3_RESOLUTION = 4
 _MAX_H3_RESOLUTION = 9
 _POPULATION_1KM_MAX_H3_RES = 6
 _CELL_EXTENSION_WARN_THRESHOLD = 0.01
+_MIN_RADIUS_M = 100.0
+_MAX_RADIUS_M = 20_000.0
+_POINT_METRIC_ROLES: dict[PointMetric, Literal["population", "buildings"]] = {
+    "population_in_radius": "population",
+    "nearest_building": "buildings",
+}
 _TModel = TypeVar("_TModel", bound=Model)
 
 
@@ -826,6 +860,429 @@ def run_build_h3_view(
     )
     if saved != built.summary:
         stored_res = _load_cached_result(workspace, uri, H3ViewResult)
+        if stored_res is not None:
+            return stored_res
+        return result.model_copy(update={"artifact": saved})
+    return result
+
+
+def _points_source_label(
+    workspace: Workspace,
+    points_uri: str,
+    points_summary: ArtifactSummary,
+) -> str:
+    lineage = walk_lineage_records(workspace.artifacts, [points_uri])
+    if lineage and lineage[0][1].tool == "inspect_dataset":
+        return lineage[0][2].title
+    return points_summary.title
+
+
+def _collect_lineage_coordinate_columns(
+    workspace: Workspace,
+    points_uri: str,
+    points_table: gpd.GeoDataFrame,
+) -> tuple[str, ...]:
+    coords: list[str] = []
+    needs_csv_detect = False
+    for _, step, _ in walk_lineage_records(workspace.artifacts, [points_uri]):
+        if step.tool != "inspect_dataset":
+            continue
+        explicit_lat = step.arguments.get("latitude_column")
+        explicit_lon = step.arguments.get("longitude_column")
+        for col in (explicit_lat, explicit_lon):
+            if isinstance(col, str) and col not in coords:
+                coords.append(col)
+        file_name = step.arguments.get("file_name")
+        if (
+            isinstance(file_name, str)
+            and PurePosixPath(file_name).suffix.lower() == ".csv"
+            and explicit_lat is None
+            and explicit_lon is None
+        ):
+            needs_csv_detect = True
+
+    if needs_csv_detect:
+        attr_df = points_table.drop(columns=[points_table.active_geometry_name])
+        try:
+            detected_lat, detected_lon = detect_coordinate_columns(attr_df)
+        except Exception:
+            detected_lat, detected_lon = None, None
+        for col in (detected_lat, detected_lon):
+            if isinstance(col, str) and col not in coords:
+                coords.append(col)
+
+    return tuple(coords)
+
+
+def _collect_existing_units(
+    points_summary: ArtifactSummary,
+    column_name_map: dict[str, str],
+) -> dict[str, str]:
+    units: dict[str, str] = {}
+    for col in points_summary.columns:
+        if col.unit is not None:
+            real_name = column_name_map.get(col.name, col.name)
+            units[real_name] = col.unit
+    return units
+
+
+def _build_enrich_points_title(
+    source_label: str,
+    metrics: Sequence[PointMetric],
+    radius_m: Optional[float],
+) -> str:
+    parts: list[str] = []
+    for metric in metrics:
+        if metric == "population_in_radius":
+            assert radius_m is not None
+            parts.append(f"population within {format_radius_label(radius_m)} m")
+        elif metric == "nearest_building":
+            parts.append("distance to nearest building centroid")
+    return f"{source_label} enriched with {' and '.join(parts)}"
+
+
+def run_enrich_points(
+    workspace: Workspace,
+    manifest: DataManifestStore,
+    *,
+    points: str,
+    metrics: Sequence[PointMetric],
+    radius_m: Optional[float] = None,
+) -> EnrichPointsResult:
+    """Enrich a points artifact with population in radius and/or nearest building centroid distance."""
+    points_artifact_id = parse_artifact_uri(points)
+    points_summary = workspace.artifacts.read_summary(points)
+    if points_summary.kind != "points":
+        raise McpToolError(
+            "invalid_argument",
+            f"Artifact has kind '{points_summary.kind}', expected 'points'",
+            f"This artifact has kind '{points_summary.kind}'. "
+            "Pass a file of points through inspect_dataset first.",
+        )
+
+    metric_list = list(metrics)
+    if not (1 <= len(metric_list) <= len(_POINT_METRIC_ROLES)):
+        raise McpToolError(
+            "invalid_argument",
+            "metrics must contain 1 or 2 point metrics",
+            "Pass one or both of 'population_in_radius' and 'nearest_building'.",
+        )
+    if any(m not in _POINT_METRIC_ROLES for m in metric_list):
+        raise McpToolError(
+            "invalid_argument",
+            "Unsupported metric requested for enrich_points",
+            "Supported metrics are 'population_in_radius' and 'nearest_building'.",
+        )
+    if len(set(metric_list)) != len(metric_list):
+        raise McpToolError(
+            "invalid_argument",
+            "Duplicate metrics are not allowed",
+            "Pass each requested metric once ('population_in_radius', 'nearest_building').",
+        )
+
+    needs_radius = "population_in_radius" in metric_list
+    resolved_radius_m: Optional[float]
+    if needs_radius:
+        if radius_m is None:
+            raise McpToolError(
+                "invalid_argument",
+                "radius_m is required when requesting population_in_radius",
+                "Pass radius_m in metres between 100 and 20,000.",
+            )
+        if (
+            isinstance(radius_m, bool)
+            or not isinstance(radius_m, (int, float))
+            or not math.isfinite(float(radius_m))
+            or not (_MIN_RADIUS_M <= float(radius_m) <= _MAX_RADIUS_M)
+        ):
+            raise McpToolError(
+                "invalid_argument",
+                f"radius_m must be between {int(_MIN_RADIUS_M)} and {int(_MAX_RADIUS_M):,} metres",
+                "Pass radius_m in metres from 100 to 20,000.",
+            )
+        resolved_radius_m = float(radius_m)
+    else:
+        if radius_m is not None:
+            raise McpToolError(
+                "invalid_argument",
+                "radius_m is only used with population_in_radius",
+                "Omit radius_m when requesting nearest_building alone, or include population_in_radius.",
+            )
+        resolved_radius_m = None
+
+    points_table = workspace.artifacts.read_table(points)
+    if not isinstance(points_table, gpd.GeoDataFrame) or points_table.active_geometry_name is None:
+        raise McpToolError(
+            "invalid_argument",
+            "Points artifact does not contain point geometries",
+            "Pass a file of points through inspect_dataset first.",
+        )
+    if points_table.crs is None:
+        raise McpToolError(
+            "crs_missing",
+            "Points artifact does not declare a CRS",
+            "Pass the input file through inspect_dataset with its CRS first.",
+        )
+    if pyproj.CRS.from_user_input(points_table.crs) != WGS84:
+        points_table = points_table.to_crs(WGS84)
+
+    valid_mask = ~(points_table.geometry.isna() | points_table.geometry.is_empty)
+    valid_count = int(valid_mask.sum())
+    missing_coord_count = len(points_table) - valid_count
+    if valid_count == 0:
+        raise McpToolError(
+            "invalid_argument",
+            "Points artifact contains no rows with valid coordinates",
+            "Provide a points file with at least one row that has valid coordinates.",
+        )
+
+    valid_points = points_table.loc[valid_mask]
+    if not set(valid_points.geometry.geom_type.unique()) <= {"Point"}:
+        raise McpToolError(
+            "invalid_argument",
+            "Points artifact contains MultiPoint or non-Point geometries",
+            "Provide single Point features before running enrich_points.",
+        )
+
+    # Check chaining Table 2 (overwrite previously added columns; refuse user column collisions)
+    existing_attr_cols = _attribute_columns(points_table)
+    existing_attr_set = set(existing_attr_cols)
+    existing_all_cols = {str(col) for col in points_table.columns}
+    previously_added = collect_added_columns(workspace.artifacts, points)
+
+    metric_columns: list[tuple[PointMetric, str]] = []
+    target_columns: list[str] = []
+    overwrite_map: dict[str, bool] = {}
+    for metric in metric_list:
+        if metric == "population_in_radius":
+            assert resolved_radius_m is not None
+            col_name = population_radius_column(resolved_radius_m)
+        else:
+            col_name = "nearest_building_distance"
+
+        if col_name in existing_all_cols:
+            if col_name in previously_added and col_name in existing_attr_set:
+                overwrite_map[col_name] = True
+            else:
+                raise McpToolError(
+                    "invalid_argument",
+                    f"Column '{col_name}' already exists in the input file",
+                    f"Rename '{col_name}' in the input file before running enrich_points so existing data is not replaced.",
+                )
+        else:
+            overwrite_map[col_name] = False
+        metric_columns.append((metric, col_name))
+        target_columns.append(col_name)
+
+    # Select covering datasets and check point/buffer coverage BEFORE computing.
+    selected_datasets: dict[str, LoadedDataset] = {}
+    warnings_list: list[ToolWarning] = []
+    if missing_coord_count > 0:
+        warnings_list.append(
+            ToolWarning(
+                code="rows_without_coordinates",
+                message=(
+                    f"{missing_coord_count} row(s) have missing coordinates and "
+                    "were skipped; their enriched values are null."
+                ),
+            )
+        )
+
+    for metric in metric_list:
+        if metric == "population_in_radius":
+            assert resolved_radius_m is not None
+            pop_ds = manifest.select_covering_dataset_for_points(
+                "population",
+                valid_points,
+                prefer_finest=True,
+            )
+            selected_datasets["population"] = pop_ds
+            buf_warning = check_buffer_coverage(valid_points, resolved_radius_m, pop_ds)
+            if buf_warning is not None:
+                warnings_list.append(buf_warning)
+        elif metric == "nearest_building":
+            bld_ds = manifest.select_covering_dataset_for_points("buildings", valid_points)
+            selected_datasets["buildings"] = bld_ds
+
+    is_private = is_derived_private(workspace.artifacts, [points])
+    final_attr_cols = list(existing_attr_cols) + [
+        c for c in target_columns if c not in existing_attr_set
+    ]
+    _, column_name_map = sanitize_column_names(final_attr_cols, private=is_private)
+
+    step_arguments: dict[str, Any] = {
+        "points": points,
+        "metrics": metric_list,
+    }
+    if resolved_radius_m is not None:
+        step_arguments["radius_m"] = resolved_radius_m
+
+    step_inputs: dict[str, str] = {"points": points_artifact_id}
+    step_datasets: dict[str, str] = {}
+    if "population" in selected_datasets:
+        step_inputs["population"] = selected_datasets["population"].sha256
+        step_datasets["population"] = selected_datasets["population"].dataset_id
+    if "buildings" in selected_datasets:
+        step_inputs["buildings"] = selected_datasets["buildings"].sha256
+        step_datasets["buildings"] = selected_datasets["buildings"].dataset_id
+
+    step = StepRecord(
+        tool="enrich_points",
+        arguments=step_arguments,
+        inputs=step_inputs,
+        datasets=step_datasets or None,
+        library_version=gigaspatial.__version__,
+        column_name_map=column_name_map or None,
+        added_columns=target_columns,
+    )
+    artifact_id = compute_artifact_id(step)
+    uri = format_artifact_uri(artifact_id)
+
+    cached = _load_cached_result(workspace, uri, EnrichPointsResult)
+    if cached is not None:
+        return cached
+
+    # Run enrichment on valid points only, keeping all user columns and IDs intact.
+    work_data: dict[str, Any] = {"_row": list(range(valid_count))}
+    for col_name in target_columns:
+        if overwrite_map[col_name]:
+            work_data[col_name] = points_table.loc[valid_mask, col_name].to_numpy()
+
+    work_gdf = gpd.GeoDataFrame(
+        work_data,
+        geometry=valid_points.geometry.to_numpy(),
+        crs=WGS84,
+    )
+    pois = PoiViewGenerator(
+        work_gdf,
+        poi_id_column="_row",
+        data_store=manifest.data_store,
+    )
+    enriched = points_table.copy()
+
+    minx, miny, maxx, maxy = valid_points.total_bounds
+    raw_bbox = (float(minx), float(miny), float(maxx), float(maxy))
+    effective_bbox = round_bbox_outwards(raw_bbox) if is_private else raw_bbox
+    fits_utm = fits_utm_extent(*effective_bbox)
+
+    for metric, col_name in metric_columns:
+        if metric == "population_in_radius":
+            assert resolved_radius_m is not None
+            pop_ds = selected_datasets["population"]
+            try:
+                pop_tif = TifProcessor(pop_ds.path, data_store=manifest.data_store)
+            except Exception as err:
+                raise McpToolError(
+                    "invalid_file",
+                    f"Could not open population raster '{pop_ds.dataset_id}'",
+                    "Verify the GeoTIFF file in the data directory is readable.",
+                ) from err
+            try:
+                if fits_utm:
+                    pois.map_rasters(
+                        pop_tif,
+                        stat="sum",
+                        output_column=col_name,
+                        map_radius_meters=resolved_radius_m,
+                        all_touched=True,
+                        overwrite=overwrite_map[col_name],
+                    )
+                    pop_vals = pois.view[col_name].to_numpy(dtype=float)
+                else:
+                    buffered = buffer_geometries_meters(
+                        work_gdf[["_row", "geometry"]],
+                        resolved_radius_m,
+                        force_local_aeqd=True,
+                    )
+                    zones = ZonalViewGenerator(
+                        buffered,
+                        zone_id_column="_row",
+                        data_store=manifest.data_store,
+                    )
+                    zones.map_rasters(
+                        pop_tif,
+                        stat="sum",
+                        output_column=col_name,
+                        all_touched=True,
+                    )
+                    pop_vals = zones.view[col_name].to_numpy(dtype=float)
+            finally:
+                pop_tif.cleanup()
+
+            enriched[col_name] = np.nan
+            enriched.loc[valid_mask, col_name] = pop_vals
+        elif metric == "nearest_building":
+            bld_ds = selected_datasets["buildings"]
+            buildings_gdf = _read_manifest_vector(manifest, bld_ds)
+            buildings_gdf = buildings_gdf.loc[
+                ~(buildings_gdf.geometry.isna() | buildings_gdf.geometry.is_empty)
+            ]
+            buildings_geom = buildings_gdf[[buildings_gdf.active_geometry_name]]
+            pois.map_nearest_points(
+                buildings_geom,
+                output_prefix="nearest_building",
+                overwrite=overwrite_map[col_name],
+            )
+            dist_vals = pois.view[col_name].to_numpy(dtype=float)
+            enriched[col_name] = np.nan
+            enriched.loc[valid_mask, col_name] = dist_vals
+
+    datasets_used = [
+        selected_datasets[_POINT_METRIC_ROLES[m]].to_dataset_used()
+        for m in metric_list
+    ]
+    derived_from = [points, *(d.dataset_id for d in datasets_used)]
+
+    prior_name_map = collect_column_name_map(workspace.artifacts, points)
+    units = _collect_existing_units(points_summary, prior_name_map)
+    for metric, col_name in metric_columns:
+        if metric == "population_in_radius":
+            pop_ds = selected_datasets["population"]
+            units[col_name] = pop_ds.entry.unit or "people"
+        elif metric == "nearest_building":
+            units[col_name] = "m"
+
+    source_label = _points_source_label(workspace, points, points_summary)
+    title = _build_enrich_points_title(source_label, metric_list, resolved_radius_m)
+    coord_cols = _collect_lineage_coordinate_columns(workspace, points, points_table)
+
+    built = build_artifact_summary(
+        enriched,
+        uri=uri,
+        kind="points",
+        title=title,
+        private=is_private,
+        data_path=f"artifacts/{artifact_id}/{DATA_PARQUET_FILENAME}",
+        script_path=f"artifacts/{artifact_id}/{SCRIPT_FILENAME}",
+        derived_from=derived_from,
+        units=units,
+        coordinate_columns=coord_cols,
+        geometry_type="Point",
+        crs="EPSG:4326",
+    )
+    script_text = render_step_script(
+        workspace,
+        manifest,
+        step=step,
+        summary=built.summary,
+    )
+    result = EnrichPointsResult(
+        artifact=built.summary,
+        point_count=valid_count,
+        radius_m=resolved_radius_m,
+        datasets=datasets_used,
+        warnings=warnings_list,
+    )
+
+    saved = workspace.artifacts.save_table_artifact(
+        step=step,
+        df=enriched,
+        summary=built.summary,
+        result=result,
+        script=script_text,
+    )
+    if saved != built.summary:
+        stored_res = _load_cached_result(workspace, uri, EnrichPointsResult)
         if stored_res is not None:
             return stored_res
         return result.model_copy(update={"artifact": saved})

@@ -135,5 +135,55 @@
       "type": "object"
     },
     "name": "build_h3_view"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Add to each point the population within a radius, or the straight-line distance to the nearest building.",
+    "inputSchema": {
+      "properties": {
+        "metrics": {
+          "items": {
+            "enum": [
+              "population_in_radius",
+              "nearest_building"
+            ],
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "type": "array"
+        },
+        "points": {
+          "description": "Points artifact URI.",
+          "pattern": "^gigaspatial://artifacts/[0-9a-f]{16}$",
+          "type": "string"
+        },
+        "radius_m": {
+          "anyOf": [
+            {
+              "maximum": 20000,
+              "minimum": 100,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Metres. Required for population_in_radius."
+        }
+      },
+      "required": [
+        "points",
+        "metrics"
+      ],
+      "type": "object"
+    },
+    "name": "enrich_points"
   }
 ]

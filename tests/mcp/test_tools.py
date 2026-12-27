@@ -1,4 +1,4 @@
-"""Tests for offline list_catalog, inspect_dataset, and build_h3_view tool logic (no mcp package needed)."""
+"""Tests for offline list_catalog, inspect_dataset, build_h3_view, and enrich_points tool logic (no mcp package needed)."""
 
 from __future__ import annotations
 
@@ -12,11 +12,18 @@ import pyproj
 import pytest
 import rasterio
 from rasterio.mask import mask as rasterio_mask
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, MultiPoint, Point, Polygon
 
+from gigaspatial.mcp.crs import buffer_geometries_meters
 from gigaspatial.mcp.errors import McpToolError
-from gigaspatial.mcp.tools import run_build_h3_view, run_inspect_dataset, run_list_catalog
+from gigaspatial.mcp.tools import (
+    run_build_h3_view,
+    run_enrich_points,
+    run_inspect_dataset,
+    run_list_catalog,
+)
 from gigaspatial.mcp.workspace import Workspace
+from gigaspatial.processing.geodesy import haversine
 from tests.mcp.conftest import (
     PRIVATE_MARKERS,
     SECTOR_BOUNDARY_POLYGON,
@@ -694,3 +701,700 @@ def test_build_h3_view_refuses_out_of_coverage_and_invalid_inputs_without_artifa
                 metrics=["population"],
             )
         assert exc_info.value.code == "invalid_argument"
+
+
+# ----- enrich_points tests
+
+
+def _write_schools_csv(path: Path, *, rows: int = 6, include_missing: bool = False) -> Path:
+    coords = [
+        (-1.905, 30.085),
+        (-1.895, 30.095),
+        (-1.885, 30.105),
+        (-1.875, 30.115),
+        (-1.915, 30.125),
+        (-1.925, 30.135),
+    ][:rows]
+    data: dict[str, list] = {
+        "school_id": [f"SCH_{i}" for i in range(rows)],
+        "district": ["Gasabo"] * rows,
+        "latitude": [lat for lat, _ in coords],
+        "longitude": [lon for _, lon in coords],
+    }
+    if include_missing:
+        data["school_id"].append("SCH_MISSING")
+        data["district"].append("Gasabo")
+        data["latitude"].append(None)
+        data["longitude"].append(30.10)
+    pd.DataFrame(data).to_csv(path, index=False)
+    return path
+
+
+def _direct_buffered_rasterio_mask_sums(
+    tif_path: Path,
+    points_gdf: gpd.GeoDataFrame,
+    radius_m: float,
+) -> list[float]:
+    buffered = buffer_geometries_meters(points_gdf, radius_m)
+    out: list[float] = []
+    with rasterio.open(tif_path) as src:
+        for poly in buffered.geometry:
+            arr, _ = rasterio_mask(src, [poly], crop=True, filled=False, all_touched=True)
+            valid = arr.compressed()
+            out.append(float(valid.sum()) if len(valid) else math.nan)
+    return out
+
+
+def test_enrich_points_population_and_nearest_building_accuracy_privacy_and_cache(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    _write_schools_csv(ws.root / "inputs" / "schools.csv", rows=6)
+    insp = run_inspect_dataset(ws, file_name="schools.csv")
+
+    res = run_enrich_points(
+        ws,
+        manifest,
+        points=insp.artifact.uri,
+        metrics=["population_in_radius", "nearest_building"],
+        radius_m=1000,
+    )
+
+    art = res.artifact
+    assert art.kind == "points"
+    assert art.private is True
+    assert art.crs == "EPSG:4326"
+    assert art.geometry_type == "Point"
+    assert art.row_count == 6
+    assert res.point_count == 6
+    assert res.radius_m == 1000.0
+    assert res.warnings == []
+    assert "centroid" in art.title.lower()
+    assert art.script_path is not None
+    assert (ws.root / art.script_path).is_file()
+    assert art.derived_from == [
+        insp.artifact.uri,
+        "worldpop-rwa-2025-100m",
+        "vida-rwa-buildings",
+    ]
+    assert [d.dataset_id for d in res.datasets] == [
+        "worldpop-rwa-2025-100m",
+        "vida-rwa-buildings",
+    ]
+
+    # Stored table keeps all user columns (restored school_id, no poi_id, no nearest_building_id)
+    stored = ws.artifacts.read_table(art.uri)
+    assert isinstance(stored, gpd.GeoDataFrame)
+    assert stored.crs == pyproj.CRS.from_epsg(4326)
+    assert "school_id" in stored.columns
+    assert "poi_id" not in stored.columns
+    assert "nearest_building_id" not in stored.columns
+    assert "population_1000m" in stored.columns
+    assert "nearest_building_distance" in stored.columns
+    assert stored["school_id"].tolist() == [f"SCH_{i}" for i in range(6)]
+
+    # Independent ground truth for population_1000m and nearest_building_distance
+    expected_pops = _direct_buffered_rasterio_mask_sums(
+        data_dir / "population" / "worldpop_2025_100m.tif",
+        stored,
+        1000.0,
+    )
+    assert stored["population_1000m"].tolist() == pytest.approx(expected_pops, rel=1e-5)
+
+    bld_gdf = gpd.read_parquet(data_dir / "buildings" / "rwa_centroids.parquet")
+    expected_dists = [
+        float(
+            haversine(
+                pt.y,
+                pt.x,
+                bld_gdf.geometry.y.to_numpy(),
+                bld_gdf.geometry.x.to_numpy(),
+            ).min()
+        )
+        for pt in stored.geometry
+    ]
+    assert stored["nearest_building_distance"].tolist() == pytest.approx(expected_dists, rel=1e-6)
+
+    # Summary stats: >= 5 points -> sum/mean/median present, min/max None, units set
+    cols = {c.name: c for c in art.columns}
+    pop_col = cols["population_1000m"]
+    assert pop_col.unit == "people"
+    assert pop_col.stats is not None
+    assert pop_col.stats.median == pytest.approx(float(stored["population_1000m"].median()))
+    assert pop_col.stats.min is None
+    assert pop_col.stats.max is None
+
+    dist_col = cols["nearest_building_distance"]
+    assert dist_col.unit == "m"
+    assert dist_col.stats is not None
+    assert dist_col.stats.median == pytest.approx(
+        float(stored["nearest_building_distance"].median())
+    )
+    assert dist_col.stats.min is None
+    assert dist_col.stats.max is None
+
+    # Cache hit: repeating with float 1000.0 hits the same artifact without recomputing
+    def _should_not_run(*args, **kwargs):
+        raise AssertionError("Cache hit must return stored result.json without recomputing")
+
+    monkeypatch.setattr("gigaspatial.mcp.tools.PoiViewGenerator", _should_not_run)
+    cached = run_enrich_points(
+        ws,
+        manifest,
+        points=insp.artifact.uri,
+        metrics=["population_in_radius", "nearest_building"],
+        radius_m=1000.0,
+    )
+    assert cached == res
+
+
+def test_enrich_points_fewer_than_five_points_hides_stats(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    _write_schools_csv(ws.root / "inputs" / "four_schools.csv", rows=4)
+    insp = run_inspect_dataset(ws, file_name="four_schools.csv")
+    res = run_enrich_points(
+        ws,
+        manifest,
+        points=insp.artifact.uri,
+        metrics=["population_in_radius", "nearest_building"],
+        radius_m=500,
+    )
+    assert res.point_count == 4
+    cols = {c.name: c for c in res.artifact.columns}
+    assert cols["population_500m"].stats is None
+    assert cols["nearest_building_distance"].stats is None
+
+
+def test_enrich_points_chaining_table_1_input_kinds_and_unknown_uri(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    """Covers every row of the first chaining table in spec.md."""
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # Row 1a: points artifact from inspect_dataset -> new artifact, input unchanged
+    _write_schools_csv(ws.root / "inputs" / "schools.csv", rows=6)
+    insp = run_inspect_dataset(ws, file_name="schools.csv")
+    insp_before = ws.artifacts.read_table(insp.artifact.uri)
+
+    step1 = run_enrich_points(
+        ws,
+        manifest,
+        points=insp.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000,
+    )
+    assert step1.artifact.uri != insp.artifact.uri
+    assert step1.artifact.kind == "points"
+    insp_after = ws.artifacts.read_table(insp.artifact.uri)
+    pd.testing.assert_frame_equal(insp_before, insp_after)
+    assert "population_1000m" not in insp_after.columns
+
+    # Row 1b: points artifact from enrich_points -> new artifact with both columns, input unchanged
+    step1_before = ws.artifacts.read_table(step1.artifact.uri)
+    step2 = run_enrich_points(
+        ws,
+        manifest,
+        points=step1.artifact.uri,
+        metrics=["nearest_building"],
+    )
+    assert step2.artifact.uri != step1.artifact.uri
+    assert step2.artifact.kind == "points"
+    assert step2.radius_m is None
+    step1_after = ws.artifacts.read_table(step1.artifact.uri)
+    pd.testing.assert_frame_equal(step1_before, step1_after)
+    assert "nearest_building_distance" not in step1_after.columns
+
+    step2_table = ws.artifacts.read_table(step2.artifact.uri)
+    assert "population_1000m" in step2_table.columns
+    assert "nearest_building_distance" in step2_table.columns
+    # Units from step 1 are preserved alongside step 2 units
+    step2_cols = {c.name: c for c in step2.artifact.columns}
+    assert step2_cols["population_1000m"].unit == "people"
+    assert step2_cols["nearest_building_distance"].unit == "m"
+
+    # Row 2: artifacts of other kinds (zones, table, h3_view) -> invalid_argument + hint naming kind
+    zones_gdf = gpd.GeoDataFrame(
+        {"district": ["Kigali"]},
+        geometry=[Polygon([(30.05, -1.95), (30.14, -1.95), (30.14, -1.86), (30.05, -1.86)])],
+        crs="EPSG:4326",
+    )
+    zones_gdf.to_file(ws.root / "inputs" / "zones.geojson", driver="GeoJSON")
+    zones_art = run_inspect_dataset(ws, file_name="zones.geojson").artifact
+
+    pd.DataFrame({"a": [1, 2, 3, 4, 5]}).to_parquet(ws.root / "inputs" / "plain.parquet")
+    table_art = run_inspect_dataset(ws, file_name="plain.parquet").artifact
+
+    h3_art = run_build_h3_view(
+        ws,
+        manifest,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=7,
+        metrics=["population"],
+    ).artifact
+
+    for wrong_art in (zones_art, table_art, h3_art):
+        with pytest.raises(McpToolError) as exc_info:
+            run_enrich_points(
+                ws,
+                manifest,
+                points=wrong_art.uri,
+                metrics=["nearest_building"],
+            )
+        assert exc_info.value.code == "invalid_argument"
+        assert exc_info.value.hint is not None
+        assert wrong_art.kind in exc_info.value.hint
+        assert "inspect_dataset" in exc_info.value.hint
+
+    # Row 3: unknown artifact URI -> unknown_dataset
+    for unknown_uri in (
+        "gigaspatial://artifacts/0000000000000000",
+        "gigaspatial://artifacts/not-valid",
+        "geoboundaries-rwa-sector",
+    ):
+        with pytest.raises(McpToolError) as exc_info:
+            run_enrich_points(
+                ws,
+                manifest,
+                points=unknown_uri,
+                metrics=["nearest_building"],
+            )
+        assert exc_info.value.code == "unknown_dataset"
+
+
+def test_enrich_points_chaining_table_2_column_overwrite_multi_radius_and_user_collision(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    """Covers every row of the second chaining table in spec.md."""
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    _write_schools_csv(ws.root / "inputs" / "schools.csv", rows=6)
+    insp = run_inspect_dataset(ws, file_name="schools.csv")
+
+    # First enrichment: population_1000m and nearest_building_distance
+    first_pop = run_enrich_points(
+        ws,
+        manifest,
+        points=insp.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000,
+    )
+
+    # Row 1 (population): re-enriching same metric and radius replaces column with no second copy
+    reenrich_pop = run_enrich_points(
+        ws,
+        manifest,
+        points=first_pop.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000,
+    )
+    assert reenrich_pop.artifact.uri != first_pop.artifact.uri
+    reenrich_pop_tbl = ws.artifacts.read_table(reenrich_pop.artifact.uri)
+    assert list(reenrich_pop_tbl.columns).count("population_1000m") == 1
+    assert reenrich_pop_tbl.columns.is_unique
+    pd.testing.assert_series_equal(
+        reenrich_pop_tbl["population_1000m"],
+        ws.artifacts.read_table(first_pop.artifact.uri)["population_1000m"],
+    )
+
+    # Row 1 (nearest_building): re-enriching nearest_building also replaces cleanly
+    first_bld = run_enrich_points(
+        ws,
+        manifest,
+        points=first_pop.artifact.uri,
+        metrics=["nearest_building"],
+    )
+    reenrich_bld = run_enrich_points(
+        ws,
+        manifest,
+        points=first_bld.artifact.uri,
+        metrics=["nearest_building"],
+    )
+    assert reenrich_bld.artifact.uri != first_bld.artifact.uri
+    reenrich_bld_tbl = ws.artifacts.read_table(reenrich_bld.artifact.uri)
+    assert list(reenrich_bld_tbl.columns).count("nearest_building_distance") == 1
+    assert "population_1000m" in reenrich_bld_tbl.columns
+
+    # Row 2: enriching with another radius keeps both columns
+    second_radius = run_enrich_points(
+        ws,
+        manifest,
+        points=first_pop.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=500,
+    )
+    second_radius_tbl = ws.artifacts.read_table(second_radius.artifact.uri)
+    assert "population_1000m" in second_radius_tbl.columns
+    assert "population_500m" in second_radius_tbl.columns
+    assert list(second_radius_tbl.columns).count("population_1000m") == 1
+    assert list(second_radius_tbl.columns).count("population_500m") == 1
+
+    # Row 3: column belongs to the user's own file -> invalid_argument + rename hint
+    user_collision_df = pd.DataFrame(
+        {
+            "school_id": [f"U{i}" for i in range(6)],
+            "population_1000m": [10, 20, 30, 40, 50, 60],
+            "nearest_building_distance": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "latitude": [-1.905, -1.895, -1.885, -1.875, -1.915, -1.925],
+            "longitude": [30.085, 30.095, 30.105, 30.115, 30.125, 30.135],
+        }
+    )
+    user_collision_df.to_csv(ws.root / "inputs" / "colliding.csv", index=False)
+    insp_col = run_inspect_dataset(ws, file_name="colliding.csv")
+    artifacts_before = {s.uri for s in ws.artifacts.list_summaries()}
+
+    with pytest.raises(McpToolError) as exc_pop:
+        run_enrich_points(
+            ws,
+            manifest,
+            points=insp_col.artifact.uri,
+            metrics=["population_in_radius"],
+            radius_m=1000,
+        )
+    assert exc_pop.value.code == "invalid_argument"
+    assert exc_pop.value.hint is not None and "rename" in exc_pop.value.hint.lower()
+
+    with pytest.raises(McpToolError) as exc_bld:
+        run_enrich_points(
+            ws,
+            manifest,
+            points=insp_col.artifact.uri,
+            metrics=["nearest_building"],
+        )
+    assert exc_bld.value.code == "invalid_argument"
+    assert exc_bld.value.hint is not None and "rename" in exc_bld.value.hint.lower()
+    assert {s.uri for s in ws.artifacts.list_summaries()} == artifacts_before
+
+    # Enriching with a non-colliding radius succeeds, and downstream collision on
+    # the user's original population_1000m column is STILL refused!
+    safe_step = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_col.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=500,
+    )
+    assert "population_500m" in ws.artifacts.read_table(safe_step.artifact.uri).columns
+    assert ws.artifacts.read_table(safe_step.artifact.uri)["population_1000m"].tolist() == [
+        10,
+        20,
+        30,
+        40,
+        50,
+        60,
+    ]
+    with pytest.raises(McpToolError) as exc_downstream:
+        run_enrich_points(
+            ws,
+            manifest,
+            points=safe_step.artifact.uri,
+            metrics=["population_in_radius"],
+            radius_m=1000,
+        )
+    assert exc_downstream.value.code == "invalid_argument"
+    assert exc_downstream.value.hint is not None and "rename" in exc_downstream.value.hint.lower()
+
+
+def test_enrich_points_refuses_out_of_coverage_before_computing_and_warns_on_buffer_crossing(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # 1. Partial coverage (1 inside, 2 in the L-shape cutout inside bbox) -> out_of_coverage
+    pd.DataFrame(
+        {
+            "facility_id": ["MARKER_ID_0", "MARKER_ID_1", "MARKER_ID_2"],
+            "latitude": [-1.90, -1.70, -1.65],
+            "longitude": [30.08, 30.30, 30.35],
+        }
+    ).to_csv(ws.root / "inputs" / "partial.csv", index=False)
+    insp_partial = run_inspect_dataset(ws, file_name="partial.csv")
+    artifacts_before = {s.uri for s in ws.artifacts.list_summaries()}
+
+    def _should_not_compute(*args, **kwargs):
+        raise AssertionError("Coverage check must refuse before creating PoiViewGenerator")
+
+    monkeypatch.setattr("gigaspatial.mcp.tools.PoiViewGenerator", _should_not_compute)
+
+    with pytest.raises(McpToolError) as exc_info:
+        run_enrich_points(
+            ws,
+            manifest,
+            points=insp_partial.artifact.uri,
+            metrics=["population_in_radius", "nearest_building"],
+            radius_m=1000,
+        )
+    assert exc_info.value.code == "out_of_coverage"
+    err_text = str(exc_info.value)
+    assert "2 points" in err_text
+    assert "Rwanda" in err_text
+    assert "MARKER_ID_" not in err_text
+    assert "30.3" not in err_text
+    assert {s.uri for s in ws.artifacts.list_summaries()} == artifacts_before
+
+    monkeypatch.undo()
+
+    # 2. All points inside coverage, but 1 point near west edge has 5 km buffer crossing out
+    pd.DataFrame(
+        {
+            "facility_id": ["deep_1", "deep_2", "deep_3", "deep_4", "edge_1"],
+            "latitude": [-1.90, -1.91, -1.92, -1.93, -1.90],
+            "longitude": [30.10, 30.11, 30.12, 30.13, 30.001],
+        }
+    ).to_csv(ws.root / "inputs" / "near_edge.csv", index=False)
+    insp_edge = run_inspect_dataset(ws, file_name="near_edge.csv")
+    res_edge = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_edge.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=5000,
+    )
+    buf_warnings = [w for w in res_edge.warnings if w.code == "buffer_crosses_coverage"]
+    assert len(buf_warnings) == 1
+    assert "1" in buf_warnings[0].message
+
+
+def test_enrich_points_privacy_markers_missing_coords_and_special_user_columns(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # 1. Private marker CSV with >64-char column leaks zero markers in result, summary, or script
+    _, long_col = write_private_marker_csv(
+        ws.root / "inputs" / "private.csv",
+        include_long_column=True,
+    )
+    assert long_col is not None
+    insp_priv = run_inspect_dataset(ws, file_name="private.csv")
+    res_priv = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_priv.artifact.uri,
+        metrics=["population_in_radius", "nearest_building"],
+        radius_m=1000,
+    )
+    payload = json.dumps(res_priv.model_dump(mode="json"))
+    for marker in PRIVATE_MARKERS:
+        assert marker not in payload
+    step = ws.artifacts.read_step(res_priv.artifact.uri)
+    assert step.column_name_map == {"column_1": long_col}
+    assert step.added_columns == ["population_1000m", "nearest_building_distance"]
+
+    # 2. Missing-coordinate rows are skipped during computation and preserved as NaN
+    _write_schools_csv(ws.root / "inputs" / "with_missing.csv", rows=5, include_missing=True)
+    insp_miss = run_inspect_dataset(ws, file_name="with_missing.csv")
+    res_miss = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_miss.artifact.uri,
+        metrics=["population_in_radius", "nearest_building"],
+        radius_m=1000,
+    )
+    assert res_miss.artifact.row_count == 6
+    assert res_miss.point_count == 5
+    assert any(w.code == "rows_without_coordinates" for w in res_miss.warnings)
+    miss_tbl = ws.artifacts.read_table(res_miss.artifact.uri)
+    assert len(miss_tbl) == 6
+    assert pd.isna(miss_tbl["population_1000m"].iloc[5])
+    assert pd.isna(miss_tbl["nearest_building_distance"].iloc[5])
+    assert miss_tbl["population_1000m"].iloc[:5].notna().all()
+    assert miss_tbl["nearest_building_distance"].iloc[:5].notna().all()
+    # 5 valid non-null values -> stats still computed for private artifact
+    miss_cols = {c.name: c for c in res_miss.artifact.columns}
+    assert miss_cols["population_1000m"].null_count == 1
+    assert miss_cols["population_1000m"].stats is not None
+    assert miss_cols["population_1000m"].stats.median is not None
+
+    # 3. User columns named poi_id (even duplicated) and nearest_building_id stay untouched,
+    # and GeoJSON without latitude/longitude does not gain spurious coordinate columns.
+    special_gdf = gpd.GeoDataFrame(
+        {
+            "poi_id": ["dup", "dup"],
+            "nearest_building_id": ["user_b1", "user_b2"],
+        },
+        geometry=[Point(30.09, -1.90), Point(30.11, -1.89)],
+        crs="EPSG:4326",
+    )
+    special_gdf.to_file(ws.root / "inputs" / "special.geojson", driver="GeoJSON")
+    insp_special = run_inspect_dataset(ws, file_name="special.geojson")
+    res_special = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_special.artifact.uri,
+        metrics=["nearest_building"],
+    )
+    special_tbl = ws.artifacts.read_table(res_special.artifact.uri)
+    assert special_tbl["poi_id"].tolist() == ["dup", "dup"]
+    assert special_tbl["nearest_building_id"].tolist() == ["user_b1", "user_b2"]
+    assert "latitude" not in special_tbl.columns
+    assert "longitude" not in special_tbl.columns
+    assert "nearest_building_distance" in special_tbl.columns
+
+    # 4. Auto-detected non-standard CSV coordinate columns (lat(s), long(e)) stay protected
+    pd.DataFrame(
+        {
+            "school_id": [f"A{i}" for i in range(6)],
+            "lat(s)": [-1.905, -1.895, -1.885, -1.875, -1.915, -1.925],
+            "long(e)": [30.085, 30.095, 30.105, 30.115, 30.125, 30.135],
+        }
+    ).to_csv(ws.root / "inputs" / "alt_coords.csv", index=False)
+    insp_alt = run_inspect_dataset(ws, file_name="alt_coords.csv")
+    res_alt = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_alt.artifact.uri,
+        metrics=["nearest_building"],
+    )
+    alt_cols = {c.name: c for c in res_alt.artifact.columns}
+    assert alt_cols["lat(s)"].stats is None and alt_cols["lat(s)"].values is None
+    assert alt_cols["long(e)"].stats is None and alt_cols["long(e)"].values is None
+
+    # 5. Sub-micro fractional radius stays distinct from integer radius without truncation
+    frac1 = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_alt.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000,
+    )
+    frac2 = run_enrich_points(
+        ws,
+        manifest,
+        points=frac1.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000.0000004,
+    )
+    frac_tbl = ws.artifacts.read_table(frac2.artifact.uri)
+    assert "population_1000m" in frac_tbl.columns
+    assert "population_1000.0000004m" in frac_tbl.columns
+
+
+@pytest.mark.parametrize("buildings_encoding", ["WKB", "geoarrow"])
+def test_enrich_points_read_only_data_dir_parity(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    buildings_encoding: str,
+):
+    data_dir = write_h3_data_bundle(
+        tmp_path / "data",
+        l_shaped_coverage_polygon,
+        buildings_encoding=buildings_encoding,  # type: ignore[arg-type]
+    )
+
+    ws_rw = Workspace(tmp_path / "ws_rw", data_dir=data_dir)
+    manifest_rw = ws_rw.load_manifest()
+    _write_schools_csv(ws_rw.root / "inputs" / "schools.csv", rows=6)
+    insp_rw = run_inspect_dataset(ws_rw, file_name="schools.csv")
+    rw_res = run_enrich_points(
+        ws_rw,
+        manifest_rw,
+        points=insp_rw.artifact.uri,
+        metrics=["population_in_radius", "nearest_building"],
+        radius_m=1000,
+    )
+
+    with readonly_tree(data_dir):
+        ws_ro = Workspace(tmp_path / "ws_ro", data_dir=data_dir)
+        manifest_ro = ws_ro.load_manifest()
+        _write_schools_csv(ws_ro.root / "inputs" / "schools.csv", rows=6)
+        insp_ro = run_inspect_dataset(ws_ro, file_name="schools.csv")
+        ro_res = run_enrich_points(
+            ws_ro,
+            manifest_ro,
+            points=insp_ro.artifact.uri,
+            metrics=["population_in_radius", "nearest_building"],
+            radius_m=1000,
+        )
+
+    assert ro_res == rw_res
+    pd.testing.assert_frame_equal(
+        ws_rw.artifacts.read_table(rw_res.artifact.uri),
+        ws_ro.artifacts.read_table(ro_res.artifact.uri),
+    )
+
+
+def test_enrich_points_argument_validation(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    _write_schools_csv(ws.root / "inputs" / "schools.csv", rows=6)
+    insp = run_inspect_dataset(ws, file_name="schools.csv")
+
+    # population_in_radius requires radius_m
+    with pytest.raises(McpToolError) as exc_info:
+        run_enrich_points(ws, manifest, points=insp.artifact.uri, metrics=["population_in_radius"])
+    assert exc_info.value.code == "invalid_argument"
+
+    # nearest_building alone rejects radius_m
+    with pytest.raises(McpToolError) as exc_info:
+        run_enrich_points(
+            ws,
+            manifest,
+            points=insp.artifact.uri,
+            metrics=["nearest_building"],
+            radius_m=1000,
+        )
+    assert exc_info.value.code == "invalid_argument"
+
+    # Out-of-bounds radius_m
+    for bad_radius in (50.0, 25_000.0, float("nan"), True):
+        with pytest.raises(McpToolError) as exc_info:
+            run_enrich_points(
+                ws,
+                manifest,
+                points=insp.artifact.uri,
+                metrics=["population_in_radius"],
+                radius_m=bad_radius,  # type: ignore[arg-type]
+            )
+        assert exc_info.value.code == "invalid_argument"
+
+    # Duplicate or empty metrics
+    for bad_metrics in ([], ["nearest_building", "nearest_building"]):
+        with pytest.raises(McpToolError) as exc_info:
+            run_enrich_points(
+                ws,
+                manifest,
+                points=insp.artifact.uri,
+                metrics=bad_metrics,  # type: ignore[arg-type]
+            )
+        assert exc_info.value.code == "invalid_argument"
+
+    # MultiPoint geometry is refused cleanly with invalid_argument
+    mp_gdf = gpd.GeoDataFrame(
+        {"name": ["cluster"]},
+        geometry=[MultiPoint([Point(30.08, -1.90), Point(30.09, -1.90)])],
+        crs="EPSG:4326",
+    )
+    mp_gdf.to_file(ws.root / "inputs" / "multipoint.geojson", driver="GeoJSON")
+    insp_mp = run_inspect_dataset(ws, file_name="multipoint.geojson")
+    with pytest.raises(McpToolError) as exc_info:
+        run_enrich_points(ws, manifest, points=insp_mp.artifact.uri, metrics=["nearest_building"])
+    assert exc_info.value.code == "invalid_argument"

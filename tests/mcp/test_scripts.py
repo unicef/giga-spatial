@@ -14,7 +14,11 @@ from shapely.geometry import Point, Polygon
 
 import gigaspatial
 from gigaspatial.mcp.scripts import render_artifact_script
-from gigaspatial.mcp.tools import run_build_h3_view, run_inspect_dataset
+from gigaspatial.mcp.tools import (
+    run_build_h3_view,
+    run_enrich_points,
+    run_inspect_dataset,
+)
 from gigaspatial.mcp.workspace import Workspace
 from tests.mcp.conftest import (
     PRIVATE_MARKERS,
@@ -485,3 +489,281 @@ def test_script_and_tool_agree_on_naive_projected_buildings_zone_id_and_bowtie_p
     script_df = pd.read_parquet(ws.root / "h3_view.parquet")
     tool_df = ws.artifacts.read_table(res.artifact.uri)
     pd.testing.assert_frame_equal(script_df, tool_df)
+
+
+def _assert_geodataframes_equal(actual: gpd.GeoDataFrame, expected: gpd.GeoDataFrame) -> None:
+    assert list(actual.columns) == list(expected.columns)
+    assert actual.crs == expected.crs
+    assert actual.active_geometry_name == expected.active_geometry_name
+    geom_col = expected.active_geometry_name
+    pd.testing.assert_frame_equal(
+        actual.drop(columns=[geom_col]),
+        expected.drop(columns=[geom_col]),
+    )
+    assert actual.geometry.isna().tolist() == expected.geometry.isna().tolist()
+    valid = ~expected.geometry.isna()
+    for a_geom, e_geom in zip(actual.loc[valid].geometry, expected.loc[valid].geometry):
+        assert a_geom.equals_exact(e_geom, tolerance=1e-9)
+
+
+def test_three_step_chain_inspect_population_nearest_building_exports_one_runnable_script(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    ws_dir = tmp_path / "ws"
+    data_dir = write_h3_data_bundle(ws_dir / "data", l_shaped_coverage_polygon)
+    ws = Workspace(ws_dir)
+    manifest = ws.load_manifest()
+
+    # Private CSV with marker values, a >64-char column, and one missing-coordinate row
+    long_col = "x_" + "MARKER_LONG_" * 6
+    pd.DataFrame(
+        {
+            "school_id": [f"MARKER_ID_{i}" for i in range(6)],
+            "school_name": [f"MARKER_NAME_{i}" for i in range(6)],
+            "tier": ["public", "public", "public", "public", "public", "MARKER_RARE"],
+            "budget": [10111, 20222, 30333, 40444, 50555, 60666],
+            long_col: [1, 2, 3, 4, 5, 6],
+            "latitude": [-1.905, -1.895, -1.885, -1.875, -1.915, None],
+            "longitude": [30.085, 30.095, 30.105, 30.115, 30.125, 30.135],
+        }
+    ).to_csv(ws.root / "inputs" / "schools.csv", index=False)
+
+    # Step 1: inspect_dataset
+    step1 = run_inspect_dataset(ws, file_name="schools.csv")
+    # Step 2: enrich_points with population_in_radius
+    step2 = run_enrich_points(
+        ws,
+        manifest,
+        points=step1.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000,
+    )
+    # Step 3: enrich_points with nearest_building
+    step3 = run_enrich_points(
+        ws,
+        manifest,
+        points=step2.artifact.uri,
+        metrics=["nearest_building"],
+    )
+
+    script_text = ws.artifacts.read_script(step3.artifact.uri)
+    assert script_text is not None
+    tree = _assert_script_structure(script_text, workspace_root=ws.root)
+    assert 'DATA_DIR = "data"' in script_text
+    assert "schools.csv" in script_text
+    assert "worldpop_2025_100m.tif" in script_text
+    assert "rwa_centroids.parquet" in script_text
+    assert "centroid" in (ast.get_docstring(tree) or "").lower()
+
+    # Zero private row markers leak into the exported script
+    for marker in PRIVATE_MARKERS:
+        assert marker not in script_text
+
+    # One named variable per artifact in topological order
+    assigned_names = [
+        node.targets[0].id
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    ]
+    assert "points" in assigned_names
+    assert "enriched_points" in assigned_names
+    assert "enriched_points_2" in assigned_names
+
+    # Re-rendering from stored step.json + summary.json is byte-for-byte deterministic
+    assert render_artifact_script(ws, manifest, step3.artifact.uri) == script_text
+
+    # Run the single exported script with external sockets blocked and read-only data_dir
+    script_file = ws.root / step3.artifact.script_path
+    with readonly_tree(data_dir):
+        run_exported_script(script_file, cwd=ws.root, site_dir=tmp_path / "site")
+
+    # Only the final artifact table is written; intermediate steps stay in memory
+    assert not (ws.root / "points.parquet").exists()
+    assert not (ws.root / "enriched_points.parquet").exists()
+    script_gdf = gpd.read_parquet(ws.root / "enriched_points_2.parquet")
+    tool_gdf = ws.artifacts.read_table(step3.artifact.uri)
+    _assert_geodataframes_equal(script_gdf, tool_gdf)
+
+
+def test_enrich_points_multi_radius_and_reenrich_chain_script_agrees(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    pd.DataFrame(
+        {
+            "school_id": [f"S{i}" for i in range(6)],
+            "latitude": [-1.905, -1.895, -1.885, -1.875, -1.915, -1.925],
+            "longitude": [30.085, 30.095, 30.105, 30.115, 30.125, 30.135],
+        }
+    ).to_csv(ws.root / "inputs" / "schools.csv", index=False)
+
+    insp = run_inspect_dataset(ws, file_name="schools.csv")
+    e1 = run_enrich_points(
+        ws,
+        manifest,
+        points=insp.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000,
+    )
+    e2 = run_enrich_points(
+        ws,
+        manifest,
+        points=e1.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=500,
+    )
+    e3 = run_enrich_points(
+        ws,
+        manifest,
+        points=e2.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=1000,
+    )
+
+    script_text = ws.artifacts.read_script(e3.artifact.uri)
+    assert script_text is not None
+    _assert_script_structure(script_text, workspace_root=ws.root)
+    assert "POPULATION_RADIUS_M = 1000.0" in script_text
+    assert "POPULATION_RADIUS_M_2 = 500.0" in script_text
+    # POPULATION_FILE is defined once and reused
+    assert script_text.count("POPULATION_FILE =") == 1
+
+    run_exported_script(
+        ws.root / e3.artifact.script_path,
+        cwd=ws.root,
+        site_dir=tmp_path / "site",
+    )
+    script_gdf = gpd.read_parquet(ws.root / "enriched_points_3.parquet")
+    tool_gdf = ws.artifacts.read_table(e3.artifact.uri)
+    _assert_geodataframes_equal(script_gdf, tool_gdf)
+    assert list(script_gdf.columns).count("population_1000m") == 1
+    assert list(script_gdf.columns).count("population_500m") == 1
+
+
+def test_enrich_points_wide_extent_avoids_epsg3857_and_script_agrees(
+    tmp_path: Path,
+):
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+
+    from gigaspatial.core.io.local_data_store import LocalDataStore
+    from gigaspatial.mcp.paths import hash_path_in_store
+    from tests.mcp.conftest import write_coverage_geojson, write_manifest_json
+
+    # Wide 10-degree longitude coverage (> 6 deg UTM threshold)
+    wide_poly = Polygon([(20.0, -2.0), (30.0, -2.0), (30.0, 0.0), (20.0, 0.0), (20.0, -2.0)])
+    data_dir = tmp_path / "data"
+    write_coverage_geojson(data_dir / "coverage" / "wide.geojson", wide_poly)
+    pop_path = data_dir / "population" / "wide_pop.tif"
+    pop_path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.full((20, 100), 25.0, dtype=np.float32)
+    with rasterio.open(
+        pop_path,
+        "w",
+        driver="GTiff",
+        height=20,
+        width=100,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=from_origin(20.0, 0.0, 0.1, 0.1),
+        nodata=-99999.0,
+    ) as dst:
+        dst.write(arr, 1)
+
+    store = LocalDataStore(base_path=data_dir)
+    write_manifest_json(
+        data_dir,
+        [
+            {
+                "dataset_id": "wide-pop",
+                "kind": "population",
+                "title": "Wide Population",
+                "licence": "CC-BY-4.0",
+                "attribution": "Test",
+                "source_url": "https://example.org",
+                "path": "population/wide_pop.tif",
+                "sha256": hash_path_in_store(store, "population/wide_pop.tif"),
+                "crs": "EPSG:4326",
+                "unit": "people",
+                "nodata": -99999.0,
+                "year": 2025,
+                "resolution_m": 100.0,
+                "coverage_path": "coverage/wide.geojson",
+                "coverage_label": "WideRegion",
+            }
+        ],
+    )
+
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+    pd.DataFrame(
+        {
+            "site_id": ["W1", "W2", "W3", "W4", "W5"],
+            "latitude": [-1.0, -1.0, -1.0, -1.0, -1.0],
+            "longitude": [21.0, 23.0, 25.0, 27.0, 29.0],
+        }
+    ).to_csv(ws.root / "inputs" / "wide_pts.csv", index=False)
+
+    insp = run_inspect_dataset(ws, file_name="wide_pts.csv")
+    res = run_enrich_points(
+        ws,
+        manifest,
+        points=insp.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=5000,
+    )
+
+    script_text = ws.artifacts.read_script(res.artifact.uri)
+    assert script_text is not None
+    _assert_script_structure(script_text, workspace_root=ws.root)
+    assert "3857" not in script_text
+    assert "+proj=aeqd" in script_text
+
+    run_exported_script(
+        ws.root / res.artifact.script_path,
+        cwd=ws.root,
+        site_dir=tmp_path / "site",
+    )
+    script_gdf = gpd.read_parquet(ws.root / "enriched_points.parquet")
+    tool_gdf = ws.artifacts.read_table(res.artifact.uri)
+    _assert_geodataframes_equal(script_gdf, tool_gdf)
+
+    # Also test private bbox rounding boundary (raw span 5.92 deg <= 6.0, rounded 6.1 deg > 6.0):
+    # tool and script must both select AEQD and agree identically.
+    pd.DataFrame(
+        {
+            "site_id": ["B1", "B2", "B3", "B4", "B5"],
+            "latitude": [-1.0, -1.0, -1.0, -1.0, -1.0],
+            "longitude": [20.09, 21.5, 23.0, 24.5, 26.01],
+        }
+    ).to_csv(ws.root / "inputs" / "boundary_pts.csv", index=False)
+    insp_b = run_inspect_dataset(ws, file_name="boundary_pts.csv")
+    res_b = run_enrich_points(
+        ws,
+        manifest,
+        points=insp_b.artifact.uri,
+        metrics=["population_in_radius"],
+        radius_m=5000,
+    )
+    script_b = ws.artifacts.read_script(res_b.artifact.uri)
+    assert script_b is not None
+    assert "+proj=aeqd" in script_b
+    (ws.root / "enriched_points.parquet").unlink()
+    run_exported_script(
+        ws.root / res_b.artifact.script_path,
+        cwd=ws.root,
+        site_dir=tmp_path / "site2",
+    )
+    _assert_geodataframes_equal(
+        gpd.read_parquet(ws.root / "enriched_points.parquet"),
+        ws.artifacts.read_table(res_b.artifact.uri),
+    )

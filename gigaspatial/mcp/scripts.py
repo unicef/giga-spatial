@@ -15,10 +15,12 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import PurePosixPath
 from typing import Any, Optional
 
 from gigaspatial.mcp.artifacts import is_artifact_uri, walk_lineage_records
+from gigaspatial.mcp.crs import fits_utm_extent
 from gigaspatial.mcp.errors import McpToolError
 from gigaspatial.mcp.manifest import DataManifestStore, LoadedDataset
 from gigaspatial.mcp.models import ArtifactSummary, StepRecord
@@ -27,9 +29,24 @@ from gigaspatial.mcp.workspace import Workspace
 __all__ = [
     "LineageNode",
     "ScriptBuilder",
+    "format_radius_label",
+    "population_radius_column",
     "render_artifact_script",
     "render_step_script",
 ]
+
+
+def format_radius_label(radius_m: float) -> str:
+    """Format a radius in metres without trailing '.0', truncation, or scientific notation."""
+    val = float(radius_m)
+    if val.is_integer():
+        return str(int(val))
+    return format(Decimal(str(val)).normalize(), "f")
+
+
+def population_radius_column(radius_m: float) -> str:
+    """Return the canonical ``population_<radius>m`` output column name."""
+    return f"population_{format_radius_label(radius_m)}m"
 
 _RESERVED_VAR_NAMES: frozenset[str] = frozenset(
     {
@@ -101,6 +118,7 @@ class ScriptBuilder:
         self._setup_lines: list[str] = []
         self._has_inputs_store: bool = False
         self._has_data_store: bool = False
+        self._loaded_buildings_const: Optional[str] = None
 
         self._sections: list[list[str]] = []
         self._uri_vars: dict[str, str] = {}
@@ -155,6 +173,13 @@ class ScriptBuilder:
             self._setup_lines.append(f"data = LocalDataStore(base_path={const})")
             self._has_data_store = True
         return "data"
+
+    def mark_buildings_loaded(self, const_name: str) -> bool:
+        """Record ``const_name`` as the loaded buildings dataset; return True if already loaded."""
+        if self._loaded_buildings_const == const_name:
+            return True
+        self._loaded_buildings_const = const_name
+        return False
 
     def allocate_var(self, uri: str, preferred_name: str) -> str:
         """Allocate one unique variable name for ``uri``."""
@@ -459,6 +484,145 @@ def _render_build_h3_view(
         builder.add_section(print_lines)
 
 
+def _render_enrich_points(
+    builder: ScriptBuilder,
+    node: LineageNode,
+    manifest: Optional[DataManifestStore],
+    *,
+    is_final: bool,
+) -> None:
+    args = node.step.arguments
+    points_ref = str(args["points"])
+    metrics = [str(m) for m in args["metrics"]]
+    radius_m = float(args["radius_m"]) if args.get("radius_m") is not None else None
+
+    parent_var = builder.var_for(points_ref)
+    data_var = builder.ensure_data_store()
+
+    builder.add_import("import geopandas as gpd")
+    builder.add_import("import numpy as np")
+
+    has_population = "population_in_radius" in metrics
+    has_buildings = "nearest_building" in metrics
+
+    use_aeqd_buffer = False
+    if has_population and node.summary.bbox is not None:
+        west, south, east, north = node.summary.bbox
+        use_aeqd_buffer = not fits_utm_extent(west, south, east, north)
+
+    needs_poi_gen = has_buildings or (has_population and not use_aeqd_buffer)
+    if needs_poi_gen:
+        builder.add_gigaspatial_import("PoiViewGenerator")
+
+    load_lines: list[str] = []
+    pop_radius_const: Optional[str] = None
+    pop_col: Optional[str] = None
+
+    if has_population:
+        if radius_m is None:
+            raise McpToolError(
+                "invalid_argument",
+                "step.json is missing radius_m for population_in_radius",
+                "Verify step.json was created by enrich_points.",
+            )
+        pop_ds = _resolve_manifest_dataset(node, manifest, role="population")
+        builder.add_gigaspatial_import("TifProcessor")
+        pop_const = builder.add_constant("POPULATION_FILE", pop_ds.path)
+        pop_radius_const = builder.add_constant("POPULATION_RADIUS_M", radius_m)
+        pop_col = population_radius_column(radius_m)
+        load_lines.append(f"population = TifProcessor({pop_const}, data_store={data_var})")
+        if use_aeqd_buffer:
+            builder.add_import("import pyproj")
+            builder.add_third_party_from("shapely.ops", "transform")
+            builder.add_gigaspatial_import("ZonalViewGenerator")
+
+    if has_buildings:
+        bld_ds = _resolve_manifest_dataset(node, manifest, role="buildings")
+        builder.add_gigaspatial_import("read_dataset")
+        bld_const = builder.add_constant("BUILDINGS_FILE", bld_ds.path)
+        if not builder.mark_buildings_loaded(bld_const):
+            load_lines.append(f"buildings = read_dataset({bld_const}, data_store={data_var})")
+            load_lines.extend(
+                _emit_manifest_crs_lines("buildings", bld_ds.entry.crs, require_wgs84=True)
+            )
+            load_lines.append(
+                "buildings = buildings.loc[~(buildings.geometry.isna() | buildings.geometry.is_empty)]"
+            )
+            load_lines.append("buildings = buildings[[buildings.active_geometry_name]]")
+
+    if load_lines:
+        builder.add_section(load_lines)
+
+    var = builder.allocate_var(node.uri, "enriched_points")
+    valid_var = f"_{var}_valid"
+    work_var = f"_{var}_work"
+    pois_var = f"_{var}_pois"
+
+    step_lines: list[str] = [
+        f"{valid_var} = ~({parent_var}.geometry.isna() | {parent_var}.geometry.is_empty)",
+        f"{work_var} = gpd.GeoDataFrame(",
+        f'    {{"_row": list(range(int({valid_var}.sum())))}},',
+        f"    geometry={parent_var}.loc[{valid_var}].geometry.to_numpy(),",
+        '    crs="EPSG:4326",',
+        ")",
+    ]
+    if needs_poi_gen:
+        step_lines.append(
+            f'{pois_var} = PoiViewGenerator({work_var}, poi_id_column="_row", data_store={data_var})'
+        )
+    step_lines.append(f"{var} = {parent_var}.copy()")
+
+    for metric in metrics:
+        if metric == "population_in_radius":
+            assert pop_col is not None and pop_radius_const is not None
+            col_lit = _py_literal(pop_col)
+            if use_aeqd_buffer:
+                buf_var = f"_{var}_buffers"
+                zones_var = f"_{var}_zones"
+                step_lines.extend(
+                    [
+                        f"{buf_var} = []",
+                        f"for _geom in {work_var}.geometry:",
+                        '    _aeqd = pyproj.CRS.from_proj4(f"+proj=aeqd +lat_0={_geom.y:.8f} +lon_0={_geom.x:.8f} +datum=WGS84 +units=m +no_defs")',
+                        '    _to_local = pyproj.Transformer.from_crs("EPSG:4326", _aeqd, always_xy=True).transform',
+                        '    _to_wgs84 = pyproj.Transformer.from_crs(_aeqd, "EPSG:4326", always_xy=True).transform',
+                        f"    {buf_var}.append(transform(_to_wgs84, transform(_to_local, _geom).buffer({pop_radius_const})))",
+                        f'{zones_var} = ZonalViewGenerator(gpd.GeoDataFrame({{"_row": {work_var}["_row"].to_numpy()}}, geometry={buf_var}, crs="EPSG:4326"), zone_id_column="_row", data_store={data_var})',
+                        f'{zones_var}.map_rasters(population, stat="sum", output_column={col_lit}, all_touched=True)',
+                        f"{var}[{col_lit}] = np.nan",
+                        f"{var}.loc[{valid_var}, {col_lit}] = {zones_var}.view[{col_lit}].to_numpy(dtype=float)",
+                    ]
+                )
+            else:
+                step_lines.extend(
+                    [
+                        f'{pois_var}.map_rasters(population, stat="sum", output_column={col_lit}, map_radius_meters={pop_radius_const}, all_touched=True)',
+                        f"{var}[{col_lit}] = np.nan",
+                        f"{var}.loc[{valid_var}, {col_lit}] = {pois_var}.view[{col_lit}].to_numpy(dtype=float)",
+                    ]
+                )
+        elif metric == "nearest_building":
+            step_lines.extend(
+                [
+                    f'{pois_var}.map_nearest_points(buildings, output_prefix="nearest_building")',
+                    f'{var}["nearest_building_distance"] = np.nan',
+                    f'{var}.loc[{valid_var}, "nearest_building_distance"] = {pois_var}.view["nearest_building_distance"].to_numpy(dtype=float)',
+                ]
+            )
+
+    if is_final:
+        step_lines.append(f'{var}.to_parquet("{var}.parquet")')
+    builder.add_section(step_lines)
+
+    if has_population:
+        builder.add_section(["population.cleanup()"])
+
+    if is_final:
+        builder.add_section(
+            [f'print(f"Enriched {{int({valid_var}.sum())}} points into {var}.parquet")']
+        )
+
+
 def _render_node(
     builder: ScriptBuilder,
     node: LineageNode,
@@ -471,6 +635,9 @@ def _render_node(
         return
     if node.step.tool == "build_h3_view":
         _render_build_h3_view(builder, node, manifest, is_final=is_final)
+        return
+    if node.step.tool == "enrich_points":
+        _render_enrich_points(builder, node, manifest, is_final=is_final)
         return
     raise McpToolError(
         "invalid_argument",
