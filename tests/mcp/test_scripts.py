@@ -11,6 +11,7 @@ import geopandas as gpd
 import pandas as pd
 import pyproj
 import pytest
+from shapely import make_valid
 from shapely.geometry import Point, Polygon
 
 import gigaspatial
@@ -28,6 +29,7 @@ from tests.mcp.conftest import (
     PRIVATE_MARKERS,
     block_itur_optional_dep,
     block_roads_optional_deps,
+    read_centroids,
     readonly_tree,
     run_exported_script,
     write_elevation_data_bundle,
@@ -448,49 +450,11 @@ def test_build_h3_view_buildings_only_script_omits_tif_processor_and_agrees(
     pd.testing.assert_frame_equal(script_df, tool_df)
 
 
-def test_script_and_tool_agree_on_naive_projected_buildings_zone_id_and_bowtie_polygon(
+def test_script_and_tool_agree_on_bowtie_polygon(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
 ):
-    from gigaspatial.core.io.local_data_store import LocalDataStore
-    from gigaspatial.mcp.paths import hash_path_in_store
-    from tests.mcp.conftest import write_coverage_geojson, write_manifest_json
-
-    data_dir = tmp_path / "data"
-    write_coverage_geojson(data_dir / "coverage" / "rwanda.geojson", l_shaped_coverage_polygon)
-
-    # Buildings in UTM (EPSG:32736) with NO embedded CRS metadata AND a colliding 'zone_id' column
-    pts_utm = gpd.GeoDataFrame(
-        {"zone_id": ["collide_1", "collide_2", "collide_3"]},
-        geometry=[Point(30.06, -1.90), Point(30.07, -1.90), Point(30.14, -1.90)],
-        crs="EPSG:4326",
-    ).to_crs("EPSG:32736")
-    pts_naive = pts_utm.set_crs(None, allow_override=True)
-    bld_path = data_dir / "buildings" / "naive_utm.parquet"
-    bld_path.parent.mkdir(parents=True, exist_ok=True)
-    pts_naive.to_parquet(bld_path)
-
-    store = LocalDataStore(base_path=data_dir)
-    write_manifest_json(
-        data_dir,
-        [
-            {
-                "dataset_id": "naive-utm-buildings",
-                "kind": "buildings",
-                "title": "Naive UTM Buildings",
-                "licence": "ODbL-1.0",
-                "attribution": "Test",
-                "source_url": "https://example.org",
-                "path": "buildings/naive_utm.parquet",
-                "sha256": hash_path_in_store(store, "buildings/naive_utm.parquet"),
-                "crs": "EPSG:32736",
-                "year": 2024,
-                "coverage_path": "coverage/rwanda.geojson",
-                "coverage_label": "Rwanda",
-            }
-        ],
-    )
-
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
     ws = Workspace(tmp_path / "ws", data_dir=data_dir)
     manifest = ws.load_manifest()
 
@@ -507,7 +471,10 @@ def test_script_and_tool_agree_on_naive_projected_buildings_zone_id_and_bowtie_p
         h3_resolution=7,
         metrics=["building_count"],
     )
-    assert res.totals[0].in_area == 3.0
+    centroids = read_centroids(data_dir / "buildings" / "rwa_centroids.npz")
+    expected = int(centroids.intersects(make_valid(bowtie)).sum())
+    assert 0 < expected < len(centroids)
+    assert res.totals[0].in_area == expected
     assert res.top_cells is None
 
     run_exported_script(ws.root / res.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site")
@@ -578,7 +545,7 @@ def test_three_step_chain_inspect_population_nearest_building_exports_one_runnab
     assert 'DATA_DIR = "data"' in script_text
     assert "schools.csv" in script_text
     assert "worldpop_2025_100m.tif" in script_text
-    assert "rwa_centroids.parquet" in script_text
+    assert "rwa_centroids.npz" in script_text
     assert "centroid" in (ast.get_docstring(tree) or "").lower()
 
     # Zero private row markers leak into the exported script

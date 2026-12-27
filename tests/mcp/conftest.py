@@ -13,7 +13,6 @@ import sys
 import types
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Literal
 
 import geopandas as gpd
 import numpy as np
@@ -21,7 +20,7 @@ import pandas as pd
 import pytest
 import rasterio
 from rasterio.transform import from_origin
-from shapely.geometry import Point, Polygon
+from shapely.geometry import Polygon
 
 from gigaspatial.core.io.local_data_store import LocalDataStore
 from gigaspatial.mcp.paths import hash_path_in_store
@@ -476,12 +475,20 @@ def write_roads_data_bundle(
     return data_dir
 
 
+def read_centroids(path: Path) -> gpd.GeoDataFrame:
+    """Read an ``.npz`` centroid file as WGS84 points."""
+    with np.load(path, allow_pickle=False) as archive:
+        coords = archive["coords"]
+    return gpd.GeoDataFrame(
+        geometry=gpd.points_from_xy(coords[:, 0], coords[:, 1]), crs="EPSG:4326"
+    )
+
+
 def write_h3_data_bundle(
     data_dir: Path,
     coverage_poly: Polygon,
     *,
     boundary_poly: Polygon = SECTOR_BOUNDARY_POLYGON,
-    buildings_encoding: Literal["WKB", "geoarrow"] = "WKB",
     include_1km: bool = True,
     include_100m: bool = True,
     include_buildings: bool = True,
@@ -596,7 +603,8 @@ def write_h3_data_bundle(
         )
 
     if include_buildings:
-        bld_path = data_dir / "buildings" / "rwa_centroids.parquet"
+        bld_rel = "buildings/rwa_centroids.npz"
+        bld_path = data_dir / bld_rel
         bld_path.parent.mkdir(parents=True, exist_ok=True)
         coords: list[tuple[float, float]] = [
             # 12 buildings clustered in one interior area
@@ -613,12 +621,7 @@ def write_h3_data_bundle(
             # 5 buildings just outside the east edge (inside overlapping border H3 cells)
             *[(30.163 + i * 0.0002, -1.900) for i in range(5)],
         ]
-        bld_gdf = gpd.GeoDataFrame(
-            {"building_id": [f"B{i}" for i in range(len(coords))]},
-            geometry=[Point(x, y) for x, y in coords],
-            crs="EPSG:4326",
-        )
-        bld_gdf.to_parquet(bld_path, geometry_encoding=buildings_encoding)
+        np.savez_compressed(bld_path, coords=np.array(coords, dtype=np.float64))
         entries.append(
             {
                 "dataset_id": "vida-rwa-buildings",
@@ -627,8 +630,8 @@ def write_h3_data_bundle(
                 "licence": "ODbL-1.0",
                 "attribution": "VIDA, Google, Microsoft",
                 "source_url": "https://beta.source.coop/vida/google-microsoft-open-buildings",
-                "path": "buildings/rwa_centroids.parquet",
-                "sha256": hash_path_in_store(store, "buildings/rwa_centroids.parquet"),
+                "path": bld_rel,
+                "sha256": hash_path_in_store(store, bld_rel),
                 "crs": "EPSG:4326",
                 "year": 2024,
                 "coverage_path": "coverage/rwanda.geojson",

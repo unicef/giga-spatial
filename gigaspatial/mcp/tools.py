@@ -44,6 +44,11 @@ from gigaspatial.mcp.artifacts import (
     parse_artifact_uri,
     walk_lineage_records,
 )
+from gigaspatial.mcp.centroids import (
+    count_buildings,
+    load_centroid_coords,
+    nearest_building_distances,
+)
 from gigaspatial.mcp.crs import (
     WGS84,
     buffer_geometries_meters,
@@ -815,10 +820,10 @@ def run_build_h3_view(
                 )
         elif metric == "building_count":
             bld_ds = selected_datasets["buildings"]
-            buildings_gdf = _read_manifest_vector(manifest, bld_ds)
-            buildings_geom = buildings_gdf[[buildings_gdf.active_geometry_name]]
-            area_gen.map_points(buildings_geom, output_column="building_count")
-            cells.map_points(buildings_geom, output_column="building_count")
+            coords = load_centroid_coords(manifest, bld_ds)
+            counts = count_buildings(coords, [area_gen.zone_gdf, cells.zone_gdf])
+            for gen in (area_gen, cells):
+                gen.add_variable_to_view(counts.loc[gen.zone_gdf["zone_id"]], "building_count")
 
             in_area = float(area_gen.view["building_count"].sum())
             in_cells = float(cells.view["building_count"].sum())
@@ -1266,17 +1271,8 @@ def run_enrich_points(
             enriched.loc[valid_mask, col_name] = pop_vals
         elif metric == "nearest_building":
             bld_ds = selected_datasets["buildings"]
-            buildings_gdf = _read_manifest_vector(manifest, bld_ds)
-            buildings_gdf = buildings_gdf.loc[
-                ~(buildings_gdf.geometry.isna() | buildings_gdf.geometry.is_empty)
-            ]
-            buildings_geom = buildings_gdf[[buildings_gdf.active_geometry_name]]
-            pois.map_nearest_points(
-                buildings_geom,
-                output_prefix="nearest_building",
-                overwrite=overwrite_map[col_name],
-            )
-            dist_vals = pois.view[col_name].to_numpy(dtype=float)
+            coords = load_centroid_coords(manifest, bld_ds)
+            dist_vals = nearest_building_distances(coords, work_gdf.geometry)
             enriched[col_name] = np.nan
             enriched.loc[valid_mask, col_name] = dist_vals
 

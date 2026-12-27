@@ -20,6 +20,7 @@ from pathlib import PurePosixPath
 from typing import Any, Optional
 
 from gigaspatial.mcp.artifacts import is_artifact_uri, walk_lineage_records
+from gigaspatial.mcp.centroids import COORDS_KEY
 from gigaspatial.mcp.crs import fits_utm_extent
 from gigaspatial.mcp.errors import McpToolError
 from gigaspatial.mcp.manifest import DataManifestStore, LoadedDataset
@@ -381,14 +382,27 @@ def _resolve_manifest_dataset(
     )
 
 
-def _emit_manifest_crs_lines(var: str, entry_crs: str, *, require_wgs84: bool) -> list[str]:
-    lines: list[str] = []
-    if require_wgs84 or entry_crs not in ("EPSG:4326", "OGC:CRS84"):
-        lines.append(f"if {var}.crs is None:")
-        lines.append(f"    {var} = {var}.set_crs({_py_literal(entry_crs)})")
-    if entry_crs not in ("EPSG:4326", "OGC:CRS84"):
-        lines.append(f'{var} = {var}.to_crs("EPSG:4326")')
-    return lines
+def _emit_manifest_crs_lines(var: str, entry_crs: str) -> list[str]:
+    if entry_crs in ("EPSG:4326", "OGC:CRS84"):
+        return []
+    return [
+        f"if {var}.crs is None:",
+        f"    {var} = {var}.set_crs({_py_literal(entry_crs)})",
+        f'{var} = {var}.to_crs("EPSG:4326")',
+    ]
+
+
+def _emit_centroids_load_lines(builder: ScriptBuilder, bld_const: str, data_var: str) -> list[str]:
+    """Load an ``.npz`` centroid file into ``buildings`` with public libraries only."""
+    builder.add_import("import geopandas as gpd")
+    builder.add_import("import numpy as np")
+    return [
+        f'with {data_var}.open({bld_const}, "rb") as _file:',
+        f'    _lonlat = np.load(_file, allow_pickle=False)["{COORDS_KEY}"]',
+        "buildings = gpd.GeoDataFrame(",
+        '    geometry=gpd.points_from_xy(_lonlat[:, 0], _lonlat[:, 1]), crs="EPSG:4326"',
+        ")",
+    ]
 
 
 def _render_build_h3_view(
@@ -404,7 +418,6 @@ def _render_build_h3_view(
     metrics = [str(m) for m in args["metrics"]]
 
     data_var = builder.ensure_data_store()
-    builder.add_gigaspatial_import("ZonalViewGenerator")
     builder.add_gigaspatial_import("H3ViewGenerator")
 
     load_lines: list[str] = []
@@ -415,9 +428,7 @@ def _render_build_h3_view(
         builder.add_gigaspatial_import("read_dataset")
         boundary_const = builder.add_constant("BOUNDARY_FILE", boundary_ds.path)
         load_lines.append(f"boundary = read_dataset({boundary_const}, data_store={data_var})")
-        load_lines.extend(
-            _emit_manifest_crs_lines("boundary", boundary_ds.entry.crs, require_wgs84=False)
-        )
+        load_lines.extend(_emit_manifest_crs_lines("boundary", boundary_ds.entry.crs))
         area_source_var = "boundary"
 
     has_population = "population" in metrics
@@ -431,23 +442,21 @@ def _render_build_h3_view(
 
     if has_buildings:
         bld_ds = _resolve_manifest_dataset(node, manifest, role="buildings")
-        builder.add_gigaspatial_import("read_dataset")
         bld_const = builder.add_constant("BUILDINGS_FILE", bld_ds.path)
-        load_lines.append(f"buildings = read_dataset({bld_const}, data_store={data_var})")
-        load_lines.extend(
-            _emit_manifest_crs_lines("buildings", bld_ds.entry.crs, require_wgs84=True)
-        )
-        load_lines.append("buildings = buildings[[buildings.active_geometry_name]]")
+        load_lines.extend(_emit_centroids_load_lines(builder, bld_const, data_var))
 
     res_const = builder.add_constant("H3_RESOLUTION", h3_resolution)
 
     if load_lines:
         builder.add_section(load_lines)
 
-    area_lines = [
-        f"area_geometry = {area_source_var}.make_valid().union_all()",
-        'area = ZonalViewGenerator({"area": area_geometry})',
-    ]
+    # Buildings are counted through one spatial index of the centroids, as the tool's
+    # engine does. map_points() cannot replace it: "within" skips centroids on an edge,
+    # and "intersects" takes many minutes for a country with a detailed border.
+    area_lines = [f"area_geometry = {area_source_var}.make_valid().union_all()"]
+    if has_population:
+        builder.add_gigaspatial_import("ZonalViewGenerator")
+        area_lines.append('area = ZonalViewGenerator({"area": area_geometry})')
     for metric in metrics:
         if metric == "population":
             area_lines.append(
@@ -456,9 +465,9 @@ def _render_build_h3_view(
             area_lines.append('population_in_area = area.view["population"].sum()')
         elif metric == "building_count":
             area_lines.append(
-                'area.map_points(buildings, output_column="building_count")'
+                "building_count_in_area = "
+                'len(buildings.sindex.query(area_geometry, predicate="intersects"))'
             )
-            area_lines.append('building_count_in_area = area.view["building_count"].sum()')
     builder.add_section(area_lines)
 
     var = builder.allocate_var(node.uri, "h3_view")
@@ -470,8 +479,15 @@ def _render_build_h3_view(
                 'cells.map_rasters(population, stat="sum", output_column="population")'
             )
         elif metric == "building_count":
-            cell_lines.append(
-                'cells.map_points(buildings, output_column="building_count")'
+            builder.add_import("import pandas as pd")
+            cell_lines.extend(
+                [
+                    "_cell_rows, _ = buildings.sindex.query("
+                    'cells.zone_gdf.geometry, predicate="intersects")',
+                    "_counts = np.bincount(_cell_rows, minlength=len(cells.zone_gdf))",
+                    "cells.add_variable_to_view("
+                    'pd.Series(_counts, index=cells.zone_gdf["zone_id"]), "building_count")',
+                ]
             )
     cell_lines.append(f"{var} = cells.view[[{cols_literal}]]")
     if is_final:
@@ -555,17 +571,9 @@ def _render_enrich_points(
 
     if has_buildings:
         bld_ds = _resolve_manifest_dataset(node, manifest, role="buildings")
-        builder.add_gigaspatial_import("read_dataset")
         bld_const = builder.add_constant("BUILDINGS_FILE", bld_ds.path)
         if not builder.mark_buildings_loaded(bld_const):
-            load_lines.append(f"buildings = read_dataset({bld_const}, data_store={data_var})")
-            load_lines.extend(
-                _emit_manifest_crs_lines("buildings", bld_ds.entry.crs, require_wgs84=True)
-            )
-            load_lines.append(
-                "buildings = buildings.loc[~(buildings.geometry.isna() | buildings.geometry.is_empty)]"
-            )
-            load_lines.append("buildings = buildings[[buildings.active_geometry_name]]")
+            load_lines.extend(_emit_centroids_load_lines(builder, bld_const, data_var))
 
     if load_lines:
         builder.add_section(load_lines)

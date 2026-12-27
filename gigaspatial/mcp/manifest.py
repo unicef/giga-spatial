@@ -236,7 +236,8 @@ class DataManifestStore:
             raise McpToolError(
                 "invalid_file",
                 "manifest.json failed schema validation",
-                "Verify every dataset entry has required fields, authority CRS, and raster unit.",
+                "Verify every dataset entry has required fields, authority CRS, and raster unit, "
+                "and that buildings are an .npz file in EPSG:4326.",
             ) from err
 
         loaded: list[LoadedDataset] = []

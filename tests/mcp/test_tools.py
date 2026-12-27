@@ -39,6 +39,7 @@ from tests.mcp.conftest import (
     block_itur_optional_dep,
     block_roads_optional_deps,
     install_fake_itur,
+    read_centroids,
     readonly_tree,
     write_elevation_data_bundle,
     write_h3_data_bundle,
@@ -484,17 +485,11 @@ def test_build_h3_view_auto_selects_worldpop_resolution(
     assert res6.totals[0].in_area != pytest.approx(res7.totals[0].in_area, rel=1e-2)
 
 
-@pytest.mark.parametrize("buildings_encoding", ["WKB", "geoarrow"])
 def test_build_h3_view_buildings_and_read_only_data_dir_parity(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
-    buildings_encoding: str,
 ):
-    data_dir = write_h3_data_bundle(
-        tmp_path / "data",
-        l_shaped_coverage_polygon,
-        buildings_encoding=buildings_encoding,  # type: ignore[arg-type]
-    )
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
 
     ws_rw = Workspace(tmp_path / "ws_rw", data_dir=data_dir)
     manifest_rw = ws_rw.load_manifest()
@@ -820,7 +815,7 @@ def test_enrich_points_population_and_nearest_building_accuracy_privacy_and_cach
     )
     assert stored["population_1000m"].tolist() == pytest.approx(expected_pops, rel=1e-5)
 
-    bld_gdf = gpd.read_parquet(data_dir / "buildings" / "rwa_centroids.parquet")
+    bld_gdf = read_centroids(data_dir / "buildings" / "rwa_centroids.npz")
     expected_dists = [
         float(
             haversine(
@@ -1307,17 +1302,11 @@ def test_enrich_points_privacy_markers_missing_coords_and_special_user_columns(
     assert "population_1000.0000004m" in frac_tbl.columns
 
 
-@pytest.mark.parametrize("buildings_encoding", ["WKB", "geoarrow"])
 def test_enrich_points_read_only_data_dir_parity(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
-    buildings_encoding: str,
 ):
-    data_dir = write_h3_data_bundle(
-        tmp_path / "data",
-        l_shaped_coverage_polygon,
-        buildings_encoding=buildings_encoding,  # type: ignore[arg-type]
-    )
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
 
     ws_rw = Workspace(tmp_path / "ws_rw", data_dir=data_dir)
     manifest_rw = ws_rw.load_manifest()
