@@ -1655,3 +1655,235 @@ def test_poi_map_rasters_bare_points_merge_multiband_tiles_and_read_band(
     assert view["west"] == pytest.approx(10.0)
     assert view["east"] == pytest.approx(70.0)
     assert pd.isna(view["nodata"])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# find_nearest_buildings radius masking
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _make_fake_buildings_handler(centroids_by_file: dict[Path, np.ndarray]):
+    from types import SimpleNamespace
+
+    building_files = list(centroids_by_file)
+    return SimpleNamespace(
+        config=SimpleNamespace(),
+        reader=SimpleNamespace(
+            resolve_source_paths=lambda country, **kw: list(building_files)
+        ),
+        select_options=lambda kw, cfg=None: {},
+        ensure_data_available=lambda country, **kw: True,
+        load_centroids=lambda fp: {"coords": centroids_by_file[Path(fp)]},
+    )
+
+
+def test_poi_find_nearest_buildings_masks_distances_beyond_search_radius(tmp_path):
+    from gigaspatial.processing.geodesy import EARTH_RADIUS_M
+
+    building_file = tmp_path / "rwa.parquet"
+    fake_handler = _make_fake_buildings_handler(
+        {building_file: np.array([[0.0, 0.0]])}
+    )
+
+    pois = gpd.GeoDataFrame(
+        {
+            "poi_id": ["within_radius", "beyond_radius"],
+            "geometry": [Point(0.005, 0.0), Point(0.02, 0.0)],
+        },
+        crs="EPSG:4326",
+    )
+    expected_within_m = EARTH_RADIUS_M * np.deg2rad(0.005)
+    expected_beyond_m = EARTH_RADIUS_M * np.deg2rad(0.02)
+    assert expected_within_m < 1000.0 < expected_beyond_m
+
+    gen = PoiViewGenerator(pois, data_store=LocalDataStore(base_path=tmp_path))
+    view = gen.find_nearest_buildings(
+        country="RWA",
+        search_radius=1000,
+        handler=fake_handler,
+    ).set_index("poi_id")
+
+    assert view.loc["within_radius", "nearest_building_distance_m"] == pytest.approx(
+        expected_within_m, rel=1e-5
+    )
+    assert bool(view.loc["within_radius", "building_within_1000m"]) is True
+    assert pd.isna(view.loc["beyond_radius", "nearest_building_distance_m"])
+    assert bool(view.loc["beyond_radius", "building_within_1000m"]) is False
+
+    # Global search keeps distances beyond search_radius intact
+    gen_global = PoiViewGenerator(pois, data_store=LocalDataStore(base_path=tmp_path))
+    global_view = gen_global.find_nearest_buildings(
+        country="RWA",
+        search_radius=1000,
+        find_nearest_globally=True,
+        handler=fake_handler,
+    ).set_index("poi_id")
+
+    assert global_view.loc["beyond_radius", "nearest_building_distance_m"] == pytest.approx(
+        expected_beyond_m, rel=1e-5
+    )
+    assert bool(global_view.loc["beyond_radius", "building_within_10000m"]) is True
+
+
+def test_poi_find_nearest_buildings_multi_tile_masks_beyond_radius_and_inf(tmp_path):
+    from gigaspatial.grid.s2 import S2Cells
+    from gigaspatial.processing.geodesy import EARTH_RADIUS_M
+
+    cell_id = S2Cells.get_cells_from_points([(0.0, 0.0)], level=11)[0]
+    cell_center = (
+        S2Cells(cells=[cell_id], level=11).to_geodataframe().geometry.iloc[0].centroid
+    )
+    c_lon, c_lat = float(cell_center.x), float(cell_center.y)
+
+    other_cell_id = S2Cells.get_cells_from_points([(1.0, 0.0)], level=11)[0]
+    assert other_cell_id != cell_id
+
+    tile_a = tmp_path / f"{cell_id}.parquet"
+    tile_b = tmp_path / f"{other_cell_id}.parquet"
+    fake_handler = _make_fake_buildings_handler(
+        {
+            tile_a: np.array([[c_lon, c_lat]]),
+            tile_b: np.array([[1.0, 0.0]]),
+        }
+    )
+
+    within_pt = Point(c_lon + 0.005, c_lat)
+    beyond_same_tile_pt = Point(c_lon + 0.014, c_lat)
+    # Confirm beyond_same_tile_pt shares tile_a so the engine returns a finite distance > 1000 m
+    assert S2Cells.get_cells_from_points([(beyond_same_tile_pt.x, beyond_same_tile_pt.y)], level=11)[0] == cell_id
+
+    pois = gpd.GeoDataFrame(
+        {
+            "poi_id": ["within_radius", "beyond_in_tile", "no_tile_matched"],
+            "geometry": [within_pt, beyond_same_tile_pt, Point(5.0, 5.0)],
+        },
+        crs="EPSG:4326",
+    )
+    expected_within_m = EARTH_RADIUS_M * np.cos(np.deg2rad(c_lat)) * np.deg2rad(0.005)
+
+    gen = PoiViewGenerator(pois, data_store=LocalDataStore(base_path=tmp_path))
+    view = gen.find_nearest_buildings(
+        country="RWA",
+        search_radius=1000,
+        handler=fake_handler,
+    ).set_index("poi_id")
+
+    assert view.loc["within_radius", "nearest_building_distance_m"] == pytest.approx(
+        expected_within_m, rel=1e-4
+    )
+    assert bool(view.loc["within_radius", "building_within_1000m"]) is True
+    assert pd.isna(view.loc["beyond_in_tile", "nearest_building_distance_m"])
+    assert bool(view.loc["beyond_in_tile", "building_within_1000m"]) is False
+    assert pd.isna(view.loc["no_tile_matched", "nearest_building_distance_m"])
+    assert bool(view.loc["no_tile_matched", "building_within_1000m"]) is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# map_wp_pop small-radius intersects warning
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _capture_logger_warnings(logger, caplog, monkeypatch):
+    import contextlib
+    import logging
+
+    @contextlib.contextmanager
+    def _ctx():
+        monkeypatch.setattr(logger, "propagate", False)
+        added = caplog.handler not in logger.handlers
+        if added:
+            logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger=logger.name):
+                yield
+        finally:
+            if added:
+                logger.removeHandler(caplog.handler)
+
+    return _ctx()
+
+
+@pytest.mark.parametrize(
+    ("resolution", "map_radius_meters", "predicate"),
+    [
+        (1000, 1000, None),
+        (1000, 1000, "intersects"),
+        (1000, 2000, "intersects"),
+        (100, 200, None),
+    ],
+)
+def test_poi_map_wp_pop_warns_for_small_radius_intersects(
+    tmp_path,
+    make_worldpop_handler,
+    caplog,
+    monkeypatch,
+    resolution,
+    map_radius_meters,
+    predicate,
+):
+    handler = make_worldpop_handler(
+        project="pop",
+        resolution=resolution,
+        subdir=f"wp_warn_{resolution}_{map_radius_meters}_{predicate}",
+    )
+    gen = _make_raster_pois(tmp_path)
+
+    with _capture_logger_warnings(gen.logger, caplog, monkeypatch):
+        view = gen.map_wp_pop(
+            country="RWA",
+            map_radius_meters=map_radius_meters,
+            resolution=resolution,
+            predicate=predicate,
+            handler=handler,
+        )
+
+    assert "population" in view.columns
+    overcount_msgs = [
+        rec.message for rec in caplog.records if "overcounts" in rec.message
+    ]
+    assert len(overcount_msgs) == 1
+    msg = overcount_msgs[0]
+    assert "intersects" in msg
+    assert "all_touched=True" in msg
+    assert "resolution=100" in msg
+    assert "centroid_within" in msg
+    assert "fractional" in msg
+
+
+@pytest.mark.parametrize(
+    ("resolution", "map_radius_meters", "predicate"),
+    [
+        (1000, 1000, "centroid_within"),
+        (100, 1000, None),
+        (100, 1000, "intersects"),
+        (1000, 2500, None),
+        (1000, 2500, "intersects"),
+        (1000, None, None),
+    ],
+)
+def test_poi_map_wp_pop_no_small_radius_warning_when_outside_threshold_or_other_predicate(
+    tmp_path,
+    make_worldpop_handler,
+    caplog,
+    monkeypatch,
+    resolution,
+    map_radius_meters,
+    predicate,
+):
+    handler = make_worldpop_handler(
+        project="pop",
+        resolution=resolution,
+        subdir=f"wp_nowarn_{resolution}_{map_radius_meters}_{predicate}",
+    )
+    gen = _make_raster_pois(tmp_path)
+
+    with _capture_logger_warnings(gen.logger, caplog, monkeypatch):
+        gen.map_wp_pop(
+            country="RWA",
+            map_radius_meters=map_radius_meters,
+            resolution=resolution,
+            predicate=predicate,
+            handler=handler,
+        )
+
+    assert not [rec for rec in caplog.records if "overcounts" in rec.message]

@@ -13,6 +13,8 @@ print(view.head())
 
 `map_radius_meters` is the buffer around each point in meters. The first run downloads the WorldPop raster for the country into the data store.
 
+By default, `map_wp_pop` uses the 1000 m WorldPop raster (`resolution=1000`) and `predicate="intersects"` (`all_touched=True`), which sums every pixel the buffer touches in full. When `map_radius_meters` is at most twice the raster resolution, that overcounts population and logs a warning. For small radii such as 1000 m, pass `resolution=100` with `predicate="centroid_within"` to sum only pixels whose centers fall inside the buffer. If you stay on the 1000 m raster, pass `predicate="fractional"` for area-weighted totals.
+
 ## Estimate how many people live near each school in a country
 
 Pass a GeoDataFrame of schools or clinics directly to `PoiViewGenerator` to estimate the population living within a catchment radius of each place.
