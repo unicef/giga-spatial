@@ -138,11 +138,18 @@ def test_readers_and_poi_generator_import_without_fiona():
     subprocess.run([sys.executable, "-W", "ignore", "-c", code], check=True)
 
 
-def test_read_write_xlsx_missing_openpyxl_raises_helpful_import_error(tmp_path: Path, monkeypatch):
+def test_read_write_xlsx_round_trip(tmp_path: Path):
+    pytest.importorskip("openpyxl")
     xlsx_path = tmp_path / "sample.xlsx"
     df = pd.DataFrame({"a": [1, 2]})
     write_dataset(df, path=str(xlsx_path), index=False)
     pd.testing.assert_frame_equal(read_dataset(str(xlsx_path)), df)
+
+
+def test_read_write_xlsx_missing_openpyxl_raises_helpful_import_error(tmp_path: Path, monkeypatch):
+    xlsx_path = tmp_path / "sample.xlsx"
+    xlsx_path.write_bytes(b"placeholder")
+    df = pd.DataFrame({"a": [1, 2]})
 
     monkeypatch.setitem(sys.modules, "openpyxl", None)
     with pytest.raises(ImportError, match="giga-spatial\\[excel\\]"):
