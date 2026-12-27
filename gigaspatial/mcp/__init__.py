@@ -107,6 +107,10 @@ __getattr__, __dir__, _exports = attach(
             "Workspace",
             "validate_workspace_dir",
         ],
+        "gigaspatial.mcp.tools": [
+            "run_inspect_dataset",
+            "run_list_catalog",
+        ],
     },
     submodules=[
         "artifacts",
@@ -115,7 +119,9 @@ __getattr__, __dir__, _exports = attach(
         "manifest",
         "models",
         "paths",
+        "server",
         "summaries",
+        "tools",
         "workspace",
     ],
 )
@@ -217,4 +223,5 @@ if TYPE_CHECKING:
         round_bbox_outwards,
         sanitize_column_names,
     )
+    from gigaspatial.mcp.tools import run_inspect_dataset, run_list_catalog
     from gigaspatial.mcp.workspace import Workspace, validate_workspace_dir

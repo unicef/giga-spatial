@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -57,22 +59,69 @@ def _sample_summary(*, private: bool, row_count: int = 10, columns: list[ColumnI
     )
 
 
+def _imported_module_names(py_file: Path) -> list[str]:
+    tree = ast.parse(py_file.read_text(encoding="utf-8"))
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.append(node.module)
+    return names
+
+
 def test_mcp_package_is_not_imported():
-    assert "mcp" not in sys.modules
     pkg_dir = Path(mcp_pkg.__file__).parent
     for py_file in sorted(pkg_dir.glob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert alias.name != "mcp" and not alias.name.startswith("mcp."), (
-                        f"{py_file.name} imports {alias.name}"
-                    )
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                assert mod != "mcp" and not mod.startswith("mcp."), (
-                    f"{py_file.name} imports from {mod}"
-                )
+        if py_file.name == "server.py":
+            continue
+        for mod in _imported_module_names(py_file):
+            assert mod != "mcp" and not mod.startswith("mcp."), (
+                f"{py_file.name} imports {mod}"
+            )
+
+    code = (
+        "import sys; import gigaspatial.mcp as m; "
+        "[getattr(m, name) for name in m.__all__]; "
+        "print('mcp' in sys.modules)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "False"
+
+
+def test_mcp_optional_extra_registered_in_pyproject():
+    pyproject_path = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    extras = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"][
+        "optional-dependencies"
+    ]
+    assert "mcp" in extras
+    assert extras["mcp"] == ["mcp>=2.4,<3"]
+    assert "giga-spatial[mcp]" in extras["all"]
+
+
+def test_mcp_package_has_no_download_or_handler_imports():
+    pkg_dir = Path(mcp_pkg.__file__).parent
+    forbidden = (
+        "gigaspatial.handlers",
+        "gigaspatial.fetchers",
+        "gigaspatial.image_downloaders",
+        "requests",
+        "httpx",
+        "urllib",
+    )
+    for py_file in sorted(pkg_dir.glob("*.py")):
+        for mod in _imported_module_names(py_file):
+            for bad in forbidden:
+                assert not mod.startswith(bad), f"{py_file.name} imports {mod}"
+
+    # _stdio.py must stay stdlib-only so __main__.py can protect fd 1 before geospatial imports
+    stdio_imports = set(_imported_module_names(pkg_dir / "_stdio.py"))
+    assert stdio_imports <= sys.stdlib_module_names | {"__future__", "collections.abc"}
 
 
 def test_mcp_lazy_exports_and_type_checking_match():

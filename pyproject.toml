@@ -135,6 +135,9 @@ excel = [
     "openpyxl>=3.1.0",
     "xlrd>=2.0.0"
 ]
+mcp = [
+    "mcp>=2.4,<3"
+]
 
 # Meta target using PEP 508 self-references to bundle everything seamlessly
 all = [
@@ -152,7 +155,8 @@ all = [
     "giga-spatial[hdx]",
     "giga-spatial[roads]",
     "giga-spatial[pandana]",
-    "giga-spatial[excel]"
+    "giga-spatial[excel]",
+    "giga-spatial[mcp]"
 ]
 
 [tool.setuptools.dynamic]
