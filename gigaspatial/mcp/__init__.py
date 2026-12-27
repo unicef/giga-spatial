@@ -126,6 +126,7 @@ __getattr__, __dir__, _exports = attach(
         "artifacts",
         "crs",
         "errors",
+        "fetch",
         "manifest",
         "models",
         "paths",

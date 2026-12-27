@@ -83,7 +83,7 @@ def test_mcp_package_is_not_imported():
     code = (
         "import sys; import gigaspatial.mcp as m; "
         "[getattr(m, name) for name in m.__all__]; "
-        "print('mcp' in sys.modules)"
+        "print('mcp' in sys.modules, 'gigaspatial.mcp.fetch' in sys.modules)"
     )
     proc = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", code],
@@ -91,7 +91,7 @@ def test_mcp_package_is_not_imported():
         text=True,
         check=True,
     )
-    assert proc.stdout.strip() == "False"
+    assert proc.stdout.strip() == "False False"
 
 
 def test_mcp_optional_extra_registered_in_pyproject():
@@ -102,6 +102,45 @@ def test_mcp_optional_extra_registered_in_pyproject():
     assert "mcp" in extras
     assert extras["mcp"] == ["mcp>=2.4,<3"]
     assert "giga-spatial[mcp]" in extras["all"]
+
+
+def _imports_fetch_module(py_file: Path) -> bool:
+    tree = ast.parse(py_file.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "gigaspatial.mcp.fetch" or alias.name.startswith(
+                    "gigaspatial.mcp.fetch."
+                ):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "gigaspatial.mcp.fetch" or mod.startswith("gigaspatial.mcp.fetch."):
+                return True
+            if node.level > 0 and (mod == "fetch" or mod.startswith("fetch.")):
+                return True
+            if mod in ("", "gigaspatial.mcp") and any(
+                alias.name == "fetch" for alias in node.names
+            ):
+                return True
+        elif isinstance(node, ast.Call):
+            func = node.func
+            fn_name = (
+                func.id
+                if isinstance(func, ast.Name)
+                else func.attr
+                if isinstance(func, ast.Attribute)
+                else None
+            )
+            if fn_name in ("import_module", "__import__") and node.args:
+                arg0 = node.args[0]
+                if (
+                    isinstance(arg0, ast.Constant)
+                    and isinstance(arg0.value, str)
+                    and "fetch" in arg0.value.split(".")
+                ):
+                    return True
+    return False
 
 
 def test_mcp_package_has_no_download_or_handler_imports():
@@ -115,9 +154,19 @@ def test_mcp_package_has_no_download_or_handler_imports():
         "urllib",
     )
     for py_file in sorted(pkg_dir.glob("*.py")):
+        if py_file.name == "fetch.py":
+            continue
         for mod in _imported_module_names(py_file):
             for bad in forbidden:
                 assert not mod.startswith(bad), f"{py_file.name} imports {mod}"
+        if py_file.name != "__main__.py":
+            assert not _imports_fetch_module(py_file), (
+                f"{py_file.name} must not import gigaspatial.mcp.fetch"
+            )
+
+    # Explicitly verify server.py and tools.py stay isolated from fetch.py
+    assert not _imports_fetch_module(pkg_dir / "server.py")
+    assert not _imports_fetch_module(pkg_dir / "tools.py")
 
     # _stdio.py must stay stdlib-only so __main__.py can protect fd 1 before geospatial imports
     stdio_imports = set(_imported_module_names(pkg_dir / "_stdio.py"))

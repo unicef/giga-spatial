@@ -113,8 +113,13 @@ def install_external_socket_blocker(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def block_external_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block all external socket creation and DNS resolution across MCP tests."""
+def block_external_sockets(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Block all external socket creation and DNS resolution across offline MCP tests."""
+    if request.node.get_closest_marker("live") is not None:
+        return
     install_external_socket_blocker(monkeypatch)
 
 
