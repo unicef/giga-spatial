@@ -154,10 +154,13 @@ def is_derived_private(
     return False
 
 
-def walk_lineage_steps(store: ArtifactStore, uri: str) -> list[StepRecord]:
-    """Return ``StepRecord`` objects along ``uri``'s ``derived_from`` chain (ancestors first)."""
+def walk_lineage_records(
+    store: ArtifactStore,
+    root_uris: Sequence[str],
+) -> list[tuple[str, StepRecord, ArtifactSummary]]:
+    """Return ``(uri, step, summary)`` along ``root_uris`` in post-order (ancestors first)."""
     visited: set[str] = set()
-    ordered: list[StepRecord] = []
+    ordered: list[tuple[str, StepRecord, ArtifactSummary]] = []
 
     def _visit(current_uri: str) -> None:
         if current_uri in visited:
@@ -168,10 +171,17 @@ def walk_lineage_steps(store: ArtifactStore, uri: str) -> list[StepRecord]:
         for parent in summary.derived_from:
             if is_artifact_uri(parent):
                 _visit(parent)
-        ordered.append(step)
+        ordered.append((current_uri, step, summary))
 
-    _visit(uri)
+    for root in root_uris:
+        if is_artifact_uri(root):
+            _visit(root)
     return ordered
+
+
+def walk_lineage_steps(store: ArtifactStore, uri: str) -> list[StepRecord]:
+    """Return ``StepRecord`` objects along ``uri``'s ``derived_from`` chain (ancestors first)."""
+    return [step for _, step, _ in walk_lineage_records(store, [uri])]
 
 
 def collect_added_columns(store: ArtifactStore, uri: str) -> set[str]:

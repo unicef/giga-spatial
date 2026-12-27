@@ -93,5 +93,47 @@
       "type": "object"
     },
     "name": "inspect_dataset"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Total population or building counts for an area, and map them on H3 hexagons. For points such as schools, use enrich_points.",
+    "inputSchema": {
+      "properties": {
+        "area": {
+          "description": "Boundary dataset_id from list_catalog, or a zones artifact URI.",
+          "type": "string"
+        },
+        "h3_resolution": {
+          "description": "Cell area: 6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2.",
+          "maximum": 9,
+          "minimum": 4,
+          "type": "integer"
+        },
+        "metrics": {
+          "items": {
+            "enum": [
+              "population",
+              "building_count"
+            ],
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "area",
+        "h3_resolution",
+        "metrics"
+      ],
+      "type": "object"
+    },
+    "name": "build_h3_view"
   }
 ]

@@ -7,13 +7,19 @@ import json
 import os
 import socket
 import stat
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pytest
-from shapely.geometry import Polygon
+import rasterio
+from rasterio.transform import from_origin
+from shapely.geometry import Point, Polygon
 
 from gigaspatial.core.io.local_data_store import LocalDataStore
 from gigaspatial.mcp.paths import hash_path_in_store
@@ -203,3 +209,236 @@ def write_sample_data_bundle(data_dir: Path, coverage_poly: Polygon) -> Path:
         ],
     )
     return data_dir
+
+
+SECTOR_BOUNDARY_POLYGON = Polygon(
+    [
+        (30.04, -1.96),
+        (30.16, -1.96),
+        (30.16, -1.84),
+        (30.04, -1.84),
+        (30.04, -1.96),
+    ]
+)
+
+SUBPROCESS_SOCKET_BLOCKER = """\
+import socket as _socket
+
+_orig_socket = _socket.socket
+
+class _LocalOnlySocket(_orig_socket):
+    def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
+        af_unix = getattr(_socket, "AF_UNIX", None)
+        if af_unix is not None and family == af_unix and fileno is not None:
+            super().__init__(family, type, proto, fileno)
+            return
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+    def connect(self, *args, **kwargs):
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+    def connect_ex(self, *args, **kwargs):
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+    def sendto(self, *args, **kwargs):
+        raise OSError("External network access is blocked in offline MCP subprocess test")
+
+def _blocked(*args, **kwargs):
+    raise OSError("External network access is blocked in offline MCP subprocess test")
+
+_socket.socket = _LocalOnlySocket
+_socket.create_connection = _blocked
+_socket.getaddrinfo = _blocked
+_socket.gethostbyname = _blocked
+_socket.gethostbyname_ex = _blocked
+_socket.gethostbyaddr = _blocked
+"""
+
+
+def write_h3_data_bundle(
+    data_dir: Path,
+    coverage_poly: Polygon,
+    *,
+    boundary_poly: Polygon = SECTOR_BOUNDARY_POLYGON,
+    buildings_encoding: Literal["WKB", "geoarrow"] = "WKB",
+    include_1km: bool = True,
+    include_100m: bool = True,
+    include_buildings: bool = True,
+) -> Path:
+    """Write a small offline data bundle with real rasters, buildings, and boundaries."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    boundary_path = data_dir / "boundaries" / "sector.geojson"
+    write_coverage_geojson(boundary_path, boundary_poly)
+
+    cov_path = data_dir / "coverage" / "rwanda.geojson"
+    write_coverage_geojson(cov_path, coverage_poly)
+
+    store = LocalDataStore(base_path=data_dir)
+    entries: list[dict] = [
+        {
+            "dataset_id": "geoboundaries-rwa-sector",
+            "kind": "boundary",
+            "title": "Kigali Sector",
+            "licence": "CC-BY-4.0",
+            "attribution": "geoBoundaries",
+            "source_url": "https://www.geoboundaries.org/",
+            "path": "boundaries/sector.geojson",
+            "sha256": hash_path_in_store(store, "boundaries/sector.geojson"),
+            "crs": "EPSG:4326",
+            "year": 2024,
+            "coverage_path": "coverage/rwanda.geojson",
+            "coverage_label": "Rwanda",
+        }
+    ]
+
+    if include_100m:
+        pop_100m_path = data_dir / "population" / "worldpop_2025_100m.tif"
+        pop_100m_path.parent.mkdir(parents=True, exist_ok=True)
+        rows = np.arange(80, dtype=np.float32)[:, None]
+        cols = np.arange(80, dtype=np.float32)[None, :]
+        arr_100m = (10.0 + (cols % 17) * 5.0 + (rows % 13) * 3.0).astype(np.float32)
+        # Put a nodata patch in the southwest corner inside SECTOR_BOUNDARY_POLYGON
+        # (lon 30.04..30.08, lat -1.96..-1.92) so some res 7/8 H3 cells have null population.
+        arr_100m[64:72, 8:16] = -99999.0
+        with rasterio.open(
+            pop_100m_path,
+            "w",
+            driver="GTiff",
+            height=80,
+            width=80,
+            count=1,
+            dtype="float32",
+            crs="EPSG:4326",
+            transform=from_origin(30.0, -1.6, 0.005, 0.005),
+            nodata=-99999.0,
+        ) as dst:
+            dst.write(arr_100m, 1)
+        entries.append(
+            {
+                "dataset_id": "worldpop-rwa-2025-100m",
+                "kind": "population",
+                "title": "WorldPop Rwanda 2025 (100 m)",
+                "licence": "CC-BY-4.0",
+                "attribution": "WorldPop",
+                "source_url": "https://www.worldpop.org/",
+                "path": "population/worldpop_2025_100m.tif",
+                "sha256": hash_path_in_store(store, "population/worldpop_2025_100m.tif"),
+                "crs": "EPSG:4326",
+                "unit": "people",
+                "nodata": -99999.0,
+                "year": 2025,
+                "resolution_m": 100.0,
+                "coverage_path": "coverage/rwanda.geojson",
+                "coverage_label": "Rwanda",
+            }
+        )
+
+    if include_1km:
+        pop_1km_path = data_dir / "population" / "worldpop_2025_1km.tif"
+        pop_1km_path.parent.mkdir(parents=True, exist_ok=True)
+        cols_1k = np.arange(40, dtype=np.float32)[None, :]
+        arr_1km = np.broadcast_to(250.0 + cols_1k * 2.0, (40, 40)).astype(np.float32).copy()
+        with rasterio.open(
+            pop_1km_path,
+            "w",
+            driver="GTiff",
+            height=40,
+            width=40,
+            count=1,
+            dtype="float32",
+            crs="EPSG:4326",
+            transform=from_origin(30.0, -1.6, 0.01, 0.01),
+            nodata=-99999.0,
+        ) as dst:
+            dst.write(arr_1km, 1)
+        entries.append(
+            {
+                "dataset_id": "worldpop-rwa-2025-1km",
+                "kind": "population",
+                "title": "WorldPop Rwanda 2025 (1 km)",
+                "licence": "CC-BY-4.0",
+                "attribution": "WorldPop",
+                "source_url": "https://www.worldpop.org/",
+                "path": "population/worldpop_2025_1km.tif",
+                "sha256": hash_path_in_store(store, "population/worldpop_2025_1km.tif"),
+                "crs": "EPSG:4326",
+                "unit": "people",
+                "nodata": -99999.0,
+                "year": 2025,
+                "resolution_m": 1000.0,
+                "coverage_path": "coverage/rwanda.geojson",
+                "coverage_label": "Rwanda",
+            }
+        )
+
+    if include_buildings:
+        bld_path = data_dir / "buildings" / "rwa_centroids.parquet"
+        bld_path.parent.mkdir(parents=True, exist_ok=True)
+        coords: list[tuple[float, float]] = [
+            # 12 buildings clustered in one interior area
+            *[(30.100 + i * 0.0002, -1.900 + (i % 3) * 0.0002) for i in range(12)],
+            # 7 buildings in a second interior cluster
+            *[(30.130 + i * 0.0002, -1.880 + (i % 2) * 0.0002) for i in range(7)],
+            # 4 buildings in a third interior cluster
+            *[(30.080 + i * 0.0002, -1.870) for i in range(4)],
+            # 2 buildings in a fourth interior cluster
+            (30.140, -1.930),
+            (30.141, -1.930),
+            # 1 building in a fifth interior spot
+            (30.060, -1.940),
+            # 5 buildings just outside the east edge (inside overlapping border H3 cells)
+            *[(30.163 + i * 0.0002, -1.900) for i in range(5)],
+        ]
+        bld_gdf = gpd.GeoDataFrame(
+            {"building_id": [f"B{i}" for i in range(len(coords))]},
+            geometry=[Point(x, y) for x, y in coords],
+            crs="EPSG:4326",
+        )
+        bld_gdf.to_parquet(bld_path, geometry_encoding=buildings_encoding)
+        entries.append(
+            {
+                "dataset_id": "vida-rwa-buildings",
+                "kind": "buildings",
+                "title": "VIDA Rwanda Building Centroids",
+                "licence": "ODbL-1.0",
+                "attribution": "VIDA, Google, Microsoft",
+                "source_url": "https://beta.source.coop/vida/google-microsoft-open-buildings",
+                "path": "buildings/rwa_centroids.parquet",
+                "sha256": hash_path_in_store(store, "buildings/rwa_centroids.parquet"),
+                "crs": "EPSG:4326",
+                "year": 2024,
+                "coverage_path": "coverage/rwanda.geojson",
+                "coverage_label": "Rwanda",
+            }
+        )
+
+    write_manifest_json(data_dir, entries)
+    return data_dir
+
+
+def run_exported_script(
+    script_path: Path,
+    *,
+    cwd: Path,
+    site_dir: Path,
+) -> subprocess.CompletedProcess[str]:
+    """Execute an exported script.py from ``cwd`` with external sockets blocked."""
+    site_dir.mkdir(parents=True, exist_ok=True)
+    (site_dir / "sitecustomize.py").write_text(SUBPROCESS_SOCKET_BLOCKER, encoding="utf-8")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    parts = [str(site_dir), str(repo_root)]
+    if env.get("PYTHONPATH"):
+        parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+
+    return subprocess.run(
+        [sys.executable, str(script_path)],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )

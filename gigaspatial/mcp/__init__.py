@@ -107,7 +107,14 @@ __getattr__, __dir__, _exports = attach(
             "Workspace",
             "validate_workspace_dir",
         ],
+        "gigaspatial.mcp.scripts": [
+            "LineageNode",
+            "ScriptBuilder",
+            "render_artifact_script",
+            "render_step_script",
+        ],
         "gigaspatial.mcp.tools": [
+            "run_build_h3_view",
             "run_inspect_dataset",
             "run_list_catalog",
         ],
@@ -119,6 +126,7 @@ __getattr__, __dir__, _exports = attach(
         "manifest",
         "models",
         "paths",
+        "scripts",
         "server",
         "summaries",
         "tools",
@@ -216,6 +224,12 @@ if TYPE_CHECKING:
         validate_input_file,
         validate_relative_path,
     )
+    from gigaspatial.mcp.scripts import (
+        LineageNode,
+        ScriptBuilder,
+        render_artifact_script,
+        render_step_script,
+    )
     from gigaspatial.mcp.summaries import (
         SummaryBuildResult,
         build_artifact_summary,
@@ -223,5 +237,9 @@ if TYPE_CHECKING:
         round_bbox_outwards,
         sanitize_column_names,
     )
-    from gigaspatial.mcp.tools import run_inspect_dataset, run_list_catalog
+    from gigaspatial.mcp.tools import (
+        run_build_h3_view,
+        run_inspect_dataset,
+        run_list_catalog,
+    )
     from gigaspatial.mcp.workspace import Workspace, validate_workspace_dir

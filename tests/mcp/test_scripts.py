@@ -1,0 +1,487 @@
+"""Tests for deterministic exported Python scripts and tool-script agreement."""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+import geopandas as gpd
+import pandas as pd
+import pyproj
+import pytest
+from shapely.geometry import Point, Polygon
+
+import gigaspatial
+from gigaspatial.mcp.scripts import render_artifact_script
+from gigaspatial.mcp.tools import run_build_h3_view, run_inspect_dataset
+from gigaspatial.mcp.workspace import Workspace
+from tests.mcp.conftest import (
+    PRIVATE_MARKERS,
+    readonly_tree,
+    run_exported_script,
+    write_h3_data_bundle,
+    write_private_marker_csv,
+)
+
+ALLOWED_GIGASPATIAL_IMPORT_ROOTS = {
+    "gigaspatial",
+    "gigaspatial.handlers",
+    "gigaspatial.fetchers",
+    "gigaspatial.image_downloaders",
+    "gigaspatial.generators",
+    "gigaspatial.grid",
+    "gigaspatial.processing",
+    "gigaspatial.processing.elevation",
+    "gigaspatial.processing.rf",
+    "gigaspatial.core.io",
+    "gigaspatial.core.http",
+    "gigaspatial.core.schemas",
+}
+
+
+def _assert_script_structure(script_text: str, *, workspace_root: Path) -> ast.Module:
+    """Verify ADR 0023 structural invariants: docstring, single import block, public paths, no abs paths."""
+    assert str(workspace_root) not in script_text
+    assert f"giga-spatial {gigaspatial.__version__}" in script_text
+
+    tree = ast.parse(script_text)
+    docstring = ast.get_docstring(tree)
+    assert docstring is not None and gigaspatial.__version__ in docstring
+
+    # Imports must form one contiguous block immediately after the docstring
+    body = tree.body
+    assert len(body) >= 3
+    idx = 1  # skip docstring Expr
+    import_nodes: list[ast.AST] = []
+    while idx < len(body) and isinstance(body[idx], (ast.Import, ast.ImportFrom)):
+        import_nodes.append(body[idx])
+        idx += 1
+    assert import_nodes, "Expected at least one import statement"
+
+    # No imports anywhere after the single top import block
+    for later in body[idx:]:
+        for sub in ast.walk(later):
+            assert not isinstance(sub, (ast.Import, ast.ImportFrom)), (
+                "All imports must belong to the single top import block"
+            )
+
+    # Every gigaspatial import must use a public ADR 0003 import path
+    for node in import_nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("gigaspatial"):
+                    assert alias.name in ALLOWED_GIGASPATIAL_IMPORT_ROOTS
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("gigaspatial"):
+                assert node.module in ALLOWED_GIGASPATIAL_IMPORT_ROOTS, (
+                    f"Non-public gigaspatial import path: {node.module}"
+                )
+
+    # Constants block immediately follows the import block: uppercase scalar assignments
+    const_count = 0
+    while idx < len(body):
+        stmt = body[idx]
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id.isupper()
+            and isinstance(stmt.value, ast.Constant)
+        ):
+            const_count += 1
+            idx += 1
+        else:
+            break
+    assert const_count >= 1, "Expected a constants block after the imports"
+
+    # No uppercase constant assignments scattered later in the script body
+    for later in body[idx:]:
+        if (
+            isinstance(later, ast.Assign)
+            and len(later.targets) == 1
+            and isinstance(later.targets[0], ast.Name)
+            and later.targets[0].id.isupper()
+        ):
+            raise AssertionError(f"Constant {later.targets[0].id} defined outside constants block")
+
+    return tree
+
+
+def _extract_printed_number(stdout: str, prefix: str) -> float:
+    match = re.search(rf"^{re.escape(prefix)}\s*([0-9,]+(?:\.[0-9]+)?)$", stdout, flags=re.MULTILINE)
+    assert match is not None, f"Could not find {prefix!r} in stdout:\n{stdout}"
+    return float(match.group(1).replace(",", ""))
+
+
+def test_build_h3_view_catalog_boundary_script_executes_and_agrees(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    ws_dir = tmp_path / "ws"
+    # Default data layout (<workspace>/data) -> DATA_DIR = "data"
+    data_dir = write_h3_data_bundle(ws_dir / "data", l_shaped_coverage_polygon)
+    ws = Workspace(ws_dir)
+    manifest = ws.load_manifest()
+
+    res = run_build_h3_view(
+        ws,
+        manifest,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=7,
+        metrics=["population", "building_count"],
+    )
+
+    aid = res.artifact.uri.rsplit("/", 1)[-1]
+    assert res.artifact.script_path == f"artifacts/{aid}/script.py"
+
+    script_text = ws.artifacts.read_script(res.artifact.uri)
+    assert script_text is not None
+    assert 'DATA_DIR = "data"' in script_text
+    _assert_script_structure(script_text, workspace_root=ws.root)
+
+    # Re-rendering from stored step.json + summary.json is byte-for-byte deterministic
+    assert render_artifact_script(ws, manifest, res.artifact.uri) == script_text
+
+    # Execute script.py with external sockets blocked and read-only data_dir
+    script_file = ws.root / res.artifact.script_path
+    with readonly_tree(data_dir):
+        proc = run_exported_script(script_file, cwd=ws.root, site_dir=tmp_path / "site")
+
+    script_df = pd.read_parquet(ws.root / "h3_view.parquet")
+    tool_df = ws.artifacts.read_table(res.artifact.uri)
+    pd.testing.assert_frame_equal(script_df, tool_df)
+
+    pop_total = next(t for t in res.totals if t.metric == "population")
+    bld_total = next(t for t in res.totals if t.metric == "building_count")
+    assert _extract_printed_number(proc.stdout, "Population in the area:") == pytest.approx(
+        round(pop_total.in_area), abs=1.0
+    )
+    assert _extract_printed_number(
+        proc.stdout, f"Population in all {res.cell_count} cells:"
+    ) == pytest.approx(round(pop_total.in_cells), abs=1.0)
+    assert _extract_printed_number(proc.stdout, "Buildings in the area:") == pytest.approx(
+        bld_total.in_area, abs=1e-6
+    )
+    assert _extract_printed_number(
+        proc.stdout, f"Buildings in all {res.cell_count} cells:"
+    ) == pytest.approx(bld_total.in_cells, abs=1e-6)
+
+
+def test_build_h3_view_res6_1km_script_executes_with_external_data_dir(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    # Separate --data-dir outside workspace -> relative DATA_DIR = "../data"
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    res = run_build_h3_view(
+        ws,
+        manifest,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=6,
+        metrics=["population"],
+    )
+
+    script_text = ws.artifacts.read_script(res.artifact.uri)
+    assert script_text is not None
+    assert 'DATA_DIR = "../data"' in script_text
+    assert "worldpop_2025_1km.tif" in script_text
+    assert "buildings" not in script_text
+    _assert_script_structure(script_text, workspace_root=ws.root)
+
+    script_file = ws.root / res.artifact.script_path
+    run_exported_script(script_file, cwd=ws.root, site_dir=tmp_path / "site")
+
+    script_df = pd.read_parquet(ws.root / "h3_view.parquet")
+    tool_df = ws.artifacts.read_table(res.artifact.uri)
+    pd.testing.assert_frame_equal(script_df, tool_df)
+
+
+def test_two_step_lineage_inspect_then_build_h3_view_exports_single_runnable_script(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # User uploads a projected zones GeoParquet with private marker attributes
+    poly_a = Polygon([(30.05, -1.95), (30.10, -1.95), (30.10, -1.86), (30.05, -1.86)])
+    poly_b = Polygon([(30.10, -1.95), (30.15, -1.95), (30.15, -1.86), (30.10, -1.86)])
+    zones_utm = gpd.GeoDataFrame(
+        {"district": ["MARKER_NAME_0", "MARKER_NAME_1"]},
+        geometry=[poly_a, poly_b],
+        crs="EPSG:4326",
+    ).to_crs("EPSG:32736")
+    zones_utm.to_parquet(ws.root / "inputs" / "my_zones.parquet")
+
+    insp = run_inspect_dataset(ws, file_name="my_zones.parquet")
+    res = run_build_h3_view(
+        ws,
+        manifest,
+        area=insp.artifact.uri,
+        h3_resolution=7,
+        metrics=["population", "building_count"],
+    )
+
+    script_text = ws.artifacts.read_script(res.artifact.uri)
+    assert script_text is not None
+    tree = _assert_script_structure(script_text, workspace_root=ws.root)
+
+    # Contains file name, zero private row values, and one named variable per artifact
+    assert "my_zones.parquet" in script_text
+    assert "MARKER_NAME_0" not in script_text
+    assert "MARKER_NAME_1" not in script_text
+    assigned_names = {
+        node.targets[0].id
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    }
+    assert "zones" in assigned_names
+    assert "h3_view" in assigned_names
+
+    # Re-rendering from stored step.json + summary.json matches saved script.py
+    assert render_artifact_script(ws, manifest, res.artifact.uri) == script_text
+
+    # Running the single combined script from workspace root reproduces h3_view.parquet
+    # without writing intermediate zones.parquet
+    run_exported_script(
+        ws.root / res.artifact.script_path,
+        cwd=ws.root,
+        site_dir=tmp_path / "site",
+    )
+    assert not (ws.root / "zones.parquet").exists()
+    script_df = pd.read_parquet(ws.root / "h3_view.parquet")
+    tool_df = ws.artifacts.read_table(res.artifact.uri)
+    pd.testing.assert_frame_equal(script_df, tool_df)
+
+
+def test_inspect_dataset_scripts_execute_and_agree_across_formats_and_real_column_names(
+    tmp_path: Path,
+):
+    ws = Workspace(tmp_path / "ws")
+    inputs_dir = ws.root / "inputs"
+
+    # 1. CSV with missing coordinate row and private marker values
+    csv_path = inputs_dir / "schools.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "school_id,students,latitude,longitude",
+                "MARKER_ID_0,100,-1.912,30.012",
+                "MARKER_ID_1,200,-1.923,30.023",
+                "MARKER_ID_2,300,,30.034",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    insp_csv = run_inspect_dataset(ws, file_name="schools.csv")
+    csv_script = ws.artifacts.read_script(insp_csv.artifact.uri)
+    assert csv_script is not None
+    _assert_script_structure(csv_script, workspace_root=ws.root)
+    assert "MARKER_ID_0" not in csv_script
+
+    run_exported_script(ws.root / insp_csv.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site1")
+    script_pts = gpd.read_parquet(ws.root / "points.parquet")
+    tool_pts = ws.artifacts.read_table(insp_csv.artifact.uri)
+    assert len(script_pts) == len(tool_pts) == 3
+    assert script_pts.crs == tool_pts.crs
+    assert script_pts.geometry.isna().tolist() == tool_pts.geometry.isna().tolist() == [False, False, True]
+    pd.testing.assert_frame_equal(
+        script_pts.drop(columns=["geometry"]),
+        tool_pts.drop(columns=["geometry"]),
+    )
+    (ws.root / "points.parquet").unlink()
+
+    # 2. Projected CSV with explicit >64-char coordinate column names (script uses real names!)
+    long_lat = "lat_" + "a" * 70
+    long_lon = "lon_" + "b" * 70
+    transformer = pyproj.Transformer.from_crs("EPSG:4326", "EPSG:32736", always_xy=True)
+    easting, northing = transformer.transform(30.06, -1.95)
+    (inputs_dir / "proj_long.csv").write_text(
+        f"name,{long_lat},{long_lon}\nsite1,{northing},{easting}\n",
+        encoding="utf-8",
+    )
+    insp_proj = run_inspect_dataset(
+        ws,
+        file_name="proj_long.csv",
+        latitude_column=long_lat,
+        longitude_column=long_lon,
+        crs="EPSG:32736",
+    )
+    proj_script = ws.artifacts.read_script(insp_proj.artifact.uri)
+    assert proj_script is not None
+    _assert_script_structure(proj_script, workspace_root=ws.root)
+    # summary.json sanitized the long names, but script.py MUST use the real names
+    summary_col_names = {c.name for c in insp_proj.artifact.columns}
+    assert long_lat not in summary_col_names
+    assert long_lat in proj_script
+    assert long_lon in proj_script
+
+    run_exported_script(ws.root / insp_proj.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site2")
+    script_proj = gpd.read_parquet(ws.root / "points.parquet")
+    tool_proj = ws.artifacts.read_table(insp_proj.artifact.uri)
+    assert script_proj.crs == tool_proj.crs
+    assert script_proj.geometry.iloc[0].x == pytest.approx(tool_proj.geometry.iloc[0].x, abs=1e-6)
+    assert script_proj.geometry.iloc[0].y == pytest.approx(tool_proj.geometry.iloc[0].y, abs=1e-6)
+    (ws.root / "points.parquet").unlink()
+
+    # 3. Non-spatial Parquet table
+    plain_df = pd.DataFrame({"region": ["North"] * 5, "count": [1, 2, 3, 4, 5]})
+    plain_df.to_parquet(inputs_dir / "metrics.parquet")
+    insp_tbl = run_inspect_dataset(ws, file_name="metrics.parquet")
+    tbl_script = ws.artifacts.read_script(insp_tbl.artifact.uri)
+    assert tbl_script is not None
+    _assert_script_structure(tbl_script, workspace_root=ws.root)
+
+    run_exported_script(ws.root / insp_tbl.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site3")
+    script_tbl = pd.read_parquet(ws.root / "table.parquet")
+    tool_tbl = ws.artifacts.read_table(insp_tbl.artifact.uri)
+    pd.testing.assert_frame_equal(script_tbl, tool_tbl)
+
+    # 4. Private marker CSV leaks zero marker values into script.py
+    write_private_marker_csv(inputs_dir / "private_markers.csv")
+    insp_priv = run_inspect_dataset(ws, file_name="private_markers.csv")
+    priv_script = ws.artifacts.read_script(insp_priv.artifact.uri)
+    assert priv_script is not None
+    for marker in PRIVATE_MARKERS:
+        assert marker not in priv_script
+
+    # 5. Projected GeoJSON without crs member and GeoPackage without CRS
+    proj_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"name": "site_utm"},
+                "geometry": {"type": "Point", "coordinates": [easting, northing]},
+            }
+        ],
+    }
+    import json
+
+    (inputs_dir / "proj_no_crs.geojson").write_text(json.dumps(proj_geojson), encoding="utf-8")
+    insp_gj = run_inspect_dataset(ws, file_name="proj_no_crs.geojson", crs="EPSG:32736")
+    gj_script = ws.artifacts.read_script(insp_gj.artifact.uri)
+    assert gj_script is not None
+    _assert_script_structure(gj_script, workspace_root=ws.root)
+    run_exported_script(ws.root / insp_gj.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site4")
+    script_gj = gpd.read_parquet(ws.root / "points.parquet")
+    tool_gj = ws.artifacts.read_table(insp_gj.artifact.uri)
+    assert script_gj.geometry.iloc[0].x == pytest.approx(tool_gj.geometry.iloc[0].x, abs=1e-6)
+    assert script_gj.geometry.iloc[0].y == pytest.approx(tool_gj.geometry.iloc[0].y, abs=1e-6)
+    (ws.root / "points.parquet").unlink()
+
+    no_crs_gpkg = gpd.GeoDataFrame({"name": ["p1"]}, geometry=[Point(30.05, -1.95)])
+    no_crs_gpkg.to_file(inputs_dir / "no_crs.gpkg", driver="GPKG")
+    insp_gpkg = run_inspect_dataset(ws, file_name="no_crs.gpkg", crs="EPSG:4326")
+    gpkg_script = ws.artifacts.read_script(insp_gpkg.artifact.uri)
+    assert gpkg_script is not None
+    _assert_script_structure(gpkg_script, workspace_root=ws.root)
+    run_exported_script(ws.root / insp_gpkg.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site5")
+    script_gpkg = gpd.read_parquet(ws.root / "points.parquet")
+    tool_gpkg = ws.artifacts.read_table(insp_gpkg.artifact.uri)
+    assert script_gpkg.crs == tool_gpkg.crs
+    assert script_gpkg.geometry.iloc[0].x == pytest.approx(tool_gpkg.geometry.iloc[0].x, abs=1e-6)
+    (ws.root / "points.parquet").unlink()
+
+
+def test_build_h3_view_buildings_only_script_omits_tif_processor_and_agrees(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    res = run_build_h3_view(
+        ws,
+        manifest,
+        area="geoboundaries-rwa-sector",
+        h3_resolution=7,
+        metrics=["building_count"],
+    )
+    script_text = ws.artifacts.read_script(res.artifact.uri)
+    assert script_text is not None
+    assert "TifProcessor" not in script_text
+    assert "POPULATION_FILE" not in script_text
+    _assert_script_structure(script_text, workspace_root=ws.root)
+
+    run_exported_script(ws.root / res.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site")
+    script_df = pd.read_parquet(ws.root / "h3_view.parquet")
+    tool_df = ws.artifacts.read_table(res.artifact.uri)
+    pd.testing.assert_frame_equal(script_df, tool_df)
+
+
+def test_script_and_tool_agree_on_naive_projected_buildings_zone_id_and_bowtie_polygon(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    from gigaspatial.core.io.local_data_store import LocalDataStore
+    from gigaspatial.mcp.paths import hash_path_in_store
+    from tests.mcp.conftest import write_coverage_geojson, write_manifest_json
+
+    data_dir = tmp_path / "data"
+    write_coverage_geojson(data_dir / "coverage" / "rwanda.geojson", l_shaped_coverage_polygon)
+
+    # Buildings in UTM (EPSG:32736) with NO embedded CRS metadata AND a colliding 'zone_id' column
+    pts_utm = gpd.GeoDataFrame(
+        {"zone_id": ["collide_1", "collide_2", "collide_3"]},
+        geometry=[Point(30.06, -1.90), Point(30.07, -1.90), Point(30.14, -1.90)],
+        crs="EPSG:4326",
+    ).to_crs("EPSG:32736")
+    pts_naive = pts_utm.set_crs(None, allow_override=True)
+    bld_path = data_dir / "buildings" / "naive_utm.parquet"
+    bld_path.parent.mkdir(parents=True, exist_ok=True)
+    pts_naive.to_parquet(bld_path)
+
+    store = LocalDataStore(base_path=data_dir)
+    write_manifest_json(
+        data_dir,
+        [
+            {
+                "dataset_id": "naive-utm-buildings",
+                "kind": "buildings",
+                "title": "Naive UTM Buildings",
+                "licence": "ODbL-1.0",
+                "attribution": "Test",
+                "source_url": "https://example.org",
+                "path": "buildings/naive_utm.parquet",
+                "sha256": hash_path_in_store(store, "buildings/naive_utm.parquet"),
+                "crs": "EPSG:32736",
+                "year": 2024,
+                "coverage_path": "coverage/rwanda.geojson",
+                "coverage_label": "Rwanda",
+            }
+        ],
+    )
+
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # Self-intersecting bowtie user polygon inside coverage
+    bowtie = Polygon([(30.05, -1.95), (30.15, -1.85), (30.15, -1.95), (30.05, -1.85), (30.05, -1.95)])
+    gpd.GeoDataFrame({"name": ["bowtie"]}, geometry=[bowtie], crs="EPSG:4326").to_file(
+        ws.root / "inputs" / "bowtie.geojson", driver="GeoJSON"
+    )
+    insp = run_inspect_dataset(ws, file_name="bowtie.geojson")
+    res = run_build_h3_view(
+        ws,
+        manifest,
+        area=insp.artifact.uri,
+        h3_resolution=7,
+        metrics=["building_count"],
+    )
+    assert res.totals[0].in_area == 3.0
+    assert res.top_cells is None
+
+    run_exported_script(ws.root / res.artifact.script_path, cwd=ws.root, site_dir=tmp_path / "site")
+    script_df = pd.read_parquet(ws.root / "h3_view.parquet")
+    tool_df = ws.artifacts.read_table(res.artifact.uri)
+    pd.testing.assert_frame_equal(script_df, tool_df)

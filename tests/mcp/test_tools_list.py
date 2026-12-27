@@ -58,7 +58,11 @@ def test_tools_list_matches_snapshot_and_omits_output_schema(
     expected = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
 
     assert actual == expected
-    assert [t["name"] for t in actual] == ["list_catalog", "inspect_dataset"]
+    assert [t["name"] for t in actual] == [
+        "list_catalog",
+        "inspect_dataset",
+        "build_h3_view",
+    ]
 
     for tool in actual:
         assert "outputSchema" not in tool
