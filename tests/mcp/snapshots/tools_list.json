@@ -265,5 +265,116 @@
       "type": "object"
     },
     "name": "analyze_road_network"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Check one radio link over terrain: line of sight, path loss, fade margin, and availability. Clutter is not modelled.",
+    "inputSchema": {
+      "properties": {
+        "frequency_mhz": {
+          "description": "MHz.",
+          "maximum": 100000,
+          "minimum": 30,
+          "type": "number"
+        },
+        "polarization": {
+          "default": "V",
+          "enum": [
+            "H",
+            "V"
+          ],
+          "type": "string"
+        },
+        "propagation_model": {
+          "default": "itu_p526",
+          "description": "p1812 is for 30 to 6000 MHz only; itu_p526 for microwave links.",
+          "enum": [
+            "itu_p526",
+            "p1812"
+          ],
+          "type": "string"
+        },
+        "rx_gain_dbi": {
+          "description": "Antenna gain, dBi.",
+          "maximum": 60,
+          "minimum": -10,
+          "type": "number"
+        },
+        "rx_height_m": {
+          "description": "Antenna height above ground, m.",
+          "maximum": 300,
+          "minimum": 1,
+          "type": "number"
+        },
+        "rx_lat": {
+          "description": "Latitude, WGS84 degrees.",
+          "maximum": 90,
+          "minimum": -90,
+          "type": "number"
+        },
+        "rx_lon": {
+          "description": "Longitude, WGS84 degrees.",
+          "maximum": 180,
+          "minimum": -180,
+          "type": "number"
+        },
+        "rx_sensitivity_dbm": {
+          "description": "dBm.",
+          "maximum": 0,
+          "minimum": -150,
+          "type": "number"
+        },
+        "tx_gain_dbi": {
+          "description": "Antenna gain, dBi.",
+          "maximum": 60,
+          "minimum": -10,
+          "type": "number"
+        },
+        "tx_height_m": {
+          "description": "Antenna height above ground, m.",
+          "maximum": 300,
+          "minimum": 1,
+          "type": "number"
+        },
+        "tx_lat": {
+          "description": "Latitude, WGS84 degrees.",
+          "maximum": 90,
+          "minimum": -90,
+          "type": "number"
+        },
+        "tx_lon": {
+          "description": "Longitude, WGS84 degrees.",
+          "maximum": 180,
+          "minimum": -180,
+          "type": "number"
+        },
+        "tx_power_dbm": {
+          "description": "dBm.",
+          "maximum": 80,
+          "minimum": -30,
+          "type": "number"
+        }
+      },
+      "required": [
+        "tx_lat",
+        "tx_lon",
+        "rx_lat",
+        "rx_lon",
+        "tx_height_m",
+        "rx_height_m",
+        "frequency_mhz",
+        "tx_power_dbm",
+        "tx_gain_dbi",
+        "rx_gain_dbi",
+        "rx_sensitivity_dbm"
+      ],
+      "type": "object"
+    },
+    "name": "evaluate_rf_link"
   }
 ]

@@ -6,10 +6,12 @@ network or download code.
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
 import tempfile
+import warnings
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Literal, Optional, Sequence, TypeVar, Union
@@ -20,7 +22,7 @@ import numpy as np
 import pandas as pd
 import pyproj
 import shapely
-from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry import MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 import gigaspatial
@@ -72,6 +74,7 @@ from gigaspatial.mcp.models import (
     InspectResult,
     Model,
     PointMetric,
+    RfLinkResult,
     RoadNetworkResult,
     StepRecord,
     ToolWarning,
@@ -80,6 +83,9 @@ from gigaspatial.mcp.models import (
 from gigaspatial.mcp.paths import ValidatedInputFile
 from gigaspatial.mcp.scripts import (
     MAX_ROAD_INSERT_DISTANCE_M,
+    P1812_FIXED_LOCATION_PCT,
+    P1812_FIXED_SIGMA_LOCATION_DB,
+    P1812_FIXED_TIME_PCT,
     ROAD_CONNECTION_SPEED_KPH,
     format_radius_label,
     population_radius_column,
@@ -91,14 +97,17 @@ from gigaspatial.mcp.summaries import (
     round_bbox_outwards,
 )
 from gigaspatial.mcp.workspace import Workspace
+from gigaspatial.processing.elevation import SRTMManager
 from gigaspatial.processing.geo import detect_coordinate_columns
 from gigaspatial.processing.network.core import SpatialNetwork
+from gigaspatial.processing.rf import LinkBudgetAnalyzer, LinkBudgetConfig, RadioConfig
 from gigaspatial.processing.tif_processor import TifProcessor
 
 __all__ = [
     "run_analyze_road_network",
     "run_build_h3_view",
     "run_enrich_points",
+    "run_evaluate_rf_link",
     "run_inspect_dataset",
     "run_list_catalog",
 ]
@@ -116,6 +125,36 @@ _MAX_TRAVEL_TIME_MIN = 600.0
 _MIN_DEFAULT_SPEED_KPH = 3.0
 _MAX_DEFAULT_SPEED_KPH = 130.0
 _ROAD_NETWORK_SUBDIR = "network"
+_MIN_LAT_DEG = -90.0
+_MAX_LAT_DEG = 90.0
+_MIN_LON_DEG = -180.0
+_MAX_LON_DEG = 180.0
+_P1812_MAX_LAT_DEG = 80.0
+_MIN_ANTENNA_HEIGHT_M = 1.0
+_MAX_ANTENNA_HEIGHT_M = 300.0
+_MIN_FREQ_MHZ = 30.0
+_MAX_FREQ_MHZ = 100_000.0
+_P1812_MAX_FREQ_MHZ = 6_000.0
+_MIN_TX_POWER_DBM = -30.0
+_MAX_TX_POWER_DBM = 80.0
+_MIN_ANTENNA_GAIN_DBI = -10.0
+_MAX_ANTENNA_GAIN_DBI = 60.0
+_MIN_RX_SENSITIVITY_DBM = -150.0
+_MAX_RX_SENSITIVITY_DBM = 0.0
+_RF_PROFILE_UNITS: dict[str, str] = {
+    "distance_km": "km",
+    "elevation": "m",
+    "los_height_m": "m",
+    "earth_correction_median_m": "m",
+    "earth_correction_worst_case_m": "m",
+    "effective_terrain_median_m": "m",
+    "effective_terrain_worst_case_m": "m",
+    "clearance_median_m": "m",
+    "clearance_worst_case_m": "m",
+    "fresnel_radius_m": "m",
+    "fresnel_margin_median_m": "m",
+    "fresnel_margin_worst_case_m": "m",
+}
 _POINT_METRIC_ROLES: dict[PointMetric, Literal["population", "buildings"]] = {
     "population_in_radius": "population",
     "nearest_building": "buildings",
@@ -1885,4 +1924,434 @@ def run_analyze_road_network(
         if stored_res is not None:
             return stored_res
         return result.model_copy(update={"routes": saved_routes, "network": saved_network})
+    return result
+
+
+def _validate_finite_range(
+    value: Any,
+    *,
+    name: str,
+    low: float,
+    high: float,
+    unit: str,
+) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not (low <= float(value) <= high)
+    ):
+        raise McpToolError(
+            "invalid_argument",
+            f"{name} must be a finite number between {low:g} and {high:g} {unit}",
+            f"Pass {name} in {unit} within [{low:g}, {high:g}].",
+        )
+    return float(value)
+
+
+def _detect_itur_state() -> str:
+    """Return a deterministic token describing optional ``itur`` availability."""
+    try:
+        itur_pkg = importlib.import_module("itur")
+    except ImportError:
+        return "absent"
+    if itur_pkg is None:
+        return "absent"
+
+    models = getattr(itur_pkg, "models", None)
+    available: list[str] = []
+    for model_name in ("itu453", "itu676", "itu837"):
+        if models is not None and hasattr(models, model_name):
+            available.append(model_name)
+            continue
+        try:
+            if importlib.import_module(f"itur.models.{model_name}") is not None:
+                available.append(model_name)
+        except ImportError:
+            pass
+
+    if not available:
+        return "absent"
+    version = getattr(itur_pkg, "__version__", "unknown")
+    return f"installed:{version}:{','.join(available)}"
+
+
+def _build_rf_link_title(
+    propagation_model: Literal["itu_p526", "p1812"],
+    frequency_mhz: float,
+    polarization: Literal["H", "V"],
+) -> str:
+    freq_label = f"{int(frequency_mhz)}" if frequency_mhz.is_integer() else f"{frequency_mhz:g}"
+    return (
+        f"RF link elevation profile ({propagation_model}, {freq_label} MHz, "
+        f"{polarization}, no clutter)"
+    )
+
+
+def run_evaluate_rf_link(
+    workspace: Workspace,
+    manifest: DataManifestStore,
+    *,
+    tx_lat: float,
+    tx_lon: float,
+    rx_lat: float,
+    rx_lon: float,
+    tx_height_m: float,
+    rx_height_m: float,
+    frequency_mhz: float,
+    tx_power_dbm: float,
+    tx_gain_dbi: float,
+    rx_gain_dbi: float,
+    rx_sensitivity_dbm: float,
+    propagation_model: Literal["itu_p526", "p1812"] = "itu_p526",
+    polarization: Literal["H", "V"] = "V",
+) -> RfLinkResult:
+    """Evaluate one point-to-point radio link over offline SRTM terrain (no clutter)."""
+    tx_lat_val = _validate_finite_range(
+        tx_lat, name="tx_lat", low=_MIN_LAT_DEG, high=_MAX_LAT_DEG, unit="degrees"
+    )
+    tx_lon_val = _validate_finite_range(
+        tx_lon, name="tx_lon", low=_MIN_LON_DEG, high=_MAX_LON_DEG, unit="degrees"
+    )
+    rx_lat_val = _validate_finite_range(
+        rx_lat, name="rx_lat", low=_MIN_LAT_DEG, high=_MAX_LAT_DEG, unit="degrees"
+    )
+    rx_lon_val = _validate_finite_range(
+        rx_lon, name="rx_lon", low=_MIN_LON_DEG, high=_MAX_LON_DEG, unit="degrees"
+    )
+    if tx_lat_val == rx_lat_val and tx_lon_val == rx_lon_val:
+        raise McpToolError(
+            "invalid_argument",
+            "Transmitter and receiver coordinates must be distinct",
+            "Provide two different WGS84 coordinates for tx and rx.",
+        )
+
+    tx_h = _validate_finite_range(
+        tx_height_m,
+        name="tx_height_m",
+        low=_MIN_ANTENNA_HEIGHT_M,
+        high=_MAX_ANTENNA_HEIGHT_M,
+        unit="m",
+    )
+    rx_h = _validate_finite_range(
+        rx_height_m,
+        name="rx_height_m",
+        low=_MIN_ANTENNA_HEIGHT_M,
+        high=_MAX_ANTENNA_HEIGHT_M,
+        unit="m",
+    )
+    freq_mhz = _validate_finite_range(
+        frequency_mhz,
+        name="frequency_mhz",
+        low=_MIN_FREQ_MHZ,
+        high=_MAX_FREQ_MHZ,
+        unit="MHz",
+    )
+    tx_pwr = _validate_finite_range(
+        tx_power_dbm,
+        name="tx_power_dbm",
+        low=_MIN_TX_POWER_DBM,
+        high=_MAX_TX_POWER_DBM,
+        unit="dBm",
+    )
+    tx_gain = _validate_finite_range(
+        tx_gain_dbi,
+        name="tx_gain_dbi",
+        low=_MIN_ANTENNA_GAIN_DBI,
+        high=_MAX_ANTENNA_GAIN_DBI,
+        unit="dBi",
+    )
+    rx_gain = _validate_finite_range(
+        rx_gain_dbi,
+        name="rx_gain_dbi",
+        low=_MIN_ANTENNA_GAIN_DBI,
+        high=_MAX_ANTENNA_GAIN_DBI,
+        unit="dBi",
+    )
+    rx_sens = _validate_finite_range(
+        rx_sensitivity_dbm,
+        name="rx_sensitivity_dbm",
+        low=_MIN_RX_SENSITIVITY_DBM,
+        high=_MAX_RX_SENSITIVITY_DBM,
+        unit="dBm",
+    )
+
+    if propagation_model not in ("itu_p526", "p1812"):
+        raise McpToolError(
+            "invalid_argument",
+            "propagation_model must be 'itu_p526' or 'p1812'",
+            "Pass propagation_model='itu_p526' or propagation_model='p1812'.",
+        )
+    if polarization not in ("H", "V"):
+        raise McpToolError(
+            "invalid_argument",
+            "polarization must be 'H' or 'V'",
+            "Pass polarization='H' (horizontal) or polarization='V' (vertical).",
+        )
+
+    if propagation_model == "p1812":
+        if not (_MIN_FREQ_MHZ <= freq_mhz <= _P1812_MAX_FREQ_MHZ):
+            raise McpToolError(
+                "invalid_argument",
+                f"propagation_model='p1812' accepts 30 to 6,000 MHz only (got {freq_mhz:g} MHz)",
+                "Use propagation_model='itu_p526' for frequencies above 6,000 MHz, "
+                "or choose a frequency up to 6,000 MHz.",
+            )
+        if not (-_P1812_MAX_LAT_DEG <= tx_lat_val <= _P1812_MAX_LAT_DEG) or not (
+            -_P1812_MAX_LAT_DEG <= rx_lat_val <= _P1812_MAX_LAT_DEG
+        ):
+            raise McpToolError(
+                "invalid_argument",
+                "propagation_model='p1812' requires endpoint latitudes within [-80, 80] degrees",
+                "Use propagation_model='itu_p526' for latitudes beyond 80 degrees.",
+            )
+
+    # Check elevation polygon coverage for both ends BEFORE opening SRTM files.
+    endpoints = gpd.GeoDataFrame(
+        geometry=[Point(tx_lon_val, tx_lat_val), Point(rx_lon_val, rx_lat_val)],
+        crs=WGS84,
+    )
+    elev_ds = manifest.select_covering_dataset_for_points(
+        "elevation",
+        endpoints,
+        prefer_finest=True,
+        point_label="endpoint",
+    )
+    if not manifest.data_store.is_dir(elev_ds.path):
+        raise McpToolError(
+            "invalid_file",
+            f"Elevation dataset '{elev_ds.dataset_id}' must be a directory of SRTM .hgt.zip tiles",
+            "Verify the elevation path in manifest.json points to a tile folder.",
+        )
+
+    step_arguments: dict[str, Any] = {
+        "tx_lat": tx_lat_val,
+        "tx_lon": tx_lon_val,
+        "rx_lat": rx_lat_val,
+        "rx_lon": rx_lon_val,
+        "tx_height_m": tx_h,
+        "rx_height_m": rx_h,
+        "frequency_mhz": freq_mhz,
+        "tx_power_dbm": tx_pwr,
+        "tx_gain_dbi": tx_gain,
+        "rx_gain_dbi": rx_gain,
+        "rx_sensitivity_dbm": rx_sens,
+        "propagation_model": propagation_model,
+        "polarization": polarization,
+    }
+    step = StepRecord(
+        tool="evaluate_rf_link",
+        arguments=step_arguments,
+        inputs={
+            "elevation": elev_ds.sha256,
+            "itur": _detect_itur_state(),
+        },
+        datasets={"elevation": elev_ds.dataset_id},
+        library_version=gigaspatial.__version__,
+    )
+    artifact_id = compute_artifact_id(step)
+    uri = format_artifact_uri(artifact_id)
+
+    cached = _load_cached_result(workspace, uri, RfLinkResult)
+    if cached is not None:
+        return cached
+
+    # Load SRTM strictly from manifest.json without creating NasaSRTMDownloader.
+    manager = SRTMManager(
+        srtm_directory=elev_ds.path,
+        downloader=False,  # type: ignore[arg-type]
+        data_store=manifest.data_store,
+    )
+    try:
+        if not manager.tile_index:
+            raise McpToolError(
+                "invalid_file",
+                f"Elevation dataset '{elev_ds.dataset_id}' contains no SRTM .hgt.zip tiles",
+                "Verify the elevation directory in the data bundle contains .hgt.zip files.",
+            )
+
+        radio = RadioConfig(
+            frequency_mhz=freq_mhz,
+            tx_power_dbm=tx_pwr,
+            tx_gain_dbi=tx_gain,
+            rx_gain_dbi=rx_gain,
+            rx_sensitivity_dbm=rx_sens,
+            polarization=polarization,
+        )
+        if propagation_model == "p1812":
+            link_config = LinkBudgetConfig(
+                propagation_model="p1812",
+                p1812_time_pct=P1812_FIXED_TIME_PCT,
+                p1812_location_pct=P1812_FIXED_LOCATION_PCT,
+                p1812_sigma_location_db=P1812_FIXED_SIGMA_LOCATION_DB,
+            )
+        else:
+            link_config = LinkBudgetConfig(propagation_model="itu_p526")
+
+        analyzer = LinkBudgetAnalyzer.from_manager(manager, config=link_config)
+        with warnings.catch_warnings():
+            # Library UserWarnings for missing itur (>= 10 GHz) and no clutter (>= 3 GHz)
+            # are represented structurally via ToolWarning and the profile title/description.
+            warnings.simplefilter("ignore", UserWarning)
+            link_result = analyzer.analyze(
+                start_lat=tx_lat_val,
+                start_lon=tx_lon_val,
+                end_lat=rx_lat_val,
+                end_lon=rx_lon_val,
+                radio=radio,
+                tx_height_m=tx_h,
+                rx_height_m=rx_h,
+            )
+    except McpToolError:
+        raise
+    except FileNotFoundError as err:
+        raise McpToolError(
+            "out_of_coverage",
+            f"The link path crosses an area without an SRTM tile in '{elev_ds.dataset_id}'",
+            "Call list_catalog to see what elevation coverage is available.",
+        ) from err
+    except ValueError as err:
+        raise McpToolError(
+            "invalid_argument",
+            "Could not evaluate the radio link for the requested coordinates and parameters",
+            "Verify both endpoints lie on valid elevation data without voids and satisfy model bounds.",
+        ) from err
+    finally:
+        manager._temp_dir.cleanup()
+
+    meta = link_result.metadata
+    warnings_list: list[ToolWarning] = []
+
+    if meta.get("gas_skipped"):
+        if propagation_model == "p1812":
+            gas_msg = (
+                "ITU-R P.676 gaseous attenuation was skipped because the optional 'itur' "
+                "package is unavailable; no gas loss was added (P.1812 basic transmission "
+                "loss omits gas loss, so the P.1812 path loss is not partial)."
+            )
+        else:
+            gas_msg = (
+                "ITU-R P.676 gaseous attenuation was skipped because the optional 'itur' "
+                "package is unavailable; no gas loss is included in path_loss_db."
+            )
+        warnings_list.append(ToolWarning(code="gas_loss_not_modelled", message=gas_msg))
+
+    multipath_only = bool(
+        meta.get("rain_skipped") or meta.get("availability_multipath_only")
+    )
+    availability_scope: Literal["multipath_and_rain", "multipath_only"] = (
+        "multipath_only" if multipath_only else "multipath_and_rain"
+    )
+    if multipath_only:
+        warnings_list.append(
+            ToolWarning(
+                code="rain_not_modelled",
+                message=(
+                    "ITU-R P.837/P.530 rain attenuation was skipped because the optional "
+                    "'itur' package is unavailable; availability_pct counts multipath fading only."
+                ),
+            )
+        )
+
+    dn_source = meta.get("dn_source")
+    geoclimatic_source = meta.get("geoclimatic_source")
+    dn_fallback = dn_source == "climate_zone_fallback"
+    geo_fallback = geoclimatic_source == "climate_zone_fallback"
+
+    refractivity_source: Optional[Literal["itu-r-p453", "climate_zone_fallback"]] = None
+    if dn_fallback or geo_fallback:
+        refractivity_source = "climate_zone_fallback"
+        if dn_fallback and geo_fallback:
+            ref_msg = (
+                "ITU-R P.453 refractivity maps were unavailable; used the climate-zone "
+                "fallback for dn_source and geoclimatic_source, which affects P.1812 "
+                "path_loss_db and availability_pct."
+            )
+        elif dn_fallback:
+            ref_msg = (
+                "ITU-R P.453 refractivity maps were unavailable; used the climate-zone "
+                "fallback for dn_source, which affects P.1812 path_loss_db."
+            )
+        else:
+            ref_msg = (
+                "ITU-R P.453 refractivity maps were unavailable; used the climate-zone "
+                "fallback for geoclimatic_source, which affects availability_pct."
+            )
+        warnings_list.append(ToolWarning(code="refractivity_fallback", message=ref_msg))
+    elif dn_source == "itu-r-p453" or geoclimatic_source == "itu-r-p453":
+        refractivity_source = "itu-r-p453"
+
+    profile_df = link_result.los_result.profile.copy()
+    lats = profile_df["latitude"].to_numpy(dtype=float)
+    lons = profile_df["longitude"].to_numpy(dtype=float)
+    raw_bbox = (
+        float(np.min(lons)),
+        float(np.min(lats)),
+        float(np.max(lons)),
+        float(np.max(lats)),
+    )
+
+    title = _build_rf_link_title(propagation_model, freq_mhz, polarization)
+    built = build_artifact_summary(
+        profile_df,
+        uri=uri,
+        kind="profile",
+        title=title,
+        private=False,
+        data_path=f"artifacts/{artifact_id}/{DATA_PARQUET_FILENAME}",
+        script_path=f"artifacts/{artifact_id}/{SCRIPT_FILENAME}",
+        media_type="application/vnd.apache.parquet",
+        derived_from=[elev_ds.dataset_id],
+        units=_RF_PROFILE_UNITS,
+        coordinate_columns=("latitude", "longitude"),
+        geometry_type=None,
+        crs="EPSG:4326",
+        bbox=raw_bbox,
+    )
+    script_text = render_step_script(
+        workspace,
+        manifest,
+        step=step,
+        summary=built.summary,
+    )
+
+    result = RfLinkResult(
+        profile=built.summary,
+        status=link_result.status,
+        propagation_model=propagation_model,
+        distance_km=float(meta["distance_km"]),
+        fspl_db=float(link_result.fspl_db),
+        path_loss_db=float(link_result.path_loss_db),
+        rx_power_dbm=float(link_result.rx_power_dbm),
+        fade_margin_db=float(link_result.fade_margin_db),
+        gas_loss_db=(
+            float(link_result.gas_loss_db)
+            if link_result.gas_loss_db is not None
+            else None
+        ),
+        rain_loss_001_db=(
+            float(link_result.rain_loss_001_db)
+            if link_result.rain_loss_001_db is not None
+            else None
+        ),
+        availability_pct=float(link_result.availability_pct),
+        availability_scope=availability_scope,
+        refractivity_source=refractivity_source,
+        line_of_sight=bool(link_result.los_result.is_visual_los),
+        datasets=[elev_ds.to_dataset_used()],
+        warnings=warnings_list,
+    )
+
+    saved = workspace.artifacts.save_table_artifact(
+        step=step,
+        df=profile_df,
+        summary=built.summary,
+        result=result,
+        script=script_text,
+    )
+    if saved != built.summary:
+        stored_res = _load_cached_result(workspace, uri, RfLinkResult)
+        if stored_res is not None:
+            return stored_res
+        return result.model_copy(update={"profile": saved})
     return result

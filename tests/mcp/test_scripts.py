@@ -19,15 +19,18 @@ from gigaspatial.mcp.tools import (
     run_analyze_road_network,
     run_build_h3_view,
     run_enrich_points,
+    run_evaluate_rf_link,
     run_inspect_dataset,
 )
 from gigaspatial.mcp.workspace import Workspace
 from gigaspatial.processing.network import SpatialNetwork
 from tests.mcp.conftest import (
     PRIVATE_MARKERS,
+    block_itur_optional_dep,
     block_roads_optional_deps,
     readonly_tree,
     run_exported_script,
+    write_elevation_data_bundle,
     write_h3_data_bundle,
     write_private_marker_csv,
     write_roads_data_bundle,
@@ -47,6 +50,19 @@ ALLOWED_GIGASPATIAL_IMPORT_ROOTS = {
     "gigaspatial.core.http",
     "gigaspatial.core.schemas",
 }
+
+
+def _is_scalar_constant_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+    ):
+        return True
+    return False
 
 
 def _assert_script_structure(script_text: str, *, workspace_root: Path) -> ast.Module:
@@ -96,7 +112,7 @@ def _assert_script_structure(script_text: str, *, workspace_root: Path) -> ast.M
             and len(stmt.targets) == 1
             and isinstance(stmt.targets[0], ast.Name)
             and stmt.targets[0].id.isupper()
-            and isinstance(stmt.value, ast.Constant)
+            and _is_scalar_constant_expr(stmt.value)
         ):
             const_count += 1
             idx += 1
@@ -118,7 +134,11 @@ def _assert_script_structure(script_text: str, *, workspace_root: Path) -> ast.M
 
 
 def _extract_printed_number(stdout: str, prefix: str) -> float:
-    match = re.search(rf"^{re.escape(prefix)}\s*([0-9,]+(?:\.[0-9]+)?)$", stdout, flags=re.MULTILINE)
+    match = re.search(
+        rf"^{re.escape(prefix)}\s*(-?[0-9,]+(?:\.[0-9]+)?)$",
+        stdout,
+        flags=re.MULTILINE,
+    )
     assert match is not None, f"Could not find {prefix!r} in stdout:\n{stdout}"
     return float(match.group(1).replace(",", ""))
 
@@ -1019,3 +1039,171 @@ def test_analyze_road_network_distance_same_uri_and_enriched_chain_scripts_agree
         SpatialNetwork.load(ws.root / "network"),
         SpatialNetwork.load(ws.root / chained.network.data_path),
     )
+
+
+def _assert_rf_script_matches_result(
+    *,
+    ws: Workspace,
+    res,
+    stdout: str,
+) -> None:
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(ws.root / "profile.parquet"),
+        ws.artifacts.read_table(res.profile.uri),
+    )
+    assert f"Status: {res.status} (line of sight: {res.line_of_sight})" in stdout
+    assert _extract_printed_number(stdout, "Distance (km):") == pytest.approx(
+        round(res.distance_km, 3), abs=0.0011
+    )
+    assert _extract_printed_number(stdout, "FSPL (dB):") == pytest.approx(
+        round(res.fspl_db, 2), abs=0.011
+    )
+    assert _extract_printed_number(stdout, "Path loss (dB):") == pytest.approx(
+        round(res.path_loss_db, 2), abs=0.011
+    )
+    assert _extract_printed_number(stdout, "RX power (dBm):") == pytest.approx(
+        round(res.rx_power_dbm, 2), abs=0.011
+    )
+    assert _extract_printed_number(stdout, "Fade margin (dB):") == pytest.approx(
+        round(res.fade_margin_db, 2), abs=0.011
+    )
+    assert _extract_printed_number(stdout, "Availability (%):") == pytest.approx(
+        round(res.availability_pct, 5), abs=0.000011
+    )
+
+
+def test_evaluate_rf_link_scripts_execute_and_agree_without_itur(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_itur_optional_dep(monkeypatch)
+
+    ws_dir = tmp_path / "ws"
+    data_dir = write_elevation_data_bundle(ws_dir / "data", l_shaped_coverage_polygon)
+    ws = Workspace(ws_dir)
+    manifest = ws.load_manifest()
+
+    # 1. itu_p526 with default workspace/data layout
+    p526_res = run_evaluate_rf_link(
+        ws,
+        manifest,
+        tx_lat=-1.9658,
+        tx_lon=30.0392,
+        rx_lat=-1.9500,
+        rx_lon=30.0600,
+        tx_height_m=20.0,
+        rx_height_m=15.0,
+        frequency_mhz=5800.0,
+        tx_power_dbm=23.0,
+        tx_gain_dbi=25.0,
+        rx_gain_dbi=25.0,
+        rx_sensitivity_dbm=-80.0,
+        propagation_model="itu_p526",
+        polarization="V",
+    )
+
+    p526_script = ws.artifacts.read_script(p526_res.profile.uri)
+    assert p526_script is not None
+    _assert_script_structure(p526_script, workspace_root=ws.root)
+    assert 'DATA_DIR = "data"' in p526_script
+    assert 'ELEVATION_PATH = "elevation/srtm"' in p526_script
+    assert "downloader=False" in p526_script
+    assert 'PROPAGATION_MODEL = "itu_p526"' in p526_script
+    assert "P1812_TIME_PCT" not in p526_script
+    assert render_artifact_script(ws, manifest, p526_res.profile.uri) == p526_script
+
+    with readonly_tree(data_dir):
+        proc = run_exported_script(
+            ws.root / p526_res.profile.script_path,
+            cwd=ws.root,
+            site_dir=tmp_path / "site_p526",
+            block_itur=True,
+        )
+    _assert_rf_script_matches_result(ws=ws, res=p526_res, stdout=proc.stdout)
+
+    # 2. p1812 with separate --data-dir outside workspace
+    sep_data_dir = write_elevation_data_bundle(tmp_path / "ext_data", l_shaped_coverage_polygon)
+    sep_ws = Workspace(tmp_path / "ws_p1812", data_dir=sep_data_dir)
+    sep_manifest = sep_ws.load_manifest()
+    p1812_res = run_evaluate_rf_link(
+        sep_ws,
+        sep_manifest,
+        tx_lat=-1.9658,
+        tx_lon=30.0392,
+        rx_lat=-1.9500,
+        rx_lon=30.0600,
+        tx_height_m=20.0,
+        rx_height_m=15.0,
+        frequency_mhz=2400.0,
+        tx_power_dbm=23.0,
+        tx_gain_dbi=20.0,
+        rx_gain_dbi=20.0,
+        rx_sensitivity_dbm=-85.0,
+        propagation_model="p1812",
+        polarization="H",
+    )
+
+    p1812_script = sep_ws.artifacts.read_script(p1812_res.profile.uri)
+    assert p1812_script is not None
+    _assert_script_structure(p1812_script, workspace_root=sep_ws.root)
+    assert 'DATA_DIR = "../ext_data"' in p1812_script
+    assert 'PROPAGATION_MODEL = "p1812"' in p1812_script
+    assert "P1812_TIME_PCT = 50.0" in p1812_script
+    assert "P1812_LOCATION_PCT = 50.0" in p1812_script
+    assert "P1812_SIGMA_LOCATION_DB = 0.0" in p1812_script
+    assert render_artifact_script(sep_ws, sep_manifest, p1812_res.profile.uri) == p1812_script
+
+    with readonly_tree(sep_data_dir):
+        proc_p1812 = run_exported_script(
+            sep_ws.root / p1812_res.profile.script_path,
+            cwd=sep_ws.root,
+            site_dir=tmp_path / "site_p1812",
+            block_itur=True,
+        )
+    _assert_rf_script_matches_result(ws=sep_ws, res=p1812_res, stdout=proc_p1812.stdout)
+
+
+def test_evaluate_rf_link_scripts_execute_and_agree_with_itur(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    pytest.importorskip("itur")
+
+    data_dir = write_elevation_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    for model, freq in (("itu_p526", 18_000.0), ("p1812", 2400.0)):
+        res = run_evaluate_rf_link(
+            ws,
+            manifest,
+            tx_lat=-1.9658,
+            tx_lon=30.0392,
+            rx_lat=-1.9500,
+            rx_lon=30.0600,
+            tx_height_m=20.0,
+            rx_height_m=15.0,
+            frequency_mhz=freq,
+            tx_power_dbm=23.0,
+            tx_gain_dbi=25.0,
+            rx_gain_dbi=25.0,
+            rx_sensitivity_dbm=-80.0,
+            propagation_model=model,  # type: ignore[arg-type]
+            polarization="V",
+        )
+        script_text = ws.artifacts.read_script(res.profile.uri)
+        assert script_text is not None
+        _assert_script_structure(script_text, workspace_root=ws.root)
+
+        if (ws.root / "profile.parquet").exists():
+            (ws.root / "profile.parquet").unlink()
+
+        with readonly_tree(data_dir):
+            proc = run_exported_script(
+                ws.root / res.profile.script_path,
+                cwd=ws.root,
+                site_dir=tmp_path / f"site_itur_{model}",
+                block_itur=False,
+            )
+        _assert_rf_script_matches_result(ws=ws, res=res, stdout=proc.stdout)

@@ -42,7 +42,11 @@ from gigaspatial.mcp.manifest import DataManifestStore
 from gigaspatial.mcp.models import (
     TOOL_ANNOTATIONS,
     DatasetKind,
+    Gain,
     GridMetric,
+    Height,
+    Lat,
+    Lon,
     PointMetric,
     PointsUri,
     ToolResult,
@@ -51,6 +55,7 @@ from gigaspatial.mcp.tools import (
     run_analyze_road_network,
     run_build_h3_view,
     run_enrich_points,
+    run_evaluate_rf_link,
     run_inspect_dataset,
     run_list_catalog,
 )
@@ -276,6 +281,48 @@ class GigaSpatialMCPServer(MCPServer):
                 ),
             )
 
+        async def evaluate_rf_link(
+            tx_lat: Lat,
+            tx_lon: Lon,
+            rx_lat: Lat,
+            rx_lon: Lon,
+            tx_height_m: Height,
+            rx_height_m: Height,
+            frequency_mhz: Annotated[float, Field(ge=30, le=100_000, description="MHz.")],
+            tx_power_dbm: Annotated[float, Field(ge=-30, le=80, description="dBm.")],
+            tx_gain_dbi: Gain,
+            rx_gain_dbi: Gain,
+            rx_sensitivity_dbm: Annotated[float, Field(ge=-150, le=0, description="dBm.")],
+            propagation_model: Annotated[
+                Literal["itu_p526", "p1812"],
+                Field(
+                    description="p1812 is for 30 to 6000 MHz only; itu_p526 for microwave links."
+                ),
+            ] = "itu_p526",
+            polarization: Literal["H", "V"] = "V",
+        ) -> CallToolResult:
+            """Check one radio link over terrain: line of sight, path loss, fade margin, and availability. Clutter is not modelled."""
+            return await self._run_tool_sync(
+                "evaluate_rf_link",
+                lambda: run_evaluate_rf_link(
+                    self.workspace,
+                    self.manifest,
+                    tx_lat=tx_lat,
+                    tx_lon=tx_lon,
+                    rx_lat=rx_lat,
+                    rx_lon=rx_lon,
+                    tx_height_m=tx_height_m,
+                    rx_height_m=rx_height_m,
+                    frequency_mhz=frequency_mhz,
+                    tx_power_dbm=tx_power_dbm,
+                    tx_gain_dbi=tx_gain_dbi,
+                    rx_gain_dbi=rx_gain_dbi,
+                    rx_sensitivity_dbm=rx_sensitivity_dbm,
+                    propagation_model=propagation_model,
+                    polarization=polarization,
+                ),
+            )
+
         self.add_tool(
             list_catalog,
             annotations=ToolAnnotations.model_validate(TOOL_ANNOTATIONS["list_catalog"]),
@@ -300,6 +347,13 @@ class GigaSpatialMCPServer(MCPServer):
             analyze_road_network,
             annotations=ToolAnnotations.model_validate(
                 TOOL_ANNOTATIONS["analyze_road_network"]
+            ),
+            structured_output=False,
+        )
+        self.add_tool(
+            evaluate_rf_link,
+            annotations=ToolAnnotations.model_validate(
+                TOOL_ANNOTATIONS["evaluate_rf_link"]
             ),
             structured_output=False,
         )

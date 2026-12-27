@@ -10,6 +10,7 @@ import socket
 import stat
 import subprocess
 import sys
+import types
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
@@ -257,6 +258,30 @@ _socket.gethostbyaddr = _blocked
 
 
 KIGALI_ROADS_FIXTURE = Path(__file__).resolve().parents[1] / "data" / "mcp" / "kigali_roads"
+KIGALI_SRTM_FIXTURE = Path(__file__).resolve().parents[1] / "data" / "mcp" / "kigali_srtm"
+SRTM_LPDAAC_ATTRIBUTION = (
+    "NASA JPL (2013). NASA Shuttle Radar Topography Mission Global 1 arc second "
+    "[Data set]. NASA EOSDIS LP DAAC. https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003"
+)
+
+SUBPROCESS_ITUR_BLOCKER = """\
+import sys as _sys
+
+
+class _BlockedIturFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] == "itur":
+            raise ModuleNotFoundError(
+                f"Optional RF dependency {fullname!r} is blocked in offline MCP test"
+            )
+        return None
+
+
+for _mod_name in list(_sys.modules):
+    if _mod_name.split(".")[0] == "itur":
+        _sys.modules[_mod_name] = None
+_sys.meta_path.insert(0, _BlockedIturFinder())
+"""
 
 SUBPROCESS_ROADS_DEPS_BLOCKER = """\
 import sys as _sys
@@ -278,23 +303,71 @@ _sys.meta_path.insert(0, _BlockedRoadsDepsFinder())
 """
 
 
-def block_roads_optional_deps(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block importing optional roads dependencies (osmnx, osmium) in-process."""
+def _block_optional_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    roots: tuple[str, ...],
+    label: str,
+) -> None:
+    """Block importing optional dependency root packages in-process."""
 
-    class _BlockedRoadsDepsFinder:
+    class _BlockedDepsFinder:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname.split(".")[0] in ("osmnx", "osmium"):
+            if fullname.split(".")[0] in roots:
                 raise ModuleNotFoundError(
-                    f"Optional roads dependency {fullname!r} is blocked in offline MCP test"
+                    f"Optional {label} dependency {fullname!r} is blocked in offline MCP test"
                 )
             return None
 
     for mod_name in list(sys.modules):
-        if mod_name.split(".")[0] in ("osmnx", "osmium"):
+        if mod_name.split(".")[0] in roots:
             monkeypatch.setitem(sys.modules, mod_name, None)
-    monkeypatch.setitem(sys.modules, "osmnx", None)
-    monkeypatch.setitem(sys.modules, "osmium", None)
-    monkeypatch.setattr(sys, "meta_path", [_BlockedRoadsDepsFinder(), *sys.meta_path])
+    for root in roots:
+        monkeypatch.setitem(sys.modules, root, None)
+    monkeypatch.setattr(sys, "meta_path", [_BlockedDepsFinder(), *sys.meta_path])
+
+
+def block_itur_optional_dep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block importing optional RF atmospheric dependency ``itur`` in-process."""
+    _block_optional_modules(monkeypatch, ("itur",), "RF")
+
+
+def block_roads_optional_deps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block importing optional roads dependencies (osmnx, osmium) in-process."""
+    _block_optional_modules(monkeypatch, ("osmnx", "osmium"), "roads")
+
+
+def install_fake_itur(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a deterministic offline ``itur`` stub so with-itur paths run without the rf extra."""
+    for mod_name in list(sys.modules):
+        if mod_name.split(".")[0] == "itur":
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    itu453 = types.ModuleType("itur.models.itu453")
+    itu453.DN65 = lambda lat, lon, p: -200.0  # type: ignore[attr-defined]
+    itu453.DN1 = lambda lat, lon, p: -40.0  # type: ignore[attr-defined]
+
+    itu676 = types.ModuleType("itur.models.itu676")
+    itu676.gaseous_attenuation_terrestrial_path = (  # type: ignore[attr-defined]
+        lambda d_km, f_ghz, el, rho, press, temp, mode: 0.05 * float(d_km)
+    )
+
+    itu837 = types.ModuleType("itur.models.itu837")
+    itu837.rainfall_rate = lambda lat, lon, p: 45.0  # type: ignore[attr-defined]
+
+    models_pkg = types.ModuleType("itur.models")
+    models_pkg.itu453 = itu453  # type: ignore[attr-defined]
+    models_pkg.itu676 = itu676  # type: ignore[attr-defined]
+    models_pkg.itu837 = itu837  # type: ignore[attr-defined]
+
+    itur_pkg = types.ModuleType("itur")
+    itur_pkg.__version__ = "0.4.0-stub"  # type: ignore[attr-defined]
+    itur_pkg.models = models_pkg  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "itur", itur_pkg)
+    monkeypatch.setitem(sys.modules, "itur.models", models_pkg)
+    monkeypatch.setitem(sys.modules, "itur.models.itu453", itu453)
+    monkeypatch.setitem(sys.modules, "itur.models.itu676", itu676)
+    monkeypatch.setitem(sys.modules, "itur.models.itu837", itu837)
 
 
 def _copy_roads_fixture_entry(
@@ -330,6 +403,58 @@ def _copy_roads_fixture_entry(
     }
 
 
+def _copy_elevation_fixture_entry(
+    data_dir: Path,
+    store: LocalDataStore,
+    *,
+    srtm_source: Path = KIGALI_SRTM_FIXTURE,
+    dataset_id: str = "nasa-srtm-rwa-30m",
+    coverage_path: str = "coverage/rwanda.geojson",
+    coverage_label: str = "Rwanda",
+) -> dict:
+    """Copy a directory of SRTM .hgt.zip tiles into data_dir and return its manifest entry."""
+    elev_dst = data_dir / "elevation" / "srtm"
+    elev_dst.parent.mkdir(parents=True, exist_ok=True)
+    if elev_dst.exists():
+        shutil.rmtree(elev_dst)
+    elev_dst.mkdir(parents=True, exist_ok=True)
+    for tile in sorted(srtm_source.glob("*.hgt.zip")):
+        shutil.copy2(tile, elev_dst / tile.name)
+    return {
+        "dataset_id": dataset_id,
+        "kind": "elevation",
+        "title": "NASA SRTM Global 1 arc-second (30 m), Central Kigali",
+        "licence": "Public Domain (NASA EOSDIS LP DAAC)",
+        "attribution": SRTM_LPDAAC_ATTRIBUTION,
+        "source_url": "https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003",
+        "path": "elevation/srtm",
+        "sha256": hash_path_in_store(store, "elevation/srtm"),
+        "crs": "EPSG:4326",
+        "unit": "m",
+        "nodata": -32768.0,
+        "year": 2013,
+        "resolution_m": 30.0,
+        "coverage_path": coverage_path,
+        "coverage_label": coverage_label,
+    }
+
+
+def write_elevation_data_bundle(
+    data_dir: Path,
+    coverage_poly: Polygon,
+    *,
+    srtm_source: Path = KIGALI_SRTM_FIXTURE,
+) -> Path:
+    """Write a small offline data bundle containing the Kigali SRTM elevation fixture."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cov_path = data_dir / "coverage" / "rwanda.geojson"
+    write_coverage_geojson(cov_path, coverage_poly)
+    store = LocalDataStore(base_path=data_dir)
+    entry = _copy_elevation_fixture_entry(data_dir, store, srtm_source=srtm_source)
+    write_manifest_json(data_dir, [entry])
+    return data_dir
+
+
 def write_roads_data_bundle(
     data_dir: Path,
     coverage_poly: Polygon,
@@ -356,6 +481,7 @@ def write_h3_data_bundle(
     include_100m: bool = True,
     include_buildings: bool = True,
     include_roads: bool = False,
+    include_elevation: bool = False,
 ) -> Path:
     """Write a small offline data bundle with real rasters, buildings, and boundaries."""
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -508,6 +634,9 @@ def write_h3_data_bundle(
     if include_roads:
         entries.append(_copy_roads_fixture_entry(data_dir, store))
 
+    if include_elevation:
+        entries.append(_copy_elevation_fixture_entry(data_dir, store))
+
     write_manifest_json(data_dir, entries)
     return data_dir
 
@@ -518,12 +647,15 @@ def run_exported_script(
     cwd: Path,
     site_dir: Path,
     block_roads_deps: bool = True,
+    block_itur: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Execute an exported script.py from ``cwd`` with external sockets blocked."""
     site_dir.mkdir(parents=True, exist_ok=True)
     hook = SUBPROCESS_SOCKET_BLOCKER
     if block_roads_deps:
         hook = hook + "\n" + SUBPROCESS_ROADS_DEPS_BLOCKER
+    if block_itur:
+        hook = hook + "\n" + SUBPROCESS_ITUR_BLOCKER
     (site_dir / "sitecustomize.py").write_text(hook, encoding="utf-8")
 
     repo_root = Path(__file__).resolve().parents[2]

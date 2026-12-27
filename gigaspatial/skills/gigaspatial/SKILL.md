@@ -1,6 +1,6 @@
 ---
 name: gigaspatial
-description: Write Python with the giga-spatial library (import gigaspatial). Use to map population, building footprints, or your own rasters and points onto H3 cells, S2 cells, map tiles, or administrative boundaries, to add population within a radius and the nearest building to points, or to route along road networks and plan connections.
+description: Write Python with the giga-spatial library (import gigaspatial). Use to map population, building footprints, or your own rasters and points onto H3 cells, S2 cells, map tiles, or administrative boundaries, to add population within a radius and the nearest building to points, to route along road networks and plan connections, or to run line-of-sight, viewshed, and RF link-budget analysis over terrain.
 ---
 
 # GigaSpatial
@@ -18,11 +18,12 @@ Read the one that matches the task before writing code.
 | Population, buildings, or a raster on H3 cells, other grids, administrative boundaries, or your own polygons | [references/grids-and-population.md](references/grids-and-population.md) |
 | Population around points, or the nearest building or other place to each point | [references/points-and-buildings.md](references/points-and-buildings.md) |
 | Road networks, travel times, nearest facilities by road, or fibre connection plans | [references/road-networks.md](references/road-networks.md) |
+| Line of sight, elevation profiles, viewsheds, or point-to-point RF link budgets (ITU-R P.526 or P.1812) | [references/radio-links.md](references/radio-links.md) |
 | Anything else | The index of classes and guides at <https://unicef.github.io/giga-spatial/latest/llms.txt> |
 
 ## Rules for every workflow
 
-1. Import from the top level, as in `from gigaspatial import H3ViewGenerator`.
+1. Import from the top level, as in `from gigaspatial import H3ViewGenerator`, except elevation and RF classes, which live in `gigaspatial.processing.elevation` and `gigaspatial.processing.rf`.
 2. Configure before the import. Settings are read once, when `gigaspatial` is imported. A `.env` file is read only if `GIGASPATIAL_ENV_FILE` names it, for example `GIGASPATIAL_ENV_FILE=.env`. WorldPop, GHSL, and the Google-Microsoft buildings need no key.
 3. Give the data store a folder. Pass `LocalDataStore(base_path="data")` as `data_store` to every generator, handler, and `TifProcessor`. Paths are then relative to that folder, and one that leads outside it raises `ValueError`. Downloads go to `data/bronze/`. Leave `ROOT_DATA_DIR` unset, or relative: an absolute path outside the folder makes every handler fail.
 4. State the CRS. Coordinates in a plain table, a tuple, or a bare Shapely geometry are taken as EPSG:4326 without a check. For anything else, pass a `GeoDataFrame` with its CRS set. Generators reproject it, except `ZonalViewGenerator`, which needs the same CRS in `zone_data_crs`.
