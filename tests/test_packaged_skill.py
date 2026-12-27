@@ -1,6 +1,7 @@
 """The packaged agent skill names only what gigaspatial has, and ships in the wheel."""
 
 import ast
+import dataclasses
 import importlib
 import inspect
 import json
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import typing
 import zipfile
 from pathlib import Path
 
@@ -23,15 +25,33 @@ SKILL_FILES = [
     f"{SKILL_ROOT}/SKILL.md",
     f"{SKILL_ROOT}/references/grids-and-population.md",
     f"{SKILL_ROOT}/references/points-and-buildings.md",
+    f"{SKILL_ROOT}/references/radio-links.md",
     f"{SKILL_ROOT}/references/road-networks.md",
 ]
 
-# Names in the skill that are not gigaspatial's, and the columns of its views.
-OTHER_NAMES = {"GeoDataFrame", "ValueError", "gigaspatial", "osmnx", "osmium"}
+# Names in the skill that are not gigaspatial's, and the columns or metadata keys of its outputs.
+OTHER_NAMES = {
+    "FileNotFoundError",
+    "GeoDataFrame",
+    "ValueError",
+    "effective_earth_factor",  # removed legacy LOSAnalyzerConfig key documented as rejected
+    "gigaspatial",
+    "h",  # ITU-R P.1812 mathematical symbol for terrain elevation
+    "itur",
+    "osmium",
+    "osmnx",
+}
 COLUMNS = {
+    "availability_multipath_only",
     "building_count",
     "building_within_1000m",
+    "dcr_km",
+    "dct_km",
     "distance",
+    "distance_km",
+    "dn_source",
+    "gas_skipped",
+    "geoclimatic_source",
     "kind",
     "length",
     "maxspeed",
@@ -39,13 +59,21 @@ COLUMNS = {
     "nearest_building_distance_m",
     "nearest_building_id",
     "origin",
+    "origin_id",
+    "origin_lat",
+    "origin_lon",
     "poi_id",
     "population",
+    "rain_skipped",
     "speed_kph",
     "target",
+    "target_id",
+    "target_lat",
+    "target_lon",
     "travel_time",
     "x",
     "y",
+    "zone",
     "zone_id",
 }
 
@@ -64,6 +92,10 @@ def _resolve(path):
         return importlib.import_module(path)
     except ModuleNotFoundError:
         return getattr(importlib.import_module(module), name)
+
+
+def _import_stmt(obj, name):
+    return f"from {obj.__module__} import {name}"
 
 
 def _check_code(code):
@@ -105,14 +137,46 @@ def _check_code(code):
     return imported
 
 
+def _collect_class_members(obj, names):
+    members = {name: getattr(obj, name) for name in dir(obj) if name[0] != "_"}
+    names.update(members)
+    if hasattr(obj, "model_fields"):
+        names.update(obj.model_fields)
+    if dataclasses.is_dataclass(obj):
+        names.update(f.name for f in dataclasses.fields(obj))
+    return members
+
+
 def _members_and_parameters(objects):
     names = set()
+    return_types = set()
     for obj in objects:
-        members = {name: getattr(obj, name) for name in dir(obj) if name[0] != "_"}
-        names.update(members)
+        members = _collect_class_members(obj, names)
         for function in [obj, *filter(inspect.isfunction, members.values())]:
-            names.update(inspect.signature(function).parameters)
+            try:
+                names.update(inspect.signature(function).parameters)
+            except (TypeError, ValueError):
+                pass
+            if inspect.isfunction(function):
+                try:
+                    ret = typing.get_type_hints(function).get("return")
+                except Exception:
+                    ret = None
+                if inspect.isclass(ret) and ret.__module__.startswith("gigaspatial."):
+                    return_types.add(ret)
+    for ret_cls in return_types:
+        _collect_class_members(ret_cls, names)
     return names
+
+
+def _check_inline_object_ref(obj, name, member, rest, span, unknown):
+    if member:
+        if not hasattr(obj, member):
+            unknown.append(span)
+        elif rest and rest != "()":
+            _check_code(f"{_import_stmt(obj, name)}\n{name}.{member}{rest}")
+    elif rest and rest != "()":
+        _check_code(f"{_import_stmt(obj, name)}\n{name}{rest}")
 
 
 @pytest.mark.parametrize("skill_file", SKILL_FILES)
@@ -145,8 +209,20 @@ def test_every_name_in_the_skill_exists(skill_file):
                     _check_code(f"from gigaspatial import {name}\n{name}.{member}{rest}")
             else:
                 objects.update(_check_code(f"from gigaspatial import {name}\n{name}{rest or ''}"))
+        elif name in objects:
+            _check_inline_object_ref(objects[name], name, member, rest, span, unknown)
         elif name[0].isupper():
-            if name not in settings:
+            # Also allow documented public exports of subpackages referenced in this file.
+            subpkg_obj = None
+            for path in MODULE_PATH.findall(text):
+                mod = _resolve(path)
+                if inspect.ismodule(mod) and hasattr(mod, name):
+                    subpkg_obj = getattr(mod, name)
+                    objects[name] = subpkg_obj
+                    break
+            if subpkg_obj is not None:
+                _check_inline_object_ref(subpkg_obj, name, member, rest, span, unknown)
+            elif name not in settings:
                 unknown.append(span)
         elif not member:  # a lowercase name with a dot is a file, such as clinics.csv
             lowercase.add(name)

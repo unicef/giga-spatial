@@ -1,0 +1,17 @@
+NASA SRTM Elevation Fixture (Central Kigali)
+============================================
+
+This directory contains a 1-arc-second (30 m) NASA SRTMGL1 elevation tile
+fixture (S02E030.SRTMGL1.hgt.zip) used by offline MCP tests.
+
+Source: NASA SRTM Global 1 arc second V003 (SRTMGL1.003), tile S02E030.
+Unmodified SRTMGL1 elevations are retained over central Kigali
+(bbox 30.03, -1.98, 30.09, -1.93; elevation range 1,362 m to 1,860 m); cells
+outside that window in the 1x1 degree tile are padded with a constant 1,450 m
+to keep the committed fixture small (75 KB).
+
+Reuse notice: NASA EOSDIS LP DAAC states that SRTM data has no restrictions on
+reuse, sale, or redistribution and requests the citation below.
+
+Attribution:
+NASA JPL (2013). NASA Shuttle Radar Topography Mission Global 1 arc second [Data set]. NASA EOSDIS LP DAAC. https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003

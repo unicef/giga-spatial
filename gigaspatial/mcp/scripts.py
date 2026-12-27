@@ -29,6 +29,9 @@ from gigaspatial.mcp.workspace import Workspace
 __all__ = [
     "LineageNode",
     "MAX_ROAD_INSERT_DISTANCE_M",
+    "P1812_FIXED_LOCATION_PCT",
+    "P1812_FIXED_SIGMA_LOCATION_DB",
+    "P1812_FIXED_TIME_PCT",
     "ROAD_CONNECTION_SPEED_KPH",
     "ScriptBuilder",
     "format_radius_label",
@@ -39,6 +42,9 @@ __all__ = [
 
 MAX_ROAD_INSERT_DISTANCE_M = 2_000.0
 ROAD_CONNECTION_SPEED_KPH = 5.0
+P1812_FIXED_TIME_PCT = 50.0
+P1812_FIXED_LOCATION_PCT = 50.0
+P1812_FIXED_SIGMA_LOCATION_DB = 0.0
 
 
 def format_radius_label(radius_m: float) -> str:
@@ -55,14 +61,19 @@ def population_radius_column(radius_m: float) -> str:
 
 _RESERVED_VAR_NAMES: frozenset[str] = frozenset(
     {
+        "analyzer",
         "area",
         "area_geometry",
         "boundary",
         "buildings",
         "cells",
+        "config",
         "data",
+        "elevation",
         "inputs",
+        "link",
         "population",
+        "radio",
         "roads",
     }
 )
@@ -852,6 +863,132 @@ def _render_analyze_road_network(
         builder.add_section(print_lines)
 
 
+def _render_evaluate_rf_link(
+    builder: ScriptBuilder,
+    node: LineageNode,
+    manifest: Optional[DataManifestStore],
+    *,
+    is_final: bool,
+) -> None:
+    args = node.step.arguments
+    tx_lat = float(args["tx_lat"])
+    tx_lon = float(args["tx_lon"])
+    rx_lat = float(args["rx_lat"])
+    rx_lon = float(args["rx_lon"])
+    tx_height_m = float(args["tx_height_m"])
+    rx_height_m = float(args["rx_height_m"])
+    frequency_mhz = float(args["frequency_mhz"])
+    tx_power_dbm = float(args["tx_power_dbm"])
+    tx_gain_dbi = float(args["tx_gain_dbi"])
+    rx_gain_dbi = float(args["rx_gain_dbi"])
+    rx_sensitivity_dbm = float(args["rx_sensitivity_dbm"])
+    propagation_model = str(args.get("propagation_model", "itu_p526"))
+    polarization = str(args.get("polarization", "V"))
+
+    if propagation_model not in ("itu_p526", "p1812"):
+        raise McpToolError(
+            "invalid_argument",
+            f"Unsupported propagation_model '{propagation_model}' in step.json",
+            "propagation_model must be 'itu_p526' or 'p1812'.",
+        )
+
+    data_var = builder.ensure_data_store()
+    elev_ds = _resolve_manifest_dataset(node, manifest, role="elevation")
+
+    builder.add_gigaspatial_import(
+        "SRTMManager",
+        module="gigaspatial.processing.elevation",
+    )
+    builder.add_gigaspatial_import(
+        "LinkBudgetAnalyzer",
+        module="gigaspatial.processing.rf",
+    )
+    builder.add_gigaspatial_import(
+        "LinkBudgetConfig",
+        module="gigaspatial.processing.rf",
+    )
+    builder.add_gigaspatial_import(
+        "RadioConfig",
+        module="gigaspatial.processing.rf",
+    )
+
+    elev_const = builder.add_constant("ELEVATION_PATH", elev_ds.path)
+    tx_lat_const = builder.add_constant("TX_LAT", tx_lat)
+    tx_lon_const = builder.add_constant("TX_LON", tx_lon)
+    rx_lat_const = builder.add_constant("RX_LAT", rx_lat)
+    rx_lon_const = builder.add_constant("RX_LON", rx_lon)
+    tx_h_const = builder.add_constant("TX_HEIGHT_M", tx_height_m)
+    rx_h_const = builder.add_constant("RX_HEIGHT_M", rx_height_m)
+    freq_const = builder.add_constant("FREQUENCY_MHZ", frequency_mhz)
+    tx_pwr_const = builder.add_constant("TX_POWER_DBM", tx_power_dbm)
+    tx_gain_const = builder.add_constant("TX_GAIN_DBI", tx_gain_dbi)
+    rx_gain_const = builder.add_constant("RX_GAIN_DBI", rx_gain_dbi)
+    rx_sens_const = builder.add_constant("RX_SENSITIVITY_DBM", rx_sensitivity_dbm)
+    model_const = builder.add_constant("PROPAGATION_MODEL", propagation_model)
+    pol_const = builder.add_constant("POLARIZATION", polarization)
+
+    config_lines = [
+        "config = LinkBudgetConfig(",
+        f"    propagation_model={model_const},",
+    ]
+    if propagation_model == "p1812":
+        p1812_time_const = builder.add_constant("P1812_TIME_PCT", P1812_FIXED_TIME_PCT)
+        p1812_loc_const = builder.add_constant("P1812_LOCATION_PCT", P1812_FIXED_LOCATION_PCT)
+        p1812_sigma_const = builder.add_constant(
+            "P1812_SIGMA_LOCATION_DB", P1812_FIXED_SIGMA_LOCATION_DB
+        )
+        config_lines.append(f"    p1812_time_pct={p1812_time_const},")
+        config_lines.append(f"    p1812_location_pct={p1812_loc_const},")
+        config_lines.append(f"    p1812_sigma_location_db={p1812_sigma_const},")
+    config_lines.append(")")
+
+    profile_var = builder.allocate_var(node.uri, "profile")
+
+    lines = [
+        "elevation = SRTMManager(",
+        f"    srtm_directory={elev_const},",
+        "    downloader=False,",
+        f"    data_store={data_var},",
+        ")",
+        "radio = RadioConfig(",
+        f"    frequency_mhz={freq_const},",
+        f"    tx_power_dbm={tx_pwr_const},",
+        f"    tx_gain_dbi={tx_gain_const},",
+        f"    rx_gain_dbi={rx_gain_const},",
+        f"    rx_sensitivity_dbm={rx_sens_const},",
+        f"    polarization={pol_const},",
+        ")",
+        *config_lines,
+        "analyzer = LinkBudgetAnalyzer.from_manager(elevation, config=config)",
+        "link = analyzer.analyze(",
+        f"    start_lat={tx_lat_const},",
+        f"    start_lon={tx_lon_const},",
+        f"    end_lat={rx_lat_const},",
+        f"    end_lon={rx_lon_const},",
+        "    radio=radio,",
+        f"    tx_height_m={tx_h_const},",
+        f"    rx_height_m={rx_h_const},",
+        ")",
+        f"{profile_var} = link.los_result.profile",
+    ]
+    if is_final:
+        lines.append(f'{profile_var}.to_parquet("{profile_var}.parquet")')
+    builder.add_section(lines)
+
+    if is_final:
+        builder.add_section(
+            [
+                'print(f"Status: {link.status} (line of sight: {link.los_result.is_visual_los})")',
+                'print(f"Distance (km): {link.metadata[\'distance_km\']:.3f}")',
+                'print(f"FSPL (dB): {link.fspl_db:.2f}")',
+                'print(f"Path loss (dB): {link.path_loss_db:.2f}")',
+                'print(f"RX power (dBm): {link.rx_power_dbm:.2f}")',
+                'print(f"Fade margin (dB): {link.fade_margin_db:.2f}")',
+                'print(f"Availability (%): {link.availability_pct:.5f}")',
+            ]
+        )
+
+
 def _render_node(
     builder: ScriptBuilder,
     node: LineageNode,
@@ -870,6 +1007,9 @@ def _render_node(
         return
     if node.step.tool == "analyze_road_network":
         _render_analyze_road_network(builder, node, manifest, is_final=is_final)
+        return
+    if node.step.tool == "evaluate_rf_link":
+        _render_evaluate_rf_link(builder, node, manifest, is_final=is_final)
         return
     raise McpToolError(
         "invalid_argument",

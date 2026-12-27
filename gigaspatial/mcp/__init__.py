@@ -117,6 +117,7 @@ __getattr__, __dir__, _exports = attach(
             "run_analyze_road_network",
             "run_build_h3_view",
             "run_enrich_points",
+            "run_evaluate_rf_link",
             "run_inspect_dataset",
             "run_list_catalog",
         ],
@@ -243,6 +244,7 @@ if TYPE_CHECKING:
         run_analyze_road_network,
         run_build_h3_view,
         run_enrich_points,
+        run_evaluate_rf_link,
         run_inspect_dataset,
         run_list_catalog,
     )

@@ -31,8 +31,11 @@ from tests.mcp.conftest import (  # noqa: E402
     PRIVATE_MARKERS,
     SUBPROCESS_ROADS_DEPS_BLOCKER,
     SUBPROCESS_SOCKET_BLOCKER,
+    block_itur_optional_dep,
     block_roads_optional_deps,
+    install_fake_itur,
     readonly_tree,
+    write_elevation_data_bundle,
     write_h3_data_bundle,
     write_manifest_json,
     write_private_marker_csv,
@@ -254,6 +257,7 @@ def test_read_only_data_dir_produces_identical_tool_results(
         tmp_path / "data",
         l_shaped_coverage_polygon,
         include_roads=True,
+        include_elevation=True,
     )
 
     def _write_inputs(ws_dir: Path) -> None:
@@ -270,7 +274,7 @@ def test_read_only_data_dir_produces_identical_tool_results(
     server_rw = create_mcp_server(ws_rw, data_dir=data_dir)
     _write_inputs(ws_rw)
 
-    async def _run_tools(client: ClientSession) -> tuple[dict, dict, dict, dict, dict]:
+    async def _run_tools(client: ClientSession) -> tuple[dict, dict, dict, dict, dict, dict]:
         cat = await client.call_tool("list_catalog", {})
         insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
         insp_clinics = await client.call_tool("inspect_dataset", {"file_name": "clinics.csv"})
@@ -300,6 +304,24 @@ def test_read_only_data_dir_produces_identical_tool_results(
                 "default_speed_kph": 30,
             },
         )
+        rf = await client.call_tool(
+            "evaluate_rf_link",
+            {
+                "tx_lat": -1.9658,
+                "tx_lon": 30.0392,
+                "rx_lat": -1.9500,
+                "rx_lon": 30.0600,
+                "tx_height_m": 20.0,
+                "rx_height_m": 15.0,
+                "frequency_mhz": 5800.0,
+                "tx_power_dbm": 23.0,
+                "tx_gain_dbi": 25.0,
+                "rx_gain_dbi": 25.0,
+                "rx_sensitivity_dbm": -80.0,
+                "propagation_model": "itu_p526",
+                "polarization": "V",
+            },
+        )
         assert (
             not cat.is_error
             and not insp.is_error
@@ -307,6 +329,7 @@ def test_read_only_data_dir_produces_identical_tool_results(
             and not h3.is_error
             and not enriched.is_error
             and not roads.is_error
+            and not rf.is_error
         )
         return (
             cat.structured_content,
@@ -314,6 +337,7 @@ def test_read_only_data_dir_produces_identical_tool_results(
             h3.structured_content,
             enriched.structured_content,
             roads.structured_content,
+            rf.structured_content,
         )
 
     rw_results = _run_in_memory_session(server_rw, _run_tools)
@@ -691,6 +715,117 @@ def test_analyze_road_network_mcp_tool_offline_privacy_and_refusals(
     _run_in_memory_session(server, _exercise)
 
 
+def test_evaluate_rf_link_mcp_tool_session_with_and_without_itur_and_refusals(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_elevation_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    server = create_mcp_server(tmp_path / "ws", data_dir=data_dir)
+
+    base_args: dict[str, Any] = {
+        "tx_lat": -1.9658,
+        "tx_lon": 30.0392,
+        "rx_lat": -1.9500,
+        "rx_lon": 30.0600,
+        "tx_height_m": 20.0,
+        "rx_height_m": 15.0,
+        "frequency_mhz": 2400.0,
+        "tx_power_dbm": 23.0,
+        "tx_gain_dbi": 25.0,
+        "rx_gain_dbi": 25.0,
+        "rx_sensitivity_dbm": -80.0,
+        "propagation_model": "p1812",
+        "polarization": "V",
+    }
+
+    # 1. Without itur -> all three expected warnings and multipath_only scope
+    block_itur_optional_dep(monkeypatch)
+
+    async def _exercise_without_itur(client: ClientSession) -> str:
+        call = await client.call_tool("evaluate_rf_link", base_args)
+        assert not call.is_error
+        assert call.structured_content is not None
+        assert json.loads(call.content[0].text) == call.structured_content
+        assert call.structured_content["propagation_model"] == "p1812"
+        assert call.structured_content["line_of_sight"] is True
+        assert call.structured_content["gas_loss_db"] is None
+        assert call.structured_content["rain_loss_001_db"] is None
+        assert call.structured_content["availability_scope"] == "multipath_only"
+        assert call.structured_content["refractivity_source"] == "climate_zone_fallback"
+        assert {w["code"] for w in call.structured_content["warnings"]} == {
+            "gas_loss_not_modelled",
+            "rain_not_modelled",
+            "refractivity_fallback",
+        }
+        profile_uri = call.structured_content["profile"]["uri"]
+        assert "clutter" in call.structured_content["profile"]["title"].lower()
+
+        # Resource list & read return profile summary only with cacheScope="private"
+        res_list = await client.list_resources()
+        assert res_list.cache_scope == "private"
+        assert profile_uri in {str(r.uri) for r in res_list.resources}
+
+        read_prof = await client.read_resource(profile_uri)
+        assert read_prof.cache_scope == "private"
+        assert read_prof.contents[0].mime_type == "application/json"
+        assert json.loads(read_prof.contents[0].text) == call.structured_content["profile"]
+
+        # Domain refusal: out_of_coverage (cutout inside bbox, outside polygon)
+        refused_cov = await client.call_tool(
+            "evaluate_rf_link",
+            {**base_args, "rx_lat": -1.70, "rx_lon": 30.30},
+        )
+        assert refused_cov.is_error is True
+        assert refused_cov.content[0].text.startswith(
+            "Error executing tool evaluate_rf_link: out_of_coverage:"
+        )
+        assert "1 endpoint" in refused_cov.content[0].text
+
+        # Domain refusal: p1812 frequency above 6,000 MHz suggests itu_p526
+        refused_freq = await client.call_tool(
+            "evaluate_rf_link",
+            {**base_args, "frequency_mhz": 7500.0, "propagation_model": "p1812"},
+        )
+        assert refused_freq.is_error is True
+        assert refused_freq.content[0].text.startswith(
+            "Error executing tool evaluate_rf_link: invalid_argument:"
+        )
+        assert "itu_p526" in refused_freq.content[0].text
+
+        # Schema refusal: antenna height out of bounds (without leaking bad value)
+        bad_schema = await client.call_tool(
+            "evaluate_rf_link",
+            {**base_args, "tx_height_m": 999.0},
+        )
+        assert bad_schema.is_error is True
+        assert "999" not in bad_schema.content[0].text
+
+        return profile_uri
+
+    no_itur_uri = _run_in_memory_session(server, _exercise_without_itur)
+
+    # 2. With itur present (real package when installed, deterministic stub otherwise)
+    monkeypatch.undo()
+    try:
+        import itur  # noqa: F401
+    except ImportError:
+        install_fake_itur(monkeypatch)
+
+    async def _exercise_with_itur(client: ClientSession) -> None:
+        call = await client.call_tool("evaluate_rf_link", base_args)
+        assert not call.is_error
+        assert call.structured_content is not None
+        assert call.structured_content["profile"]["uri"] != no_itur_uri
+        assert call.structured_content["warnings"] == []
+        assert call.structured_content["gas_loss_db"] is not None
+        assert call.structured_content["rain_loss_001_db"] is not None
+        assert call.structured_content["availability_scope"] == "multipath_and_rain"
+        assert call.structured_content["refractivity_source"] == "itu-r-p453"
+
+    _run_in_memory_session(server, _exercise_with_itur)
+
+
 def test_tools_run_on_worker_thread_one_at_a_time(
     tmp_path: Path,
     l_shaped_coverage_polygon: Polygon,
@@ -751,6 +886,7 @@ def test_subprocess_mcp_session_with_blocked_sockets(
         tmp_path / "data",
         l_shaped_coverage_polygon,
         include_roads=True,
+        include_elevation=True,
     )
     ws_dir = tmp_path / "ws"
     (ws_dir / "inputs").mkdir(parents=True)
@@ -797,7 +933,7 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                     # 2. list_catalog works completely offline
                     cat = await client.call_tool("list_catalog", {})
                     assert not cat.is_error
-                    assert len(cat.structured_content["datasets"]) == 5
+                    assert len(cat.structured_content["datasets"]) == 6
 
                     # 3. inspect_dataset creates private artifact without leaking markers
                     insp = await client.call_tool("inspect_dataset", {"file_name": "schools.csv"})
@@ -872,6 +1008,29 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                         else:
                             assert marker not in road_call.content[0].text
 
+                    # 5c. evaluate_rf_link runs offline with blocked sockets
+                    rf_call = await client.call_tool(
+                        "evaluate_rf_link",
+                        {
+                            "tx_lat": -1.9658,
+                            "tx_lon": 30.0392,
+                            "rx_lat": -1.9500,
+                            "rx_lon": 30.0600,
+                            "tx_height_m": 20.0,
+                            "rx_height_m": 15.0,
+                            "frequency_mhz": 5800.0,
+                            "tx_power_dbm": 23.0,
+                            "tx_gain_dbi": 25.0,
+                            "rx_gain_dbi": 25.0,
+                            "rx_sensitivity_dbm": -80.0,
+                            "propagation_model": "itu_p526",
+                            "polarization": "V",
+                        },
+                    )
+                    assert not rf_call.is_error
+                    rf_uri = rf_call.structured_content["profile"]["uri"]
+                    assert rf_call.structured_content["line_of_sight"] is True
+
                     # 6. resources/list & resources/read have cacheScope="private" and summary only
                     res_list = await client.list_resources()
                     assert res_list.cache_scope == "private"
@@ -883,6 +1042,7 @@ def test_subprocess_mcp_session_with_blocked_sockets(
                         bld_uri,
                         routes_uri,
                         net_uri,
+                        rf_uri,
                     }
 
                     res_read = await client.read_resource(bld_uri)

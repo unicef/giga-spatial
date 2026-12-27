@@ -1,4 +1,4 @@
-"""Tests for offline list_catalog, inspect_dataset, build_h3_view, enrich_points, and analyze_road_network tool logic (no mcp package needed)."""
+"""Tests for offline MCP tool domain logic (no mcp package needed)."""
 
 from __future__ import annotations
 
@@ -21,18 +21,26 @@ from gigaspatial.mcp.tools import (
     run_analyze_road_network,
     run_build_h3_view,
     run_enrich_points,
+    run_evaluate_rf_link,
     run_inspect_dataset,
     run_list_catalog,
 )
 from gigaspatial.mcp.workspace import Workspace
+from gigaspatial.processing.elevation import SRTMManager
 from gigaspatial.processing.geodesy import haversine
 from gigaspatial.processing.network import SpatialNetwork
+from gigaspatial.processing.rf import LinkBudgetAnalyzer, LinkBudgetConfig, RadioConfig
 from tests.mcp.conftest import (
     KIGALI_ROADS_FIXTURE,
+    KIGALI_SRTM_FIXTURE,
     PRIVATE_MARKERS,
     SECTOR_BOUNDARY_POLYGON,
+    SRTM_LPDAAC_ATTRIBUTION,
+    block_itur_optional_dep,
     block_roads_optional_deps,
+    install_fake_itur,
     readonly_tree,
+    write_elevation_data_bundle,
     write_h3_data_bundle,
     write_manifest_json,
     write_private_marker_csv,
@@ -2118,3 +2126,512 @@ def test_analyze_road_network_argument_and_artifact_validation(
             minimise="distance",
         )
     assert no_roads_exc.value.code == "unknown_dataset"
+
+
+# ----- evaluate_rf_link (L9)
+
+
+# Central Kigali clear link: Mount Kigali summit (1,860 m) -> Kiyovu ridge (1,552 m), ~2.9 km
+_KIGALI_CLEAR_LINK = {
+    "tx_lat": -1.9658,
+    "tx_lon": 30.0392,
+    "rx_lat": -1.9500,
+    "rx_lon": 30.0600,
+    "tx_height_m": 20.0,
+    "rx_height_m": 15.0,
+    "tx_power_dbm": 23.0,
+    "tx_gain_dbi": 25.0,
+    "rx_gain_dbi": 25.0,
+    "rx_sensitivity_dbm": -80.0,
+}
+
+# Central Kigali obstructed link across Mount Kigali ridge: Nyabugogo valley (1,369 m) -> south slope (1,581 m)
+_KIGALI_BLOCKED_LINK = {
+    "tx_lat": -1.9425,
+    "tx_lon": 30.0372,
+    "rx_lat": -1.9780,
+    "rx_lon": 30.0450,
+    "tx_height_m": 10.0,
+    "rx_height_m": 10.0,
+    "tx_power_dbm": 20.0,
+    "tx_gain_dbi": 15.0,
+    "rx_gain_dbi": 15.0,
+    "rx_sensitivity_dbm": -75.0,
+}
+
+
+def test_kigali_srtm_fixture_attribution_has_exact_lpdaac_citation():
+    attribution_path = KIGALI_SRTM_FIXTURE / "ATTRIBUTION"
+    tile_path = KIGALI_SRTM_FIXTURE / "S02E030.SRTMGL1.hgt.zip"
+
+    assert attribution_path.is_file()
+    assert tile_path.is_file()
+    assert tile_path.stat().st_size < 200_000
+
+    text = attribution_path.read_text(encoding="utf-8")
+    assert SRTM_LPDAAC_ATTRIBUTION in text
+
+
+def test_evaluate_rf_link_without_itur_surfaces_exact_warnings_and_matches_library(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    block_itur_optional_dep(monkeypatch)
+
+    def _no_nasa_downloader(*args, **kwargs):
+        raise AssertionError("evaluate_rf_link must never instantiate NasaSRTMDownloader")
+
+    monkeypatch.setattr(
+        "gigaspatial.processing.elevation.srtm_manager.NasaSRTMDownloader",
+        _no_nasa_downloader,
+    )
+
+    data_dir = write_elevation_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # 1. Clear itu_p526 microwave link without itur
+    p526_res = run_evaluate_rf_link(
+        ws,
+        manifest,
+        **_KIGALI_CLEAR_LINK,
+        frequency_mhz=5800.0,
+        propagation_model="itu_p526",
+        polarization="V",
+    )
+
+    assert p526_res.propagation_model == "itu_p526"
+    assert p526_res.line_of_sight is True
+    assert p526_res.status == "clear"
+    assert p526_res.gas_loss_db is None
+    assert p526_res.rain_loss_001_db is None
+    assert p526_res.availability_scope == "multipath_only"
+    assert p526_res.refractivity_source == "climate_zone_fallback"
+    assert p526_res.distance_km == pytest.approx(2.90, abs=0.15)
+    assert p526_res.fade_margin_db > 10.0
+
+    p526_warnings = {w.code: w.message for w in p526_res.warnings}
+    assert set(p526_warnings) == {
+        "gas_loss_not_modelled",
+        "rain_not_modelled",
+        "refractivity_fallback",
+    }
+    assert "multipath" in p526_warnings["rain_not_modelled"].lower()
+    assert "availability" in p526_warnings["refractivity_fallback"].lower()
+
+    # Profile summary metadata and clutter disclosure
+    assert p526_res.profile.kind == "profile"
+    assert p526_res.profile.private is False
+    assert "clutter" in p526_res.profile.title.lower()
+    assert p526_res.profile.media_type == "application/vnd.apache.parquet"
+    assert p526_res.profile.crs == "EPSG:4326"
+    assert p526_res.profile.bbox == pytest.approx(
+        (30.0392, -1.9658, 30.0600, -1.9500), abs=1e-6
+    )
+    assert p526_res.profile.derived_from == ["nasa-srtm-rwa-30m"]
+    assert p526_res.profile.row_count == 200
+    assert len(p526_res.datasets) == 1
+    assert p526_res.datasets[0].dataset_id == "nasa-srtm-rwa-30m"
+    assert p526_res.datasets[0].attribution == SRTM_LPDAAC_ATTRIBUTION
+
+    cols = {c.name: c for c in p526_res.profile.columns}
+    assert cols["latitude"].values is None and cols["latitude"].stats is None
+    assert cols["longitude"].values is None and cols["longitude"].stats is None
+    assert cols["distance_km"].unit == "km"
+    assert cols["elevation"].unit == "m"
+    assert cols["elevation"].stats is not None
+    assert cols["elevation"].stats.max == pytest.approx(1860.0, abs=5.0)
+
+    # Direct agreement against LinkBudgetAnalyzer on the same offline SRTM directory
+    ref_manager = SRTMManager("elevation/srtm", downloader=False, data_store=manifest.data_store)
+    try:
+        ref_analyzer = LinkBudgetAnalyzer.from_manager(
+            ref_manager,
+            config=LinkBudgetConfig(propagation_model="itu_p526"),
+        )
+        ref = ref_analyzer.analyze(
+            start_lat=_KIGALI_CLEAR_LINK["tx_lat"],
+            start_lon=_KIGALI_CLEAR_LINK["tx_lon"],
+            end_lat=_KIGALI_CLEAR_LINK["rx_lat"],
+            end_lon=_KIGALI_CLEAR_LINK["rx_lon"],
+            radio=RadioConfig(
+                frequency_mhz=5800.0,
+                tx_power_dbm=_KIGALI_CLEAR_LINK["tx_power_dbm"],
+                tx_gain_dbi=_KIGALI_CLEAR_LINK["tx_gain_dbi"],
+                rx_gain_dbi=_KIGALI_CLEAR_LINK["rx_gain_dbi"],
+                rx_sensitivity_dbm=_KIGALI_CLEAR_LINK["rx_sensitivity_dbm"],
+                polarization="V",
+            ),
+            tx_height_m=_KIGALI_CLEAR_LINK["tx_height_m"],
+            rx_height_m=_KIGALI_CLEAR_LINK["rx_height_m"],
+        )
+    finally:
+        ref_manager._temp_dir.cleanup()
+
+    assert p526_res.fspl_db == pytest.approx(ref.fspl_db)
+    assert p526_res.path_loss_db == pytest.approx(ref.path_loss_db)
+    assert p526_res.rx_power_dbm == pytest.approx(ref.rx_power_dbm)
+    assert p526_res.fade_margin_db == pytest.approx(ref.fade_margin_db)
+    assert p526_res.availability_pct == pytest.approx(ref.availability_pct)
+    pd.testing.assert_frame_equal(
+        ws.artifacts.read_table(p526_res.profile.uri),
+        ref.los_result.profile,
+    )
+
+    # Repeating the exact call hits cache without recomputing
+    def _fail_analyze(*args, **kwargs):
+        raise AssertionError("Cache hit must return stored result without recomputing")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(LinkBudgetAnalyzer, "analyze", _fail_analyze)
+        cached = run_evaluate_rf_link(
+            ws,
+            manifest,
+            **_KIGALI_CLEAR_LINK,
+            frequency_mhz=5800.0,
+            propagation_model="itu_p526",
+            polarization="V",
+        )
+    assert cached == p526_res
+
+    # 2. P.1812 link without itur: 50% time / 50% location, exact warnings including P.1812 note
+    p1812_res = run_evaluate_rf_link(
+        ws,
+        manifest,
+        **_KIGALI_CLEAR_LINK,
+        frequency_mhz=2400.0,
+        propagation_model="p1812",
+        polarization="H",
+    )
+    assert p1812_res.propagation_model == "p1812"
+    assert p1812_res.line_of_sight is True
+    assert p1812_res.gas_loss_db is None
+    assert p1812_res.rain_loss_001_db is None
+    assert p1812_res.availability_scope == "multipath_only"
+    assert p1812_res.refractivity_source == "climate_zone_fallback"
+    p1812_warnings = {w.code: w.message for w in p1812_res.warnings}
+    assert set(p1812_warnings) == {
+        "gas_loss_not_modelled",
+        "rain_not_modelled",
+        "refractivity_fallback",
+    }
+    assert "p.1812" in p1812_warnings["gas_loss_not_modelled"].lower()
+    assert "path_loss_db" in p1812_warnings["refractivity_fallback"]
+
+    # 3. Obstructed terrain link across Mount Kigali reports line_of_sight=False and blocked
+    blocked_res = run_evaluate_rf_link(
+        ws,
+        manifest,
+        **_KIGALI_BLOCKED_LINK,
+        frequency_mhz=5800.0,
+        propagation_model="itu_p526",
+        polarization="V",
+    )
+    assert blocked_res.line_of_sight is False
+    assert blocked_res.status == "blocked"
+    assert blocked_res.fade_margin_db < 0.0
+
+
+def test_evaluate_rf_link_with_stub_itur_always_verifies_present_path(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Unconditionally verifies the itur-present path even in environments without [rf]."""
+    install_fake_itur(monkeypatch)
+
+    data_dir = write_elevation_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    for model, freq in (("itu_p526", 5800.0), ("p1812", 2400.0)):
+        res = run_evaluate_rf_link(
+            ws,
+            manifest,
+            **_KIGALI_CLEAR_LINK,
+            frequency_mhz=freq,
+            propagation_model=model,  # type: ignore[arg-type]
+            polarization="V",
+        )
+        assert res.warnings == []
+        assert res.gas_loss_db is not None and res.gas_loss_db > 0.0
+        assert res.rain_loss_001_db is not None and res.rain_loss_001_db >= 0.0
+        assert res.availability_scope == "multipath_and_rain"
+        assert res.refractivity_source == "itu-r-p453"
+
+
+def test_evaluate_rf_link_with_itur_has_no_fallback_warnings_and_distinct_cache(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    pytest.importorskip("itur")
+
+    data_dir = write_elevation_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    # Run both itu_p526 (including > 10 GHz microwave) and p1812 with real itur (sockets blocked!)
+    p526_res = run_evaluate_rf_link(
+        ws,
+        manifest,
+        **_KIGALI_CLEAR_LINK,
+        frequency_mhz=18_000.0,
+        propagation_model="itu_p526",
+        polarization="V",
+    )
+    assert p526_res.warnings == []
+    assert p526_res.gas_loss_db is not None and p526_res.gas_loss_db > 0.0
+    assert p526_res.rain_loss_001_db is not None and p526_res.rain_loss_001_db > 0.0
+    assert p526_res.availability_scope == "multipath_and_rain"
+    assert p526_res.refractivity_source == "itu-r-p453"
+    assert p526_res.line_of_sight is True
+
+    p1812_res = run_evaluate_rf_link(
+        ws,
+        manifest,
+        **_KIGALI_CLEAR_LINK,
+        frequency_mhz=2400.0,
+        propagation_model="p1812",
+        polarization="V",
+    )
+    assert p1812_res.warnings == []
+    assert p1812_res.gas_loss_db is not None and p1812_res.gas_loss_db >= 0.0
+    assert p1812_res.rain_loss_001_db is not None and p1812_res.rain_loss_001_db >= 0.0
+    assert p1812_res.availability_scope == "multipath_and_rain"
+    assert p1812_res.refractivity_source == "itu-r-p453"
+
+    # Running the exact same p1812 call with itur blocked in the SAME workspace does not reuse
+    # the stale itur-enabled cached artifact.
+    block_itur_optional_dep(monkeypatch)
+    p1812_no_itur = run_evaluate_rf_link(
+        ws,
+        manifest,
+        **_KIGALI_CLEAR_LINK,
+        frequency_mhz=2400.0,
+        propagation_model="p1812",
+        polarization="V",
+    )
+    assert p1812_no_itur.profile.uri != p1812_res.profile.uri
+    assert p1812_no_itur.gas_loss_db is None
+    assert p1812_no_itur.rain_loss_001_db is None
+    assert p1812_no_itur.availability_scope == "multipath_only"
+    assert p1812_no_itur.refractivity_source == "climate_zone_fallback"
+    assert {w.code for w in p1812_no_itur.warnings} == {
+        "gas_loss_not_modelled",
+        "rain_not_modelled",
+        "refractivity_fallback",
+    }
+
+
+def test_evaluate_rf_link_refusals_happen_before_loading_elevation(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_elevation_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    def _should_not_open_srtm(*args, **kwargs):
+        raise AssertionError("Refusals must happen before constructing SRTMManager")
+
+    monkeypatch.setattr("gigaspatial.mcp.tools.SRTMManager", _should_not_open_srtm)
+
+    # 1. Endpoint inside bbox but outside L-shaped coverage polygon -> out_of_coverage
+    with pytest.raises(McpToolError) as one_out:
+        run_evaluate_rf_link(
+            ws,
+            manifest,
+            **{**_KIGALI_CLEAR_LINK, "rx_lat": -1.70, "rx_lon": 30.30},
+            frequency_mhz=5800.0,
+        )
+    assert one_out.value.code == "out_of_coverage"
+    assert "1 endpoint" in str(one_out.value)
+    assert "Rwanda" in str(one_out.value)
+
+    # 2. Both endpoints outside coverage -> out_of_coverage naming 2 endpoints
+    with pytest.raises(McpToolError) as both_out:
+        run_evaluate_rf_link(
+            ws,
+            manifest,
+            **{
+                **_KIGALI_CLEAR_LINK,
+                "tx_lat": -1.70,
+                "tx_lon": 30.30,
+                "rx_lat": -1.65,
+                "rx_lon": 30.35,
+            },
+            frequency_mhz=5800.0,
+        )
+    assert both_out.value.code == "out_of_coverage"
+    assert "2 endpoints" in str(both_out.value)
+
+    # 3. P.1812 frequency > 6,000 MHz -> invalid_argument suggesting itu_p526
+    with pytest.raises(McpToolError) as freq_exc:
+        run_evaluate_rf_link(
+            ws,
+            manifest,
+            **_KIGALI_CLEAR_LINK,
+            frequency_mhz=6_500.0,
+            propagation_model="p1812",
+        )
+    assert freq_exc.value.code == "invalid_argument"
+    assert "6,000" in str(freq_exc.value) or "6000" in str(freq_exc.value)
+    assert freq_exc.value.hint is not None and "itu_p526" in freq_exc.value.hint
+
+    # 4. P.1812 latitude outside [-80, 80] -> invalid_argument suggesting itu_p526
+    with pytest.raises(McpToolError) as lat_exc:
+        run_evaluate_rf_link(
+            ws,
+            manifest,
+            **{**_KIGALI_CLEAR_LINK, "tx_lat": 85.0},
+            frequency_mhz=900.0,
+            propagation_model="p1812",
+        )
+    assert lat_exc.value.code == "invalid_argument"
+    assert lat_exc.value.hint is not None and "itu_p526" in lat_exc.value.hint
+
+    # 5. Coincident endpoints -> invalid_argument
+    with pytest.raises(McpToolError) as zero_exc:
+        run_evaluate_rf_link(
+            ws,
+            manifest,
+            **{
+                **_KIGALI_CLEAR_LINK,
+                "rx_lat": _KIGALI_CLEAR_LINK["tx_lat"],
+                "rx_lon": _KIGALI_CLEAR_LINK["tx_lon"],
+            },
+            frequency_mhz=5800.0,
+        )
+    assert zero_exc.value.code == "invalid_argument"
+
+    # 6. Out-of-bounds scalar arguments and invalid enum values
+    for bad_overrides in (
+        {"tx_lat": -91.0},
+        {"rx_lon": 181.0},
+        {"tx_height_m": 0.5},
+        {"rx_height_m": 301.0},
+        {"tx_height_m": True},
+        {"frequency_mhz": 29.0},
+        {"frequency_mhz": 100_001.0},
+        {"frequency_mhz": float("nan")},
+        {"tx_power_dbm": -31.0},
+        {"tx_power_dbm": 81.0},
+        {"tx_gain_dbi": -11.0},
+        {"rx_gain_dbi": 61.0},
+        {"rx_sensitivity_dbm": -151.0},
+        {"rx_sensitivity_dbm": 1.0},
+        {"propagation_model": "free_space"},
+        {"polarization": "C"},
+    ):
+        kwargs = {**_KIGALI_CLEAR_LINK, "frequency_mhz": 5800.0, **bad_overrides}
+        with pytest.raises(McpToolError) as bad_exc:
+            run_evaluate_rf_link(ws, manifest, **kwargs)  # type: ignore[arg-type]
+        assert bad_exc.value.code == "invalid_argument"
+
+    # Missing elevation dataset in manifest -> unknown_dataset
+    no_elev_dir = write_sample_data_bundle(tmp_path / "data_no_elev", l_shaped_coverage_polygon)
+    no_elev_manifest = Workspace(tmp_path / "ws_no_elev", data_dir=no_elev_dir).load_manifest()
+    with pytest.raises(McpToolError) as no_elev_exc:
+        run_evaluate_rf_link(
+            ws,
+            no_elev_manifest,
+            **_KIGALI_CLEAR_LINK,
+            frequency_mhz=5800.0,
+        )
+    assert no_elev_exc.value.code == "unknown_dataset"
+
+    # Empty elevation directory -> invalid_file
+    empty_data_dir = write_elevation_data_bundle(
+        tmp_path / "data_empty_elev", l_shaped_coverage_polygon
+    )
+    for tile in (empty_data_dir / "elevation" / "srtm").glob("*.hgt.zip"):
+        tile.unlink()
+    empty_manifest = Workspace(tmp_path / "ws_empty_elev", data_dir=empty_data_dir).load_manifest()
+    monkeypatch.undo()
+    with pytest.raises(McpToolError) as empty_exc:
+        run_evaluate_rf_link(
+            ws,
+            empty_manifest,
+            **_KIGALI_CLEAR_LINK,
+            frequency_mhz=5800.0,
+        )
+    assert empty_exc.value.code == "invalid_file"
+
+    # Zero artifacts written across all refusals
+    assert ws.artifacts.list_summaries() == []
+
+
+def test_evaluate_rf_link_missing_tile_never_contacts_nasa(
+    tmp_path: Path,
+):
+    # Coverage polygon spans into adjacent tile S02E031 (lon 31.1), which is NOT in elevation/srtm.
+    wide_poly = Polygon([(30.0, -2.0), (31.2, -2.0), (31.2, -1.6), (30.0, -1.6), (30.0, -2.0)])
+    data_dir = write_elevation_data_bundle(tmp_path / "data", wide_poly)
+    ws = Workspace(tmp_path / "ws", data_dir=data_dir)
+    manifest = ws.load_manifest()
+
+    with pytest.raises(McpToolError) as exc_info:
+        run_evaluate_rf_link(
+            ws,
+            manifest,
+            **{**_KIGALI_CLEAR_LINK, "rx_lat": -1.95, "rx_lon": 31.10},
+            frequency_mhz=5800.0,
+        )
+    assert exc_info.value.code == "out_of_coverage"
+    assert str(tmp_path) not in str(exc_info.value)
+    assert ws.artifacts.list_summaries() == []
+
+
+def test_evaluate_rf_link_readonly_data_dir_parity(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    data_dir = write_elevation_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+
+    for without_itur in (True, False):
+        if without_itur:
+            block_itur_optional_dep(monkeypatch)
+        else:
+            monkeypatch.undo()
+            try:
+                import itur  # noqa: F401
+            except ImportError:
+                continue
+
+        for model, freq in (("itu_p526", 5800.0), ("p1812", 2400.0)):
+            tag = f"{'noitur' if without_itur else 'itur'}_{model}"
+            ws_rw = Workspace(tmp_path / f"ws_rw_{tag}", data_dir=data_dir)
+            manifest_rw = ws_rw.load_manifest()
+            rw_res = run_evaluate_rf_link(
+                ws_rw,
+                manifest_rw,
+                **_KIGALI_CLEAR_LINK,
+                frequency_mhz=freq,
+                propagation_model=model,  # type: ignore[arg-type]
+                polarization="V",
+            )
+
+            with readonly_tree(data_dir):
+                ws_ro = Workspace(tmp_path / f"ws_ro_{tag}", data_dir=data_dir)
+                manifest_ro = ws_ro.load_manifest()
+                ro_res = run_evaluate_rf_link(
+                    ws_ro,
+                    manifest_ro,
+                    **_KIGALI_CLEAR_LINK,
+                    frequency_mhz=freq,
+                    propagation_model=model,  # type: ignore[arg-type]
+                    polarization="V",
+                )
+
+            assert ro_res == rw_res
+            pd.testing.assert_frame_equal(
+                ws_rw.artifacts.read_table(rw_res.profile.uri),
+                ws_ro.artifacts.read_table(ro_res.profile.uri),
+            )
+            assert ws_rw.artifacts.read_script(rw_res.profile.uri) == ws_ro.artifacts.read_script(
+                ro_res.profile.uri
+            )

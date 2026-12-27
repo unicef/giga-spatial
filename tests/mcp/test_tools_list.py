@@ -64,6 +64,7 @@ def test_tools_list_matches_snapshot_and_omits_output_schema(
         "build_h3_view",
         "enrich_points",
         "analyze_road_network",
+        "evaluate_rf_link",
     ]
 
     for tool in actual:
