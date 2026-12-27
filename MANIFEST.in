@@ -9,6 +9,7 @@ include PULL_REQUEST_TEMPLATE.md
 include .env_sample
 
 recursive-include gigaspatial *.py
+recursive-include gigaspatial/skills *.md
 recursive-include docs *
 recursive-exclude __pycache__ *
 recursive-exclude *.py[cod]

@@ -69,6 +69,8 @@ That deploys the docs, writes `robots.txt` and the root sitemap with `/latest/` 
 
 `docs/llms.txt` and `docs/llms-full.txt` are written by hand; the docs build only copies them. Check both against `gigaspatial/__init__.py` and `mkdocs.yml` before each release.
 
+The agent skill in `gigaspatial/skills/gigaspatial/` is also written by hand, and it ships in the wheel. Before each release, check its examples, defaults, and pitfalls against the code. `tests/test_packaged_skill.py` checks names, arguments, and the wheel, but not whether the advice is still right.
+
 ## Issues and pull requests
 
 Report bugs and suggest features in [GitHub Issues](https://github.com/unicef/giga-spatial/issues). For a bug, include the GigaSpatial version, the code you ran, and the full traceback.
