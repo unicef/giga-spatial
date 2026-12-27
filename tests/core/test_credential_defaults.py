@@ -102,7 +102,7 @@ def _mapbox():
 def _healthsites():
     from gigaspatial import HealthSitesFetcher
 
-    return HealthSitesFetcher(country="Kenya"), "api_key"
+    return HealthSitesFetcher(), "api_key"
 
 
 def _peeringdb():
