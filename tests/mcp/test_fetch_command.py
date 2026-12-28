@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import sys
@@ -13,7 +12,6 @@ from typing import Any
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
 import pytest
 import rasterio
 from rasterio.transform import from_origin
@@ -48,6 +46,7 @@ from tests.mcp.conftest import (
     SECTOR_BOUNDARY_POLYGON,
     block_itur_optional_dep,
     block_roads_optional_deps,
+    read_centroids,
     readonly_tree,
     write_coverage_geojson,
     write_h3_data_bundle,
@@ -155,7 +154,7 @@ def _install_bundle_backed_stubs(
 
         def ensure_data_available(self, iso3: str) -> bool:
             calls["buildings"].append(iso3)
-            src_gdf = gpd.read_parquet(bundled_dir / "buildings" / "rwa_centroids.parquet")
+            src_gdf = read_centroids(bundled_dir / "buildings" / "rwa_centroids.npz")
             if buildings_as_footprints:
                 # Turn each centroid into a symmetric square footprint whose centroid equals the point
                 half = 0.00005
@@ -297,7 +296,7 @@ def test_fetched_datasets_match_bundled_datasets_across_all_tools(
     assert calls["roads"] == [("RWA", True, "_raw/roads_boundary.geojson", True)]
     assert len(calls["elevation"]) == 1
 
-    # Verify fetched manifest checksums, WKB buildings encoding, and read-only compatibility
+    # Verify fetched manifest checksums, .npz building centroids, and read-only compatibility
     with readonly_tree(fetched_dir):
         bundled_ws = Workspace(tmp_path / "ws_bundled", data_dir=bundled_dir)
         bundled_manifest = bundled_ws.load_manifest(verify_checksums=True)
@@ -305,13 +304,13 @@ def test_fetched_datasets_match_bundled_datasets_across_all_tools(
         fetched_ws = Workspace(tmp_path / "ws_fetched", data_dir=fetched_dir)
         fetched_manifest = fetched_ws.load_manifest(verify_checksums=True)
 
-        # Verify buildings parquet uses WKB encoding and contains only Point centroids
+        # Centroids stay float64; float32 would change counts
         bld_entry = fetched_manifest.get("vida-rwa-buildings")
-        bld_parquet = pq.ParquetFile(fetched_dir / bld_entry.path)
-        geo_meta = json.loads(bld_parquet.schema_arrow.metadata[b"geo"].decode("utf-8"))
-        assert geo_meta["columns"]["geometry"]["encoding"] == "WKB"
-        bld_gdf = gpd.read_parquet(fetched_dir / bld_entry.path)
-        assert set(bld_gdf.geometry.geom_type.unique()) == {"Point"}
+        assert bld_entry.path == "buildings/rwa_centroids.npz"
+        with np.load(fetched_dir / bld_entry.path, allow_pickle=False) as archive:
+            assert archive.files == ["coords"]
+            assert archive["coords"].dtype == np.float64
+            assert archive["coords"].shape == (31, 2)
 
         # Verify elevation entry carries exact LP DAAC attribution
         elev_entry = fetched_manifest.get("nasa-srtm-rwa-30m")
@@ -653,7 +652,7 @@ def test_commit_failure_rolls_back_installed_files_and_keeps_manifest_intact(
         fetch_datasets("RWA", ["buildings"], data_dir)
 
     assert manifest_path.read_bytes() == before_bytes
-    assert not (data_dir / "buildings" / "rwa_centroids.parquet").exists()
+    assert not list(data_dir.glob("buildings/*"))
     assert not list(data_dir.glob(".tmp-*"))
 
 
@@ -731,12 +730,12 @@ def test_missing_earthdata_login_fails_fast_with_env_hint(
     assert not data_dir.exists()
 
 
-def test_buildings_reprojects_projected_footprints_to_wgs84_wkb_centroids(
+def test_buildings_reprojects_projected_footprints_to_wgs84_centroids(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     l_shaped_coverage_polygon: Polygon,
 ):
-    """Building footprints in a projected CRS are converted to WGS84 WKB centroids."""
+    """Building footprints in a projected CRS are converted to WGS84 centroids."""
     bundled_dir = write_h3_data_bundle(tmp_path / "bundled", l_shaped_coverage_polygon)
     _install_bundle_backed_stubs(
         monkeypatch,
@@ -751,18 +750,18 @@ def test_buildings_reprojects_projected_footprints_to_wgs84_wkb_centroids(
     data_dir = tmp_path / "data"
     result = fetch_datasets("RWA", ["buildings"], data_dir)
     bld_entry = next(e for e in result.added if e.kind == "buildings")
-    gdf = gpd.read_parquet(data_dir / bld_entry.path)
-    expected = gpd.read_parquet(bundled_dir / "buildings" / "rwa_centroids.parquet")
+    with np.load(data_dir / bld_entry.path, allow_pickle=False) as archive:
+        coords = archive["coords"]
+    expected = read_centroids(bundled_dir / "buildings" / "rwa_centroids.npz")
 
-    assert gdf.crs.to_epsg() == 4326
-    assert len(gdf) == len(expected)
-    assert set(gdf.geometry.geom_type.unique()) == {"Point"}
-    assert gdf.geometry.x.to_numpy() == pytest.approx(expected.geometry.x.to_numpy(), abs=1e-5)
-    assert gdf.geometry.y.to_numpy() == pytest.approx(expected.geometry.y.to_numpy(), abs=1e-5)
+    assert bld_entry.crs == "EPSG:4326"
+    assert coords.shape == (len(expected), 2)
+    assert coords[:, 0] == pytest.approx(expected.geometry.x.to_numpy(), abs=1e-5)
+    assert coords[:, 1] == pytest.approx(expected.geometry.y.to_numpy(), abs=1e-5)
 
 
 def test_server_and_tools_never_import_fetch_at_ast_or_runtime():
-    """Hard isolation: server.py and tools.py never import gigaspatial.mcp.fetch."""
+    """Hard isolation: neither module loads the fetch command or the buildings downloader."""
     mcp_dir = Path(mcp_fetch.__file__).parent
     assert not _imports_fetch_module(mcp_dir / "server.py")
     assert not _imports_fetch_module(mcp_dir / "tools.py")
@@ -777,6 +776,7 @@ def test_server_and_tools_never_import_fetch_at_ast_or_runtime():
             "except ImportError:",
             "    pass",
             "loaded.append('gigaspatial.mcp.fetch' in sys.modules)",
+            "loaded.append('gigaspatial.handlers.google_ms_combined_buildings' in sys.modules)",
             "print(loaded)",
         ]
     )
@@ -786,7 +786,7 @@ def test_server_and_tools_never_import_fetch_at_ast_or_runtime():
         text=True,
         check=True,
     )
-    assert proc.stdout.strip() == "[False, False]"
+    assert proc.stdout.strip() == "[False, False, False]"
 
 
 def test_partial_existing_boundary_skips_adm1_and_reuses_coverage(

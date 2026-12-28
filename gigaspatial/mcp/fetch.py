@@ -42,10 +42,16 @@ from gigaspatial.handlers.google_ms_combined_buildings import (
 from gigaspatial.handlers.nasa.srtm import NasaSRTMHandler
 from gigaspatial.handlers.osm.roads import OSMRoadsHandler
 from gigaspatial.handlers.worldpop import WPPopulationHandler
+from gigaspatial.mcp.centroids import COORDS_KEY
 from gigaspatial.mcp.crs import WGS84, bounds_fit_wgs84, crs_authority_code
 from gigaspatial.mcp.errors import McpToolError
 from gigaspatial.mcp.manifest import MANIFEST_FILENAME, _extract_geojson_polygons
-from gigaspatial.mcp.models import DataManifest, DatasetKind, ManifestEntry
+from gigaspatial.mcp.models import (
+    CENTROIDS_SUFFIX,
+    DataManifest,
+    DatasetKind,
+    ManifestEntry,
+)
 from gigaspatial.mcp.paths import (
     check_confined_entry,
     hash_path_in_store,
@@ -705,13 +711,17 @@ def _geoparquet_crs(geo_meta: Optional[dict[str, Any]], geometry_col: str) -> py
     return pyproj.CRS.from_user_input(raw_crs)
 
 
-def _write_building_centroids_parquet(
+def _write_building_centroids_npz(
     source_files: Sequence[Path],
     output_path: Path,
     *,
     iso3: str,
 ) -> None:
-    """Stream GeoParquet building files row-group by row-group into one WKB centroids Parquet."""
+    """Stream GeoParquet building files row-group by row-group into one ``.npz`` of centroids.
+
+    Coordinates stay float64. The handler's own cache uses float32, which moves
+    some buildings into a neighbouring H3 cell.
+    """
     x_chunks: list[np.ndarray] = []
     y_chunks: list[np.ndarray] = []
 
@@ -777,15 +787,11 @@ def _write_building_centroids_parquet(
         raise FetchError(f"Building centroids for {iso3} fall outside WGS84 degree bounds.")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    centroids_gdf = gpd.GeoDataFrame(
-        geometry=shapely.points(xs, ys),
-        crs="EPSG:4326",
-    )
-    centroids_gdf.to_parquet(output_path, index=False, geometry_encoding="WKB")
+    np.savez_compressed(output_path, **{COORDS_KEY: np.column_stack([xs, ys])})
 
 
 def _fetch_buildings(ctx: _FetchContext) -> tuple[ManifestEntry, _StagedFile]:
-    """Download VIDA building footprints via ``GoogleMSBuildingsHandler`` and save WKB centroids."""
+    """Download VIDA building footprints via ``GoogleMSBuildingsHandler`` and save centroids."""
     dataset_id = _buildings_dataset_id(ctx.code)
 
     try:
@@ -816,9 +822,9 @@ def _fetch_buildings(ctx: _FetchContext) -> tuple[ManifestEntry, _StagedFile]:
         raise FetchError(f"Buildings handler returned no files for {ctx.iso3}.")
 
     local_sources = [_resolve_store_path(ctx.stage_store, p) for p in source_paths]
-    target_rel = f"buildings/{ctx.code}_centroids.parquet"
-    staged_parquet = ctx.stage_dir / target_rel
-    _write_building_centroids_parquet(local_sources, staged_parquet, iso3=ctx.iso3)
+    target_rel = f"buildings/{ctx.code}_centroids{CENTROIDS_SUFFIX}"
+    staged_npz = ctx.stage_dir / target_rel
+    _write_building_centroids_npz(local_sources, staged_npz, iso3=ctx.iso3)
 
     sha256 = hash_path_in_store(ctx.stage_store, target_rel)
     entry = ManifestEntry(
@@ -834,7 +840,7 @@ def _fetch_buildings(ctx: _FetchContext) -> tuple[ManifestEntry, _StagedFile]:
         coverage_path=ctx.coverage_path,
         coverage_label=ctx.coverage_label,
     )
-    return entry, _StagedFile(staged_path=staged_parquet, target_rel=target_rel)
+    return entry, _StagedFile(staged_path=staged_npz, target_rel=target_rel)
 
 
 def _parse_year(date_str: Any) -> Optional[int]:

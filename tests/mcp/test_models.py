@@ -476,6 +476,22 @@ def test_manifest_entry_and_step_record_models():
             coverage_label="Rwanda",
         )
 
+    # Buildings must be .npz centroids in WGS84, and nothing else may be .npz
+    npz_fields = {
+        **entry.model_dump(),
+        "dataset_id": "vida-rwa-buildings",
+        "kind": "buildings",
+        "path": "buildings/rwa_centroids.npz",
+    }
+    assert ManifestEntry(**npz_fields).path.endswith(".npz")
+    for bad, problem in (
+        ({"path": "buildings/rwa_centroids.parquet"}, "fetch buildings again"),
+        ({"crs": "EPSG:32736"}, "with crs 'EPSG:4326'"),
+        ({"kind": "boundary"}, "must have kind 'buildings'"),
+    ):
+        with pytest.raises(ValidationError, match=problem):
+            ManifestEntry(**{**npz_fields, **bad})
+
     # Duplicate dataset_id rejected
     with pytest.raises(ValidationError, match="Duplicate dataset_id"):
         DataManifest(datasets=[entry, entry])

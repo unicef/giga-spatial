@@ -27,6 +27,7 @@ RASTER_DATASET_KINDS: frozenset[str] = frozenset({"population", "elevation"})
 RASTER_SUFFIXES: frozenset[str] = frozenset(
     {".tif", ".tiff", ".img", ".vrt", ".nc", ".jp2", ".hgt", ".asc"}
 )
+CENTROIDS_SUFFIX = ".npz"
 
 
 def has_control_chars(text: str) -> bool:
@@ -363,6 +364,22 @@ class ManifestEntry(Model):
         )
         if is_raster and (self.unit is None or not self.unit.strip()):
             raise ValueError(f"unit is required for raster dataset '{self.dataset_id}'")
+        return self
+
+    @model_validator(mode="after")
+    def _check_centroids_file(self) -> "ManifestEntry":
+        # An .npz file cannot state its CRS, so the manifest may only claim WGS84.
+        is_npz = Path(self.path).suffix.lower() == CENTROIDS_SUFFIX
+        if self.kind == "buildings" and not (is_npz and self.crs == "EPSG:4326"):
+            raise ValueError(
+                f"buildings dataset '{self.dataset_id}' must be an {CENTROIDS_SUFFIX} "
+                "centroid file with crs 'EPSG:4326'; remove its entry from "
+                "manifest.json and fetch buildings again"
+            )
+        if is_npz and self.kind != "buildings":
+            raise ValueError(
+                f"{CENTROIDS_SUFFIX} dataset '{self.dataset_id}' must have kind 'buildings'"
+            )
         return self
 
 
