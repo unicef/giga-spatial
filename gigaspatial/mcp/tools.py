@@ -44,6 +44,7 @@ from gigaspatial.mcp.artifacts import (
     parse_artifact_uri,
     walk_lineage_records,
 )
+from gigaspatial.mcp.boundaries import MAX_SUGGESTIONS, IndexedBoundary
 from gigaspatial.mcp.centroids import (
     count_buildings,
     load_centroid_coords,
@@ -81,11 +82,16 @@ from gigaspatial.mcp.models import (
     PointMetric,
     RfLinkResult,
     RoadNetworkResult,
+    SelectedBoundary,
     StepRecord,
     ToolWarning,
     sanitize_column_names,
 )
-from gigaspatial.mcp.paths import ValidatedInputFile
+from gigaspatial.mcp.paths import (
+    ValidatedInputFile,
+    check_confined_entry,
+    validate_relative_path,
+)
 from gigaspatial.mcp.scripts import (
     MAX_ROAD_INSERT_DISTANCE_M,
     P1812_FIXED_LOCATION_PCT,
@@ -120,6 +126,9 @@ __all__ = [
 _MIN_H3_RESOLUTION = 4
 _MAX_H3_RESOLUTION = 9
 _POPULATION_1KM_MAX_H3_RES = 6
+_MAX_BOUNDARY_NAME_INPUT = 100
+_MAX_BOUNDARIES_LISTED_IN_ERROR = 20
+_MAX_COUNTRIES_IN_ERROR = 3
 _CELL_EXTENSION_WARN_THRESHOLD = 0.01
 _MIN_RADIUS_M = 100.0
 _MAX_RADIUS_M = 20_000.0
@@ -310,6 +319,37 @@ def _attribute_columns(df: Union[pd.DataFrame, gpd.GeoDataFrame]) -> list[str]:
     return [str(col) for col in df.columns if col != active_geom]
 
 
+def _check_input_file_exists(
+    workspace: Workspace,
+    manifest: DataManifestStore,
+    file_name: str,
+) -> None:
+    """Explain a missing input file, above all when a dataset was passed instead of a file."""
+    rel = validate_relative_path(file_name)
+    check_confined_entry(workspace.inputs_store, rel)
+    if workspace.inputs_store.is_file(rel.as_posix()):
+        return
+
+    for dataset in manifest.list_datasets():
+        if file_name in (dataset.dataset_id, dataset.path):
+            hint = "Call list_catalog to see datasets."
+            if dataset.kind == "boundary":
+                hint += (
+                    " To count inside a boundary, pass its dataset_id as area to build_h3_view."
+                )
+            raise McpToolError(
+                "invalid_file",
+                f"'{dataset.dataset_id}' is a dataset, and inspect_dataset reads only files "
+                "uploaded to inputs/",
+                hint,
+            )
+    raise McpToolError(
+        "invalid_file",
+        "Input file was not found in inputs/",
+        "inspect_dataset reads only files uploaded to inputs/. For datasets, call list_catalog.",
+    )
+
+
 def run_inspect_dataset(
     workspace: Workspace,
     *,
@@ -317,8 +357,14 @@ def run_inspect_dataset(
     latitude_column: Optional[str] = None,
     longitude_column: Optional[str] = None,
     crs: Optional[str] = None,
+    manifest: Optional[DataManifestStore] = None,
 ) -> InspectResult:
-    """Read one user file from ``inputs/`` and register it as a private artifact."""
+    """Read one user file from ``inputs/`` and register it as a private artifact.
+
+    ``manifest`` is used only to explain a missing file that is really a dataset.
+    """
+    if manifest is not None:
+        _check_input_file_exists(workspace, manifest, file_name)
     validated = workspace.validate_input_file(file_name, crs=crs)
 
     if validated.suffix != ".csv" and (
@@ -525,40 +571,6 @@ def _extract_polygonal_area(gdf: gpd.GeoDataFrame) -> Union[Polygon, MultiPolygo
     return merged
 
 
-def _read_manifest_vector(
-    manifest: DataManifestStore,
-    dataset: LoadedDataset,
-) -> gpd.GeoDataFrame:
-    """Read a vector dataset from the read-only manifest store by explicit path."""
-    try:
-        loaded = read_dataset(
-            dataset.path,
-            data_store=manifest.data_store,
-            validate_crs=False,
-        )
-    except McpToolError:
-        raise
-    except Exception as err:
-        raise McpToolError(
-            "invalid_file",
-            f"Could not read dataset '{dataset.dataset_id}' from the data directory",
-            "Verify the dataset file is readable and matches manifest.json.",
-        ) from err
-
-    if not isinstance(loaded, gpd.GeoDataFrame) or loaded.active_geometry_name is None:
-        raise McpToolError(
-            "invalid_file",
-            f"Dataset '{dataset.dataset_id}' is not a readable vector dataset",
-            "Verify the dataset file in the data directory has a geometry column.",
-        )
-
-    if loaded.crs is None:
-        loaded = loaded.set_crs(dataset.entry.crs)
-    if pyproj.CRS.from_user_input(loaded.crs) != WGS84:
-        loaded = loaded.to_crs(WGS84)
-    return loaded
-
-
 def _estimate_h3_cells(area_km2: float, resolution: int) -> int:
     avg_area = h3.average_hexagon_area(resolution, unit="km^2")
     return max(1, math.ceil(area_km2 / avg_area))
@@ -598,6 +610,102 @@ def _build_h3_view_title(
     return f"{metric_phrase} of {area_label} on H3 cells (res {h3_resolution})"
 
 
+def _quote_name(name: str) -> str:
+    # A cleaned name can contain an apostrophe but never a double quote.
+    return f'"{name}"' if "'" in name else f"'{name}'"
+
+
+def _get_area_dataset(manifest: DataManifestStore, area: str) -> LoadedDataset:
+    """Look up the boundary dataset ``area``, with errors that say what to pass instead."""
+    try:
+        dataset = manifest.get(area)
+    except McpToolError as err:
+        found = manifest.find_boundary_name(area)[:_MAX_COUNTRIES_IN_ERROR]
+        if not found:
+            raise
+        name = _quote_name(str(found[0][1].name))
+        ids = [f"'{ds.dataset_id}'" for ds, _ in found]
+        if len(ids) == 1:
+            hint = (
+                "That looks like a boundary name. "
+                f"Call build_h3_view with area={ids[0]} and boundary_name={name}."
+            )
+        else:
+            comma = "," if len(ids) > 2 else ""
+            hint = (
+                "That looks like a boundary name, found in "
+                f"{', '.join(ids[:-1])}{comma} and {ids[-1]}. "
+                f"Call build_h3_view with one of these as area and boundary_name={name}."
+            )
+        raise McpToolError(err.code, err.message, hint) from None
+
+    if dataset.kind != "boundary":
+        ids = [ds.dataset_id for ds in manifest.list_datasets(kind="boundary")]
+        options = f" Use one of: {', '.join(ids[:MAX_SUGGESTIONS])}." if ids else ""
+        raise McpToolError(
+            "invalid_argument",
+            f"Dataset '{dataset.dataset_id}' has kind '{dataset.kind}', expected 'boundary'",
+            f"area is the place to count in; the data is chosen from metrics.{options}",
+        )
+    return dataset
+
+
+def _select_boundary(
+    manifest: DataManifestStore,
+    dataset: LoadedDataset,
+    boundary_gdf: gpd.GeoDataFrame,
+    boundary_name: str,
+) -> IndexedBoundary:
+    """Find the one boundary that ``boundary_name`` names. Errors never repeat that input."""
+    index = manifest.boundary_index(dataset, boundary_gdf)
+    if index is None:
+        raise McpToolError(
+            "invalid_argument",
+            f"Dataset '{dataset.dataset_id}' has no named boundaries",
+            "Omit boundary_name to use the whole dataset.",
+        )
+
+    matches = index.find(boundary_name)
+    if len(matches) == 1:
+        return matches[0]
+
+    if matches:
+        areas = [(geodesic_area_km2(boundary_gdf.geometry.iloc[b.row]), b) for b in matches]
+        areas.sort(key=lambda item: -item[0])
+        options = ", ".join(
+            f"{b.boundary_id} ({area_km2:,.0f} km2)" for area_km2, b in areas[:MAX_SUGGESTIONS]
+        )
+        raise McpToolError(
+            "invalid_argument",
+            f"{len(matches)} boundaries in '{dataset.dataset_id}' have that name",
+            f"Pass one boundary_id as boundary_name: {options}.",
+        )
+
+    message = f"No boundary with that name or id in '{dataset.dataset_id}'"
+    if index.country_iso is not None:
+        found = manifest.find_boundary_name(boundary_name, country_iso=index.country_iso)
+        if found:
+            other, match = found[0]
+            raise McpToolError(
+                "invalid_argument",
+                message,
+                f"'{other.dataset_id}' has {match.name}. Pass that dataset_id as area.",
+            )
+
+    # Names can contain commas, so a semicolon separates them.
+    closest = index.closest_names(boundary_name)
+    if closest:
+        hint = (
+            f"Closest: {'; '.join(closest)}. Pass one of these as boundary_name, "
+            "or call list_catalog(kind='boundary') for the full list."
+        )
+    elif len(index.boundaries) <= _MAX_BOUNDARIES_LISTED_IN_ERROR:
+        hint = f"Boundaries: {'; '.join(index.names())}. Pass one of these as boundary_name."
+    else:
+        hint = "Call list_catalog(kind='boundary') to see the names."
+    raise McpToolError("invalid_argument", message, hint)
+
+
 def run_build_h3_view(
     workspace: Workspace,
     manifest: DataManifestStore,
@@ -605,8 +713,12 @@ def run_build_h3_view(
     area: str,
     h3_resolution: int,
     metrics: Sequence[GridMetric],
+    boundary_name: Optional[str] = None,
 ) -> H3ViewResult:
-    """Compute population and/or building counts for an area and map them onto H3 cells."""
+    """Compute population and/or building counts for an area and map them onto H3 cells.
+
+    ``boundary_name`` limits the area to one boundary of a boundary dataset (ADR 0025).
+    """
     if not isinstance(area, str) or not area.strip():
         raise McpToolError(
             "invalid_argument",
@@ -643,7 +755,26 @@ def run_build_h3_view(
             "Pass each requested metric once ('population', 'building_count').",
         )
 
+    if boundary_name is not None:
+        if (
+            not isinstance(boundary_name, str)
+            or not boundary_name.strip()
+            or len(boundary_name) > _MAX_BOUNDARY_NAME_INPUT
+        ):
+            raise McpToolError(
+                "invalid_argument",
+                f"boundary_name must be 1 to {_MAX_BOUNDARY_NAME_INPUT} characters",
+                "Pass one name or boundary_id from list_catalog(kind='boundary').",
+            )
+        if is_artifact_uri(area):
+            raise McpToolError(
+                "invalid_argument",
+                "boundary_name works only with a boundary dataset",
+                "Omit boundary_name to use the whole zones artifact.",
+            )
+
     boundary_dataset: Optional[LoadedDataset] = None
+    boundary: Optional[IndexedBoundary] = None
     if is_artifact_uri(area):
         area_artifact_id = parse_artifact_uri(area)
         area_summary = workspace.artifacts.read_summary(area)
@@ -665,18 +796,16 @@ def run_build_h3_view(
         area_input_hash = area_artifact_id
         area_label = area_summary.title
     else:
-        boundary_dataset = manifest.get(area)
-        if boundary_dataset.kind != "boundary":
-            raise McpToolError(
-                "invalid_argument",
-                f"Dataset '{area}' has kind '{boundary_dataset.kind}', expected 'boundary'",
-                "Call list_catalog(kind='boundary') to see available boundary datasets.",
-            )
+        boundary_dataset = _get_area_dataset(manifest, area)
         is_private = False
-        boundary_gdf = _read_manifest_vector(manifest, boundary_dataset)
+        boundary_gdf = manifest.read_vector(boundary_dataset)
+        area_label = boundary_dataset.entry.title
+        if boundary_name is not None:
+            boundary = _select_boundary(manifest, boundary_dataset, boundary_gdf, boundary_name)
+            boundary_gdf = boundary_gdf.iloc[[boundary.row]]
+            area_label = boundary.name or f"boundary {boundary.boundary_id} of {area_label}"
         area_geom = _extract_polygonal_area(boundary_gdf)
         area_input_hash = boundary_dataset.sha256
-        area_label = boundary_dataset.entry.title
 
     # Resolve metric datasets and check polygon coverage BEFORE computing.
     selected_datasets: dict[str, LoadedDataset] = {}
@@ -719,13 +848,17 @@ def run_build_h3_view(
         step_inputs["buildings"] = selected_datasets["buildings"].sha256
         step_datasets["buildings"] = selected_datasets["buildings"].dataset_id
 
+    step_arguments: dict[str, Any] = {
+        "area": area,
+        "h3_resolution": h3_resolution,
+        "metrics": metric_list,
+    }
+    if boundary is not None:
+        step_arguments["boundary_id"] = boundary.boundary_id
+
     step = StepRecord(
         tool="build_h3_view",
-        arguments={
-            "area": area,
-            "h3_resolution": h3_resolution,
-            "metrics": metric_list,
-        },
+        arguments=step_arguments,
         inputs=step_inputs,
         datasets=step_datasets or None,
         library_version=gigaspatial.__version__,
@@ -906,6 +1039,11 @@ def run_build_h3_view(
         totals=totals,
         top_cells=top_cells,
         datasets=datasets_used,
+        boundary=(
+            SelectedBoundary(boundary_id=boundary.boundary_id, name=boundary.name)
+            if boundary is not None
+            else None
+        ),
         warnings=warnings_list,
     )
 

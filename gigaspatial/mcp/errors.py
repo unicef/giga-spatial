@@ -1,6 +1,8 @@
 """Structured error codes and exceptions for GigaSpatial MCP operations.
 
 Error messages formatted for clients never include cell values or absolute paths.
+The one exception is the cleaned names and IDs of boundaries in manifest datasets of
+kind ``boundary``, which are public (ADR 0025).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ class McpToolError(Exception):
     """Domain error mapped to an MCP tool error with text ``code: message. hint``.
 
     Callers must keep ``message`` and ``hint`` free of row cell values and
-    absolute filesystem paths.
+    absolute filesystem paths. Cleaned names and IDs of manifest boundaries are allowed.
     """
 
     def __init__(

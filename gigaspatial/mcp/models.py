@@ -214,6 +214,18 @@ class CatalogEntry(Model):
     nodata: Optional[float] = None
     licence: str
     attribution: str
+    boundary_names: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Boundaries inside the dataset, sorted, at most 100. An ID stands in for a name "
+            "that is not unique or cannot be shown. Null unless there are two or more."
+        ),
+    )
+    boundary_count: Optional[int] = None
+    boundaries_truncated: Optional[bool] = Field(
+        default=None,
+        description="True if boundary_names leaves some out. Those can still be selected.",
+    )
 
 
 class CatalogResult(ToolResult):
@@ -256,6 +268,11 @@ class TopCells(Model):
     )
 
 
+class SelectedBoundary(Model):
+    boundary_id: str
+    name: Optional[str] = Field(description="Null if the name in the file cannot be shown.")
+
+
 class H3ViewResult(ToolResult):
     artifact: ArtifactSummary
     h3_resolution: int
@@ -267,6 +284,10 @@ class H3ViewResult(ToolResult):
         description="The 5 cells with the highest values, per metric. Null if the artifact is private.",
     )
     datasets: list[DatasetUsed]
+    boundary: Optional[SelectedBoundary] = Field(
+        default=None,
+        description="The one boundary counted. Null if the whole area was used.",
+    )
 
     @model_validator(mode="after")
     def _check_top_cells(self) -> "H3ViewResult":

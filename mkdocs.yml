@@ -79,6 +79,7 @@ nav:
       - Processing: user-guide/processing.md
       - Settlement: user-guide/settlement-characterization.md
       - Infrastructure files: user-guide/infrastructure-normalization.md
+      - MCP server: user-guide/mcp-server.md
   - Concepts:
       - Glossary: concepts/glossary.md
       - Handlers: concepts/handlers.md

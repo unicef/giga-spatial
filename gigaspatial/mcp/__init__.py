@@ -44,6 +44,7 @@ __getattr__, __dir__, _exports = attach(
             "PointsUri",
             "RfLinkResult",
             "RoadNetworkResult",
+            "SelectedBoundary",
             "StepRecord",
             "ToolResult",
             "ToolWarning",
@@ -124,6 +125,7 @@ __getattr__, __dir__, _exports = attach(
     },
     submodules=[
         "artifacts",
+        "boundaries",
         "crs",
         "errors",
         "fetch",
@@ -208,6 +210,7 @@ if TYPE_CHECKING:
         PointsUri,
         RfLinkResult,
         RoadNetworkResult,
+        SelectedBoundary,
         StepRecord,
         ToolResult,
         ToolWarning,

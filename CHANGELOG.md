@@ -4,7 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+-   MCP server: `build_h3_view` takes an optional `boundary_name`, a name or `boundary_id`, and counts inside that one boundary of the `area` dataset. `list_catalog` lists the names in each boundary dataset that has two or more, up to 100 per dataset. The result has a new `boundary` field. Calls without `boundary_name` work as before and keep their artifact IDs.
+
 ### Changed
+
+-   MCP server: when an area is partly outside the data, the error gives the share that is outside. Errors also say what to pass instead when a boundary name or a population dataset is given as `area`, or a dataset is given to `inspect_dataset`. The error for an unknown dataset no longer repeats the ID it was given, and suggests similar ones.
 
 -   **Breaking:** `gigaspatial` no longer reads `.env` from the current directory. To keep loading it, set `GIGASPATIAL_ENV_FILE=.env` (or another path) before importing `gigaspatial`. Without it, credentials kept only in `.env` are empty and `ROOT_DATA_DIR` goes back to `.`, so handlers may download files again under the current directory. A warning appears at import when a `.env` file is there but the variable is not set. `Config(_env_file=...)` still works.
 
@@ -35,6 +41,8 @@ All notable changes to this project will be documented in this file.
 -   `MaxarConfig` shows `api_key`, `bearer_token`, and tokens in `base_url` as `***` in `model_dump()` and `model_dump_json()`, as it already did in `repr()`.
 
 ### Documentation
+
+-   New user guide page for the MCP server.
 
 -   `docs/llms.txt` now covers everything `gigaspatial` exported in v0.15.0, the spatial network and terrain and RF pages, and the API pages, and describes handlers and fetchers as the glossary does.
 

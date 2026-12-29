@@ -23,6 +23,6 @@ Results made only from public datasets keep full summaries. For these, `build_h3
 - A client that shows tables or maps reads the data file from the workspace itself, using the relative path in the summary.
 - Column names of private files do reach the model, because it needs them to choose a column. Names that are longer than 64 characters or have control characters become `column_1`, `column_2`, and so on.
 - When a private column has an odd number of values, its median is the exact value of one row. The summary does not say which. The minimum of 5 values limits this but does not remove it.
-- Error messages never contain cell values or absolute paths. This includes messages from pandas and GDAL, which the server replaces with its own. The server's stderr may still contain them, in a traceback, so a client must not send it to a model.
+- Error messages never contain cell values or absolute paths (amended by [ADR 0025](0025-mcp-boundary-selection.md): they may contain cleaned names and IDs from manifest datasets of kind `boundary`). This includes messages from pandas and GDAL, which the server replaces with its own. The server's stderr may still contain them, in a traceback, so a client must not send it to a model.
 - `LocalDataStore(base_path=...)` confines paths, and the server adds checks for symlinks and for the companion files of a Shapefile.
 - Artifacts are written to a temporary folder and then renamed, so a stopped run leaves no half-written artifact. The server does not delete artifacts.
