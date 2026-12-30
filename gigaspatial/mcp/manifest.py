@@ -8,7 +8,9 @@ its bounding box.
 
 from __future__ import annotations
 
+import difflib
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Union
@@ -22,10 +24,18 @@ from shapely.geometry import shape
 from shapely.geometry.base import BaseGeometry
 
 from gigaspatial.core.io.local_data_store import LocalDataStore
+from gigaspatial.core.io.readers import read_dataset
+from gigaspatial.mcp.boundaries import (
+    MAX_LISTED_BOUNDARIES,
+    BoundaryIndex,
+    IndexedBoundary,
+    index_boundaries,
+)
 from gigaspatial.mcp.crs import (
     WGS84,
     bounds_fit_wgs84,
     buffer_geometries_meters,
+    geodesic_area_km2,
     parse_authority_crs,
 )
 from gigaspatial.mcp.errors import McpToolError
@@ -43,6 +53,8 @@ from gigaspatial.mcp.paths import (
     hash_path_in_store,
     validate_relative_path,
 )
+
+logger = logging.getLogger(__name__)
 
 MANIFEST_FILENAME = "manifest.json"
 _AREA_SLIVER_REL_TOL = 1e-9
@@ -190,6 +202,7 @@ class DataManifestStore:
         self.data_store: LocalDataStore = data_store
         self._datasets: tuple[LoadedDataset, ...] = tuple(datasets)
         self._by_id: dict[str, LoadedDataset] = {d.dataset_id: d for d in self._datasets}
+        self._boundary_indexes: dict[str, Optional[BoundaryIndex]] = {}
 
     @classmethod
     def from_data_dir(
@@ -295,10 +308,12 @@ class DataManifestStore:
         """Look up a dataset by ``dataset_id`` or raise ``unknown_dataset``."""
         dataset = self._by_id.get(dataset_id)
         if dataset is None:
+            similar = difflib.get_close_matches(dataset_id, self._by_id, n=3)
+            closest = f"Closest: {', '.join(similar)}. " if similar else ""
             raise McpToolError(
                 "unknown_dataset",
-                f"No dataset with id '{dataset_id}' is in the data manifest",
-                "Call list_catalog to see what datasets are available.",
+                "No dataset with that id is in the data manifest",
+                f"{closest}Call list_catalog to see what datasets are available.",
             )
         return dataset
 
@@ -311,8 +326,99 @@ class DataManifestStore:
     def to_catalog_result(self, kind: Optional[DatasetKind] = None) -> CatalogResult:
         """Build the ``CatalogResult`` payload for ``list_catalog``."""
         return CatalogResult(
-            datasets=[d.to_catalog_entry() for d in self.list_datasets(kind=kind)]
+            datasets=[self._catalog_entry(d) for d in self.list_datasets(kind=kind)]
         )
+
+    def _catalog_entry(self, dataset: LoadedDataset) -> CatalogEntry:
+        entry = dataset.to_catalog_entry()
+        index = self.boundary_index(dataset)
+        if index is None or len(index.boundaries) < 2:
+            return entry
+        labels = index.labels()
+        return entry.model_copy(
+            update={
+                "boundary_names": labels[:MAX_LISTED_BOUNDARIES],
+                "boundary_count": len(labels),
+                "boundaries_truncated": len(labels) > MAX_LISTED_BOUNDARIES,
+            }
+        )
+
+    def read_vector(self, dataset: LoadedDataset) -> gpd.GeoDataFrame:
+        """Read a vector dataset from the read-only data store by explicit path, in WGS84."""
+        try:
+            loaded = read_dataset(
+                dataset.path,
+                data_store=self.data_store,
+                validate_crs=False,
+            )
+        except McpToolError:
+            raise
+        except Exception as err:
+            raise McpToolError(
+                "invalid_file",
+                f"Could not read dataset '{dataset.dataset_id}' from the data directory",
+                "Verify the dataset file is readable and matches manifest.json.",
+            ) from err
+
+        if not isinstance(loaded, gpd.GeoDataFrame) or loaded.active_geometry_name is None:
+            raise McpToolError(
+                "invalid_file",
+                f"Dataset '{dataset.dataset_id}' is not a readable vector dataset",
+                "Verify the dataset file in the data directory has a geometry column.",
+            )
+
+        if loaded.crs is None:
+            loaded = loaded.set_crs(dataset.entry.crs)
+        if pyproj.CRS.from_user_input(loaded.crs) != WGS84:
+            loaded = loaded.to_crs(WGS84)
+        return loaded
+
+    def boundary_index(
+        self,
+        dataset: LoadedDataset,
+        gdf: Optional[gpd.GeoDataFrame] = None,
+    ) -> Optional[BoundaryIndex]:
+        """Return the boundaries inside ``dataset``, or None if it has no readable names.
+
+        The file is read on first use and the index is kept, like the rest of the snapshot.
+        A caller that has already read the file passes it as ``gdf``.
+        """
+        if dataset.kind != "boundary":
+            return None
+        if gdf is not None or dataset.dataset_id not in self._boundary_indexes:
+            try:
+                index = index_boundaries(gdf if gdf is not None else self.read_vector(dataset))
+            except Exception:
+                # One bad file must not stop list_catalog from listing the others.
+                logger.warning("Could not index the boundaries of %r", dataset.dataset_id)
+                index = None
+            self._boundary_indexes[dataset.dataset_id] = index
+        return self._boundary_indexes[dataset.dataset_id]
+
+    def find_boundary_name(
+        self,
+        name: str,
+        *,
+        country_iso: Optional[str] = None,
+    ) -> list[tuple[LoadedDataset, IndexedBoundary]]:
+        """Find ``name`` in the boundary datasets, once per country at its lowest admin level.
+
+        Datasets that do not state one country and one admin level are left out.
+        """
+        best: dict[str, tuple[int, LoadedDataset, IndexedBoundary]] = {}
+        for dataset in self.list_datasets(kind="boundary"):
+            index = self.boundary_index(dataset)
+            if index is None or index.country_iso is None or index.admin_level is None:
+                continue
+            if country_iso is not None and index.country_iso != country_iso:
+                continue
+            matches = index.find_by_name(name)
+            if not matches:
+                continue
+            current = best.get(index.country_iso)
+            if current is None or index.admin_level < current[0]:
+                best[index.country_iso] = (index.admin_level, dataset, matches[0])
+        return [(dataset, match) for _, dataset, match in best.values()]
 
     def coverage_labels_for_kind(self, kind: DatasetKind) -> list[str]:
         """Return unique coverage labels available for ``kind`` in manifest order."""
@@ -349,8 +455,10 @@ class DataManifestStore:
         ]
         if not covering:
             labels = self.coverage_labels_for_kind(kind)
-            if len(labels) == 1:
-                check_area_coverage(area_geom, candidates[0], available_labels=labels)
+            shares = [_share_outside(area_geom, ds) for ds in candidates]
+            if len(labels) == 1 or min(shares) < 1.0:
+                closest = candidates[shares.index(min(shares))]
+                check_area_coverage(area_geom, closest, available_labels=labels)
             raise McpToolError(
                 "out_of_coverage",
                 f"The area is outside available {kind} coverage ({', '.join(labels)})",
@@ -503,6 +611,23 @@ def _area_is_covered(
     )
 
 
+def _share_outside(area_geom: BaseGeometry, dataset: LoadedDataset) -> float:
+    """Return the share of the area outside ``dataset.coverage``, and 1.0 without any overlap."""
+    total_km2 = geodesic_area_km2(area_geom)
+    if total_km2 == 0 or geodesic_area_km2(area_geom.intersection(dataset.coverage)) == 0:
+        return 1.0
+    return geodesic_area_km2(area_geom.difference(dataset.coverage)) / total_km2
+
+
+def _format_share(share: float) -> str:
+    percent = share * 100.0
+    if percent < 1.0:
+        return "Less than 1%"
+    if percent > 99.0:
+        return "More than 99%"
+    return f"{percent:.0f}%"
+
+
 def check_area_coverage(
     area_geom: BaseGeometry,
     dataset: LoadedDataset,
@@ -521,6 +646,14 @@ def check_area_coverage(
         return
 
     phrase = _format_coverage_phrase(dataset, available_labels)
+    share = _share_outside(area_geom, dataset)
+    if share < 1.0:
+        raise McpToolError(
+            "out_of_coverage",
+            f"{_format_share(share)} of the area is {phrase}",
+            "The tool does not count part of an area. Use an area fully inside "
+            f"{dataset.coverage_label}, or call list_catalog to see what is available.",
+        )
     raise McpToolError(
         "out_of_coverage",
         f"The area is {phrase}",

@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "List the datasets available here, with coverage, year, resolution, and licence. Call this first.",
+    "description": "List the datasets available here, with coverage, year, resolution, licence, and the boundaries inside each boundary dataset. Call this first.",
     "inputSchema": {
       "properties": {
         "kind": {
@@ -40,7 +40,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Read one of the user's files and register it as an artifact. Returns its schema, row count, and CRS, never its rows.",
+    "description": "Read one file the user uploaded to inputs/ and register it as an artifact. Returns its schema, row count, and CRS, never its rows. For datasets, use list_catalog.",
     "inputSchema": {
       "properties": {
         "crs": {
@@ -57,7 +57,7 @@
           "description": "Only if the file does not state its CRS."
         },
         "file_name": {
-          "description": "File in the workspace's inputs folder, such as schools.csv.",
+          "description": "Uploaded file in the workspace's inputs folder, such as schools.csv. Not a dataset_id.",
           "maxLength": 255,
           "minLength": 1,
           "type": "string"
@@ -105,11 +105,25 @@
     "inputSchema": {
       "properties": {
         "area": {
-          "description": "Boundary dataset_id from list_catalog, or a zones artifact URI.",
+          "description": "Where to count: a dataset_id of kind boundary from list_catalog, or a zones artifact URI. All its boundaries are merged into one area.",
           "type": "string"
         },
+        "boundary_name": {
+          "anyOf": [
+            {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only one boundary of the area dataset, by name or boundary_id from list_catalog."
+        },
         "h3_resolution": {
-          "description": "Cell area: 6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2.",
+          "description": "Cell area: 6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2. Population prefers 1 km pixels up to 6 and 100 m from 7; datasets in the result says which was used.",
           "maximum": 9,
           "minimum": 4,
           "type": "integer"

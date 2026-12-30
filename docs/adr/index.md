@@ -28,5 +28,6 @@ These records explain decisions that are hard to reverse or surprising without c
 | [0022](0022-mcp-offline-data-manifest.md) | The MCP server is always offline: tools load datasets by path from a manifest and refuse requests outside their coverage. A separate `fetch` command downloads data. |
 | [0023](0023-mcp-exported-python.md) | Each MCP artifact has a Python script made by a template from the same typed step that the tool ran. |
 | [0024](0024-packaged-agent-skill.md) | One agent skill ships inside the package at `gigaspatial/skills/`, so it matches the installed version. |
+| [0025](0025-mcp-boundary-selection.md) | `build_h3_view` can count inside one boundary of a dataset, selected by exact name or ID. Errors may contain cleaned names and IDs of public boundaries, which amends 0021. |
 
 For the longer spatial networks and OSM roads write-up, see [Spatial networks and OSM roads: design and algorithms](../design/spatial-networks-decisions.md).

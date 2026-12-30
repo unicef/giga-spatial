@@ -20,7 +20,7 @@ import pandas as pd
 import pytest
 import rasterio
 from rasterio.transform import from_origin
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
 
 from gigaspatial.core.io.local_data_store import LocalDataStore
 from gigaspatial.mcp.paths import hash_path_in_store
@@ -647,6 +647,64 @@ def write_h3_data_bundle(
 
     write_manifest_json(data_dir, entries)
     return data_dir
+
+
+def add_boundary_dataset(
+    data_dir: Path,
+    dataset_id: str,
+    gdf: gpd.GeoDataFrame,
+    *,
+    title: str = "Rwanda administrative boundaries (ADM1)",
+) -> str:
+    """Write ``gdf`` as a boundary dataset and append its entry to manifest.json."""
+    rel_path = f"boundaries/{dataset_id}.geojson"
+    (data_dir / rel_path).parent.mkdir(parents=True, exist_ok=True)
+    gdf.to_file(data_dir / rel_path, driver="GeoJSON")
+    manifest_path = data_dir / "manifest.json"
+    datasets = json.loads(manifest_path.read_text(encoding="utf-8"))["datasets"]
+    datasets.append(
+        {
+            "dataset_id": dataset_id,
+            "kind": "boundary",
+            "title": title,
+            "licence": "CC-BY-4.0",
+            "attribution": "geoBoundaries",
+            "source_url": "https://www.geoboundaries.org/",
+            "path": rel_path,
+            "sha256": hash_path_in_store(LocalDataStore(base_path=data_dir), rel_path),
+            "crs": "EPSG:4326",
+            "coverage_path": "coverage/rwanda.geojson",
+            "coverage_label": "Rwanda",
+        }
+    )
+    write_manifest_json(data_dir, datasets)
+    return dataset_id
+
+
+def boundary_frame(
+    names: list,
+    *,
+    ids: list | None = None,
+    polygons: list | None = None,
+    country_iso: str | None = "RWA",
+    admin_level: int | None = 1,
+) -> gpd.GeoDataFrame:
+    """Boundaries in the columns that the fetch command writes, as small squares by default."""
+    count = len(names)
+    data: dict[str, list] = {
+        "boundary_id": ids if ids is not None else [f"B{i:03d}" for i in range(count)],
+        "name": names,
+    }
+    if country_iso is not None:
+        data["country_iso"] = [country_iso] * count
+    if admin_level is not None:
+        data["admin_level"] = [admin_level] * count
+    if polygons is None:
+        polygons = [
+            box(30.01 + (i % 15) * 0.01, -1.99 + (i // 15) * 0.01, 30.02 + (i % 15) * 0.01, -1.98 + (i // 15) * 0.01)
+            for i in range(count)
+        ]
+    return gpd.GeoDataFrame(data, geometry=polygons, crs="EPSG:4326")
 
 
 def run_exported_script(

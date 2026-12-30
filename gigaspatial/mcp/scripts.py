@@ -20,6 +20,7 @@ from pathlib import PurePosixPath
 from typing import Any, Optional
 
 from gigaspatial.mcp.artifacts import is_artifact_uri, walk_lineage_records
+from gigaspatial.mcp.boundaries import BOUNDARY_ID_COLUMN
 from gigaspatial.mcp.centroids import COORDS_KEY
 from gigaspatial.mcp.crs import fits_utm_extent
 from gigaspatial.mcp.errors import McpToolError
@@ -405,6 +406,28 @@ def _emit_centroids_load_lines(builder: ScriptBuilder, bld_const: str, data_var:
     ]
 
 
+def _boundary_selection_line(
+    builder: ScriptBuilder,
+    manifest: Optional[DataManifestStore],
+    dataset: LoadedDataset,
+    boundary_id: str,
+) -> str:
+    """Keep only the row of ``boundary`` that the tool selected (ADR 0025)."""
+    index = manifest.boundary_index(dataset) if manifest is not None else None
+    selected = index.find_by_id(boundary_id) if index is not None else None
+    if index is None or selected is None:
+        raise McpToolError(
+            "unknown_dataset",
+            f"Could not find the selected boundary in '{dataset.dataset_id}' while rendering script",
+            "Ensure the data directory still has the file this artifact was made from.",
+        )
+    if index.has_row_ids:
+        row_const = builder.add_constant("BOUNDARY_ROW", selected.row)
+        return f"boundary = boundary.iloc[[{row_const}]]"
+    id_const = builder.add_constant("BOUNDARY_ID", selected.boundary_id)
+    return f'boundary = boundary[boundary["{BOUNDARY_ID_COLUMN}"].astype(str) == {id_const}]'
+
+
 def _render_build_h3_view(
     builder: ScriptBuilder,
     node: LineageNode,
@@ -429,6 +452,10 @@ def _render_build_h3_view(
         boundary_const = builder.add_constant("BOUNDARY_FILE", boundary_ds.path)
         load_lines.append(f"boundary = read_dataset({boundary_const}, data_store={data_var})")
         load_lines.extend(_emit_manifest_crs_lines("boundary", boundary_ds.entry.crs))
+        if args.get("boundary_id") is not None:
+            load_lines.append(
+                _boundary_selection_line(builder, manifest, boundary_ds, str(args["boundary_id"]))
+            )
         area_source_var = "boundary"
 
     has_population = "population" in metrics

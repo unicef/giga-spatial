@@ -25,4 +25,6 @@ These guides assume you have run the [tutorial](../getting-started/quickstart.md
 
 -   [<span class="gs-card-title">Infrastructure files</span>Partner files, not a published dataset.](infrastructure-normalization.md){ .gs-card-link }
 
+-   [<span class="gs-card-title">MCP server</span>Count population or buildings from an MCP client.](mcp-server.md){ .gs-card-link }
+
 </div>

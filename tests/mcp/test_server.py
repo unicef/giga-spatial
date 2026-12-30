@@ -31,8 +31,10 @@ from tests.mcp.conftest import (  # noqa: E402
     PRIVATE_MARKERS,
     SUBPROCESS_ROADS_DEPS_BLOCKER,
     SUBPROCESS_SOCKET_BLOCKER,
+    add_boundary_dataset,
     block_itur_optional_dep,
     block_roads_optional_deps,
+    boundary_frame,
     install_fake_itur,
     readonly_tree,
     write_elevation_data_bundle,
@@ -194,6 +196,43 @@ def test_in_memory_session_tools_resources_privacy_and_ordering(
             with pytest.raises(MCPError) as exc_info:
                 await client.read_resource(bad_uri)
             assert exc_info.value.code == types.INVALID_PARAMS
+
+    _run_in_memory_session(server, _exercise)
+
+
+def test_client_selects_one_boundary_by_name(
+    tmp_path: Path,
+    l_shaped_coverage_polygon: Polygon,
+):
+    data_dir = write_h3_data_bundle(tmp_path / "data", l_shaped_coverage_polygon)
+    dataset_id = add_boundary_dataset(
+        data_dir,
+        "geoboundaries-rwa-adm1",
+        boundary_frame(["City of Kigali", "Northern Province"], ids=["B1", "B2"]),
+    )
+    server = create_mcp_server(tmp_path / "ws", data_dir=data_dir)
+    args = {"area": dataset_id, "h3_resolution": 7, "metrics": ["population"]}
+
+    async def _exercise(client: ClientSession) -> None:
+        catalog = await client.call_tool("list_catalog", {"kind": "boundary"})
+        assert catalog.structured_content["datasets"][-1]["boundary_names"] == [
+            "City of Kigali",
+            "Northern Province",
+        ]
+
+        view = await client.call_tool("build_h3_view", {**args, "boundary_name": "city of kigali"})
+        assert view.structured_content["boundary"] == {
+            "boundary_id": "B1",
+            "name": "City of Kigali",
+        }
+
+        too_long = await client.call_tool("build_h3_view", {**args, "boundary_name": "Zz" * 51})
+        assert too_long.is_error is True
+        assert "ZzZz" not in too_long.content[0].text
+
+        wrong_tool = await client.call_tool("inspect_dataset", {"file_name": dataset_id})
+        assert wrong_tool.is_error is True
+        assert f"'{dataset_id}' is a dataset" in wrong_tool.content[0].text
 
     _run_in_memory_session(server, _exercise)
 

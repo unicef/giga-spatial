@@ -139,7 +139,7 @@ class GigaSpatialMCPServer(MCPServer):
                 Field(description="Only datasets of this kind."),
             ] = None,
         ) -> CallToolResult:
-            """List the datasets available here, with coverage, year, resolution, and licence. Call this first."""
+            """List the datasets available here, with coverage, year, resolution, licence, and the boundaries inside each boundary dataset. Call this first."""
             return await self._run_tool_sync(
                 "list_catalog",
                 lambda: run_list_catalog(self.manifest, kind=kind),
@@ -151,7 +151,7 @@ class GigaSpatialMCPServer(MCPServer):
                 Field(
                     min_length=1,
                     max_length=255,
-                    description="File in the workspace's inputs folder, such as schools.csv.",
+                    description="Uploaded file in the workspace's inputs folder, such as schools.csv. Not a dataset_id.",
                 ),
             ],
             latitude_column: Annotated[
@@ -170,7 +170,7 @@ class GigaSpatialMCPServer(MCPServer):
                 ),
             ] = None,
         ) -> CallToolResult:
-            """Read one of the user's files and register it as an artifact. Returns its schema, row count, and CRS, never its rows."""
+            """Read one file the user uploaded to inputs/ and register it as an artifact. Returns its schema, row count, and CRS, never its rows. For datasets, use list_catalog."""
             return await self._run_tool_sync(
                 "inspect_dataset",
                 lambda: run_inspect_dataset(
@@ -179,6 +179,7 @@ class GigaSpatialMCPServer(MCPServer):
                     latitude_column=latitude_column,
                     longitude_column=longitude_column,
                     crs=crs,
+                    manifest=self.manifest,
                 ),
             )
 
@@ -186,7 +187,7 @@ class GigaSpatialMCPServer(MCPServer):
             area: Annotated[
                 str,
                 Field(
-                    description="Boundary dataset_id from list_catalog, or a zones artifact URI.",
+                    description="Where to count: a dataset_id of kind boundary from list_catalog, or a zones artifact URI. All its boundaries are merged into one area.",
                 ),
             ],
             h3_resolution: Annotated[
@@ -194,13 +195,21 @@ class GigaSpatialMCPServer(MCPServer):
                 Field(
                     ge=4,
                     le=9,
-                    description="Cell area: 6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2.",
+                    description="Cell area: 6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2. Population prefers 1 km pixels up to 6 and 100 m from 7; datasets in the result says which was used.",
                 ),
             ],
             metrics: Annotated[
                 list[GridMetric],
                 Field(min_length=1, max_length=2),
             ],
+            boundary_name: Annotated[
+                Optional[str],
+                Field(
+                    min_length=1,
+                    max_length=100,
+                    description="Only one boundary of the area dataset, by name or boundary_id from list_catalog.",
+                ),
+            ] = None,
         ) -> CallToolResult:
             """Total population or building counts for an area, and map them on H3 hexagons. For points such as schools, use enrich_points."""
             return await self._run_tool_sync(
@@ -211,6 +220,7 @@ class GigaSpatialMCPServer(MCPServer):
                     area=area,
                     h3_resolution=h3_resolution,
                     metrics=metrics,
+                    boundary_name=boundary_name,
                 ),
             )
 
