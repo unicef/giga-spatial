@@ -97,11 +97,10 @@ def read_kmz(file_obj, layer: str = None, **kwargs) -> gpd.GeoDataFrame:
                     available_layers = [str(row[0]) for row in pyogrio.list_layers(tmp_path)]
 
                     # If specific layer requested, only load that layer
-                    target_layers = (
-                        [layer]
-                        if layer and layer in available_layers
-                        else available_layers
-                    )
+                    if layer:
+                        target_layers = [layer] if layer in available_layers else []
+                    else:
+                        target_layers = available_layers
 
                     for lyr in target_layers:
                         try:
