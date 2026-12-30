@@ -478,8 +478,7 @@ def _render_build_h3_view(
         builder.add_section(load_lines)
 
     # Buildings are counted through one spatial index of the centroids, as the tool's
-    # engine does. map_points() cannot replace it: "within" skips centroids on an edge,
-    # and "intersects" takes many minutes for a country with a detailed border.
+    # engine does. The engine is not a public import path.
     area_lines = [f"area_geometry = {area_source_var}.make_valid().union_all()"]
     if has_population:
         builder.add_gigaspatial_import("ZonalViewGenerator")
