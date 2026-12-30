@@ -119,6 +119,12 @@ def test_read_kmz_specific_layer():
     assert list(gdf["_layer_name"]) == ["Zones"]
 
 
+def test_read_kmz_missing_layer_raises():
+    kmz = _make_kmz({"doc.kml": _SAMPLE_MULTI_LAYER_KML})
+    with pytest.raises(ValueError, match="no valid or readable geospatial layers"):
+        read_kmz(kmz, layer="DoesNotExist")
+
+
 def test_read_kmz_empty_archive_raises():
     kmz = _make_kmz({"readme.txt": b"no kml here"})
     with pytest.raises(ValueError, match="No KML files found"):

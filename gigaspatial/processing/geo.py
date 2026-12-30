@@ -159,8 +159,9 @@ def detect_coordinate_columns(
         lon_cols = find_matching_columns(data.columns, lon_pattern, case_sensitive)
 
         # Remove any longitude matches from latitude columns and vice versa
-        lat_cols = [col for col in lat_cols if col not in lon_cols]
-        lon_cols = [col for col in lon_cols if col not in lat_cols]
+        overlap = set(lat_cols) & set(lon_cols)
+        lat_cols = [col for col in lat_cols if col not in overlap]
+        lon_cols = [col for col in lon_cols if col not in overlap]
 
         # Detailed error messages based on what was found
         if not lat_cols and not lon_cols:

@@ -700,3 +700,15 @@ def test_calculate_distance_pairs_series_by_position_not_index():
 
 
 
+
+
+def test_detect_coordinate_columns_excludes_ambiguous_columns_from_both():
+    from gigaspatial.processing.geo import detect_coordinate_columns
+
+    df = pd.DataFrame({"lat-lon": ["1,2"], "latitude": [1.0], "longitude": [2.0]})
+    lat_col, lon_col = detect_coordinate_columns(df)
+    assert (lat_col, lon_col) == ("latitude", "longitude")
+
+    ambiguous_only = pd.DataFrame({"lat-lon": ["1,2"], "id": [1]})
+    with pytest.raises(ValueError, match="No latitude or longitude columns found"):
+        detect_coordinate_columns(ambiguous_only)
