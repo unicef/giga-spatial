@@ -1,3 +1,4 @@
+import logging
 import math
 
 import geopandas as gpd
@@ -273,6 +274,225 @@ def test_aggregate_polygons_to_zones_empty_and_non_overlapping_preserve_columns(
             )
             assert list(val_sum.columns) == ["zone_id", "zone_tag", "val_sum"]
             assert val_sum["val_sum"].isna().all()
+
+
+@pytest.mark.parametrize("method", ["mean", "median", "max", "min", "count"])
+def test_aggregate_polygons_to_zones_fractional_rejects_non_sum_string(method):
+    zones = _make_zones()
+    polys = gpd.GeoDataFrame(
+        {
+            "val": [10.0],
+            "geometry": [Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])],
+        },
+        crs="EPSG:4326",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        aggregate_polygons_to_zones(
+            polys,
+            zones,
+            value_columns="val",
+            aggregation=method,
+            predicate="fractional",
+            drop_geometry=True,
+        )
+
+    msg = str(exc_info.value)
+    assert method in msg
+    assert "sum" in msg
+    assert "intersects" in msg
+    assert "within" in msg
+
+
+def test_aggregate_polygons_to_zones_fractional_rejects_non_sum_dict_and_empty_input():
+    zones = _make_zones()
+    polys = gpd.GeoDataFrame(
+        {
+            "a": [10.0],
+            "b": [20.0],
+            "geometry": [Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])],
+        },
+        crs="EPSG:4326",
+    )
+    empty_polys = gpd.GeoDataFrame(
+        {"a": pd.Series(dtype=float), "b": pd.Series(dtype=float), "geometry": []},
+        crs="EPSG:4326",
+    )
+
+    for input_polys in (polys, empty_polys):
+        with pytest.raises(ValueError) as exc_info:
+            aggregate_polygons_to_zones(
+                input_polys,
+                zones,
+                value_columns=["a", "b"],
+                aggregation={"a": "sum", "b": "mean"},
+                predicate="fractional",
+                drop_geometry=True,
+            )
+        msg = str(exc_info.value)
+        assert "mean" in msg
+        assert "sum" in msg
+        assert "intersects" in msg
+        assert "within" in msg
+
+    with pytest.raises(ValueError, match="median"):
+        aggregate_polygons_to_zones(
+            empty_polys,
+            zones,
+            value_columns="a",
+            aggregation="median",
+            predicate="fractional",
+            drop_geometry=True,
+        )
+
+
+def test_aggregate_polygons_to_zones_fractional_sum_and_count_unchanged():
+    zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["left", "right"],
+            "geometry": [
+                Polygon([(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]),
+                Polygon([(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    polys = gpd.GeoDataFrame(
+        {
+            "a": [10.0],
+            "b": [4.0],
+            "geometry": [Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])],
+        },
+        crs="EPSG:4326",
+    )
+
+    summed = aggregate_polygons_to_zones(
+        polys,
+        zones,
+        value_columns=["a", "b"],
+        aggregation={"a": "sum", "b": "sum"},
+        predicate="fractional",
+        drop_geometry=True,
+    ).set_index("zone_id")
+    assert summed.loc["left", "a"] == pytest.approx(5.0, rel=1e-3)
+    assert summed.loc["right", "a"] == pytest.approx(5.0, rel=1e-3)
+    assert summed["a"].sum() == pytest.approx(10.0, rel=1e-4)
+    assert summed["b"].sum() == pytest.approx(4.0, rel=1e-4)
+
+    counted = aggregate_polygons_to_zones(
+        polys,
+        zones,
+        value_columns=None,
+        aggregation="count",
+        predicate="fractional",
+        drop_geometry=True,
+    ).set_index("zone_id")
+    assert counted.loc["left", "polygon_count"] == 1
+    assert counted.loc["right", "polygon_count"] == 1
+
+
+def test_aggregate_polygons_to_zones_fractional_repairs_bowtie_polygon():
+    zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["left", "right"],
+            "geometry": [
+                Polygon([(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]),
+                Polygon([(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    bowtie = Polygon([(0.2, 0.2), (0.8, 0.8), (0.8, 0.2), (0.2, 0.8)])
+    polys = gpd.GeoDataFrame({"pop": [10.0], "geometry": [bowtie]}, crs="EPSG:4326")
+
+    result = aggregate_polygons_to_zones(
+        polys,
+        zones,
+        value_columns="pop",
+        aggregation="sum",
+        predicate="fractional",
+        drop_geometry=True,
+    ).set_index("zone_id")
+
+    total = result["pop"].sum()
+    assert total <= 10.0 + 1e-6
+    assert total == pytest.approx(10.0, rel=1e-4)
+    assert result.loc["left", "pop"] == pytest.approx(5.0, rel=1e-3)
+    assert result.loc["right", "pop"] == pytest.approx(5.0, rel=1e-3)
+
+
+def test_aggregate_polygons_to_zones_fractional_skips_degenerate_polygons_with_warning(
+    caplog,
+):
+    zones = _make_zones()
+    degenerate = Polygon([(0.2, 0.2), (0.6, 0.2), (0.2, 0.2), (0.2, 0.2)])
+    valid = Polygon([(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)])
+    polys = gpd.GeoDataFrame(
+        {"pop": [10.0, 25.0], "geometry": [degenerate, valid]},
+        crs="EPSG:4326",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=geo_module.LOGGER.name):
+        result = aggregate_polygons_to_zones(
+            polys,
+            zones,
+            value_columns="pop",
+            aggregation="sum",
+            predicate="fractional",
+            drop_geometry=True,
+        ).set_index("zone_id")
+
+    assert result.loc["z1", "pop"] == pytest.approx(25.0, rel=1e-4)
+    assert np.isnan(result.loc["z2", "pop"])
+    zero_area_warnings = [
+        r.message for r in caplog.records if "zero area" in r.message.lower()
+    ]
+    assert len(zero_area_warnings) == 1
+    assert "1" in zero_area_warnings[0]
+
+    # All-degenerate input returns NaN cleanly and logs one warning with count
+    caplog.clear()
+    all_degenerate = gpd.GeoDataFrame(
+        {"pop": [10.0, 5.0], "geometry": [degenerate, degenerate]},
+        crs="EPSG:4326",
+    )
+    with caplog.at_level(logging.WARNING, logger=geo_module.LOGGER.name):
+        res_empty = aggregate_polygons_to_zones(
+            all_degenerate,
+            zones,
+            value_columns="pop",
+            aggregation="sum",
+            predicate="fractional",
+            drop_geometry=True,
+        )
+
+    assert res_empty["pop"].isna().all()
+    zero_area_warnings = [
+        r.message for r in caplog.records if "zero area" in r.message.lower()
+    ]
+    assert len(zero_area_warnings) == 1
+    assert "2" in zero_area_warnings[0]
+
+
+def test_aggregate_polygons_to_zones_fractional_keeps_polygonal_parts_of_repaired_geom():
+    zones = _make_zones()
+    # Square with a self-intersecting dangling spike: make_valid() yields GeometryCollection(Polygon, LineString)
+    spiked = Polygon(
+        [(0.2, 0.2), (0.6, 0.2), (0.6, 0.6), (0.9, 0.6), (0.6, 0.6), (0.2, 0.6), (0.2, 0.2)]
+    )
+    polys = gpd.GeoDataFrame({"pop": [12.0], "geometry": [spiked]}, crs="EPSG:4326")
+
+    result = aggregate_polygons_to_zones(
+        polys,
+        zones,
+        value_columns="pop",
+        aggregation="sum",
+        predicate="fractional",
+        drop_geometry=True,
+    ).set_index("zone_id")
+
+    assert result.loc["z1", "pop"] == pytest.approx(12.0, rel=1e-4)
+    assert np.isnan(result.loc["z2", "pop"])
 
 
 def test_map_points_within_polygons_does_not_mutate_input():
