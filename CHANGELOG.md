@@ -16,9 +16,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   `read_kmz` no longer loads every layer when the requested `layer` is missing from a KML file. It skips that file, and raises `ValueError` if no KML in the archive has the layer. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
+
+-   `detect_coordinate_columns` now ignores columns that match both latitude and longitude keywords, such as `lat-lon`. They used to stay in the list of longitude candidates. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
+
 -   `GoogleMSBuildingsHandler.load_centroids` now decodes GeoArrow-encoded GeoParquet geometry columns (in addition to WKB binary), handles empty Parquet files, and falls back to returning centroids in memory with a warning when writing `*_centroids.npz` fails with `PermissionError` or `OSError` (for example in a read-only data directory). `GoogleMSBuildingsEngine.count_buildings_in_zones` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` now raise `RuntimeError` with the failing file path when `load_centroids` fails instead of silently returning zero counts or `inf` distances.
 
--   H3, S2 and Mercator grid filters now retain matching cells when given an iterator or generator.
+-   H3, S2 and Mercator grid filters now retain matching cells when given an iterator or generator. ([#134](https://github.com/unicef/giga-spatial/pull/134), thanks @AndreLBGit)
 
 -   `H3Hexagons.from_geometry` now deduplicates H3 cells in order, so multi-part geometries whose parts overlap the same cells no longer make `H3ViewGenerator` fail with a duplicate zone-ID `ValueError`. Bumped the `h3` dependency floor to `>=4.5.1` for upstream `h3-py` fixes on multi-polygon duplicates, empty polygons, closed rings, and antimeridian handling.
 
