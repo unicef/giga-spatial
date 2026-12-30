@@ -9,8 +9,8 @@ import pandas as pd
 import geopandas as gpd
 import pyproj
 from shapely import wkt
-from shapely.geometry import base
-from typing import Literal, List, Tuple, Optional, Union, Dict
+from shapely.geometry import MultiPolygon, Polygon, base
+from typing import Any, Literal, List, Tuple, Optional, Union, Dict
 import re
 
 from gigaspatial.core.io.data_store import DataStore
@@ -1018,6 +1018,13 @@ def aggregate_polygons_to_zones(
     into ``output_column`` or ``f"polygon_count{output_suffix}"`` without
     mutating the input ``polygons`` GeoDataFrame.
 
+    Under ``predicate="fractional"``, each polygon's values are scaled by the
+    share of its area overlapping each zone, so only ``aggregation="sum"`` is
+    supported when ``value_columns`` are given (other methods raise
+    ``ValueError``). Invalid polygons are repaired with ``make_valid()`` before
+    measuring source area, keeping only polygonal parts; polygons left with
+    zero area are skipped with a warning.
+
     Args:
         polygons: Polygon data to aggregate.
         zones: Target zones.
@@ -1025,7 +1032,8 @@ def aggregate_polygons_to_zones(
             ``None`` to count polygons per zone.
         aggregation: Aggregation method(s) to use (str or dict). Defaults to
             ``"count"`` when ``value_columns`` is ``None`` and ``"sum"``
-            otherwise.
+            otherwise. Only ``"sum"`` is allowed when ``predicate="fractional"``
+            and ``value_columns`` are given.
         predicate: Spatial relationship ('intersects', 'within', 'fractional').
         zone_id_column: Unique identifier column in zones.
         output_suffix: Suffix for output columns.
@@ -1081,6 +1089,8 @@ def aggregate_polygons_to_zones(
                 "output_column cannot be used with multiple value_columns; use output_suffix instead."
             )
         agg_funcs = _process_aggregation_methods(aggregation, value_columns)
+        if predicate == "fractional":
+            _validate_fractional_aggregation_methods(agg_funcs)
         agg_method_for_col = dict(agg_funcs)
         count_col = ""
 
@@ -1271,6 +1281,52 @@ def _process_aggregation_methods(aggregation, value_columns):
         raise TypeError("aggregation must be a string or dictionary")
 
 
+def _validate_fractional_aggregation_methods(
+    agg_funcs: Dict[str, Any],
+) -> None:
+    """Validate that fractional aggregation only uses 'sum' on value columns."""
+    invalid: List[Any] = []
+    for method in agg_funcs.values():
+        if method != "sum" and method not in invalid:
+            invalid.append(method)
+    if invalid:
+        if len(invalid) == 1:
+            bad = repr(invalid[0])
+            verb = "is"
+        else:
+            bad = ", ".join(repr(m) for m in invalid)
+            verb = "are"
+        raise ValueError(
+            f"predicate='fractional' only supports aggregation='sum' when "
+            f"value_columns are provided; {bad} {verb} not supported because "
+            f"fractional aggregation scales values by overlap area fraction. "
+            f"Use aggregation='sum', or use predicate='intersects' or 'within' "
+            f"for other aggregation methods."
+        )
+
+
+def _extract_polygonal(geom):
+    """Keep only polygonal parts from a repaired geometry."""
+    if geom is None or geom.is_empty:
+        return Polygon()
+    geom_type = geom.geom_type
+    if geom_type in ("Polygon", "MultiPolygon"):
+        return geom
+    if geom_type == "GeometryCollection":
+        polys = []
+        for part in geom.geoms:
+            extracted = _extract_polygonal(part)
+            if not extracted.is_empty:
+                if extracted.geom_type == "MultiPolygon":
+                    polys.extend(extracted.geoms)
+                else:
+                    polys.append(extracted)
+        if not polys:
+            return Polygon()
+        return polys[0] if len(polys) == 1 else MultiPolygon(polys)
+    return Polygon()
+
+
 def _empty_aggregated_frame(
     zones: gpd.GeoDataFrame, zone_id_column: str, value_columns: List[str]
 ) -> pd.DataFrame:
@@ -1297,13 +1353,35 @@ def _fractional_aggregation(
     Returns:
         Aggregated results.
     """
+    _validate_fractional_aggregation_methods(agg_funcs)
+
     try:
         # Compute UTM CRS for accurate area calculations
         overlay_utm_crs = estimate_utm_crs_with_fallback(polygons_gdf, logger=LOGGER)
 
         # Prepare polygons for overlay - only necessary columns
         polygons_utm = polygons_gdf.to_crs(overlay_utm_crs)
+
+        # Repair invalid geometries before measuring orig_area so it matches
+        # what gpd.overlay() computes after its own make_valid() step.
+        geom_col = polygons_utm.geometry.name
+        invalid_mask = ~polygons_utm.geometry.is_valid
+        if invalid_mask.any():
+            repaired = polygons_utm.loc[invalid_mask, geom_col].make_valid()
+            polygons_utm.loc[invalid_mask, geom_col] = repaired.apply(
+                _extract_polygonal
+            )
+
         polygons_utm["orig_area"] = polygons_utm.area
+        zero_area_mask = ~(polygons_utm["orig_area"] > 0)
+        if zero_area_mask.any():
+            n_skipped = int(zero_area_mask.sum())
+            LOGGER.warning(
+                f"Skipping {n_skipped} polygon(s) with zero area during fractional aggregation"
+            )
+            polygons_utm = polygons_utm.loc[~zero_area_mask]
+            if polygons_utm.empty:
+                return _empty_aggregated_frame(zones, zone_id_column, value_columns)
 
         # Keep only necessary columns
         overlay_cols = value_columns + ["geometry", "orig_area"]

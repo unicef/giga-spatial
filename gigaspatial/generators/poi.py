@@ -14,6 +14,7 @@ from gigaspatial.handlers.google_open_buildings import GoogleOpenBuildingsHandle
 from gigaspatial.handlers.microsoft_global_buildings import MSBuildingsHandler
 from gigaspatial.processing.buildings_engine import GoogleMSBuildingsEngine
 from gigaspatial.processing.geo import (
+    _validate_fractional_aggregation_methods,
     convert_to_geodataframe,
     detect_coordinate_columns,
     get_centroids,
@@ -429,7 +430,10 @@ class PoiViewGenerator(BaseViewGenerator):
             value_column: Target column for point or polygon aggregation.
             predicate: Spatial relationship for polygon aggregation. ``None``
                 resolves to ``"at_point"`` without a radius and to
-                ``"intersects"`` when ``map_radius_meters`` is set. Point
+                ``"intersects"`` when ``map_radius_meters`` is set.
+                ``"fractional"`` only supports ``stat="sum"`` with
+                ``value_column`` (or ``stat="count"`` without
+                ``value_column``); other methods raise ``ValueError``. Point
                 GeoDataFrames use ``"intersects"`` when this is omitted.
             overwrite: If True, replaces an existing column in the view.
             **kwargs: Extra parameters for raster sampling.
@@ -453,6 +457,15 @@ class PoiViewGenerator(BaseViewGenerator):
 
         if isinstance(data, gpd.GeoDataFrame):
             if data.empty:
+                if predicate == "fractional":
+                    if map_radius_meters is None:
+                        raise ValueError(
+                            "map_radius_meters must be provided on PoiViewGenerator for predicate='fractional'."
+                        )
+                    if not (value_column is None and stat == "count"):
+                        _validate_fractional_aggregation_methods(
+                            {value_column or "value": stat}
+                        )
                 self.logger.warning("No valid GeoDataFrame data provided")
                 is_count = stat == "count" or (
                     value_column is None
@@ -488,6 +501,11 @@ class PoiViewGenerator(BaseViewGenerator):
                     output_column=output_column,
                     map_radius_meters=map_radius_meters,
                     overwrite=overwrite,
+                )
+
+            if predicate == "fractional" and map_radius_meters is None:
+                raise ValueError(
+                    "map_radius_meters must be provided on PoiViewGenerator for predicate='fractional'."
                 )
 
             if value_column is None:

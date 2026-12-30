@@ -15,6 +15,8 @@ from gigaspatial.handlers.ghsl import GHSLDataHandler
 from gigaspatial.handlers.rwi import RWIHandler
 from gigaspatial.handlers.worldpop import WPPopulationHandler
 from gigaspatial.processing.geo import (
+    _process_aggregation_methods,
+    _validate_fractional_aggregation_methods,
     aggregate_points_to_zones,
     aggregate_polygons_to_zones,
     buffer_geodataframe,
@@ -403,6 +405,7 @@ class BaseViewGenerator:
         *,
         resolution: Optional[int] = None,
         threshold: float = 0.10,
+        allow_fractional: bool = True,
     ) -> None:
         """Warn once per call when a notable share of zones are smaller than one pixel."""
         if self._is_point_generator or not tifs or self._base_gdf.empty:
@@ -427,7 +430,14 @@ class BaseViewGenerator:
             return
 
         pct = (subpixel_count / total) * 100.0
-        if resolution == 100:
+        if not allow_fractional:
+            self.logger.warning(
+                f"{subpixel_count} of {total} zones ({pct:.0f}%) are smaller than one "
+                f"raster pixel under predicate='centroid_within'; zones without a pixel "
+                f"centroid will be NaN. Pass predicate='intersects' to include every "
+                f"touched pixel instead."
+            )
+        elif resolution == 100:
             self.logger.warning(
                 f"{subpixel_count} of {total} zones ({pct:.0f}%) are smaller than one "
                 f"raster pixel under predicate='centroid_within'; zones without a pixel "
@@ -693,6 +703,14 @@ class BaseViewGenerator:
             output_column=output_column,
             default_count_col="polygon_count",
         )
+        if resolved_predicate == "fractional" and value_columns is not None:
+            val_cols = (
+                [value_columns]
+                if isinstance(value_columns, str)
+                else list(value_columns)
+            )
+            agg_funcs = _process_aggregation_methods(aggregation, val_cols)
+            _validate_fractional_aggregation_methods(agg_funcs)
         target_gdf = self._resolve_target_geometries(
             map_radius_meters, require_polygons=False
         )
@@ -781,6 +799,11 @@ class BaseViewGenerator:
         Under ``"at_point"`` a POI lying exactly on a boundary shared by several
         polygons matches all of them, so ``"count"`` can exceed 1 and numeric
         aggregations combine their values.
+
+        ``predicate="fractional"`` scales values by overlap area fraction and
+        only supports ``aggregation="sum"`` when ``value_columns`` are given
+        (or polygon counting when ``value_columns`` is ``None``); other
+        methods raise ``ValueError``.
         """
         fill_values, target_gdf, spatial_predicate = self._prepare_polygon_mapping(
             value_columns=value_columns,
@@ -985,9 +1008,11 @@ class BaseViewGenerator:
         the default ``resolution=1000`` with a 1000 m buffer), ``"intersects"``
         overcounts population and logs a warning; pass ``resolution=100`` with
         ``predicate="centroid_within"``, or use ``predicate="fractional"`` at 1000 m
-        resolution, for tighter catchment totals. On zonal generators,
-        ``"centroid_within"`` warns when at least 10% of zones are smaller than one
-        raster pixel (zones without a pixel centroid remain ``NaN``).
+        resolution, for tighter catchment totals. ``predicate="fractional"`` is
+        not supported for ``project="degree_of_urbanization"``, which aggregates
+        with ``"median"``. On zonal generators, ``"centroid_within"`` warns when
+        at least 10% of zones are smaller than one raster pixel (zones without a
+        pixel centroid remain ``NaN``).
         """
         resolved_predicate = self._resolve_predicate(
             predicate,
@@ -1010,6 +1035,13 @@ class BaseViewGenerator:
         stat = (
             "median" if handler.config.project == "degree_of_urbanization" else "sum"
         )
+
+        if resolved_predicate == "fractional" and stat != "sum":
+            raise ValueError(
+                f"predicate='fractional' is not supported for project='{handler.config.project}' "
+                f"(uses '{stat}' aggregation): fractional aggregation only supports 'sum'. "
+                f"Use predicate='centroid_within', 'intersects', or 'within' instead."
+            )
 
         if handler.config.project == "age_structures" and len(countries_list) > 1:
             raise ValueError(
@@ -1097,7 +1129,9 @@ class BaseViewGenerator:
 
                 if warn_subpixel:
                     self._warn_if_subpixel_zones(
-                        tif_processors, resolution=handler.config.resolution
+                        tif_processors,
+                        resolution=handler.config.resolution,
+                        allow_fractional=(stat == "sum"),
                     )
 
                 return self.map_rasters(

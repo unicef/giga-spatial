@@ -581,3 +581,228 @@ def test_zonal_subpixel_warning_on_centroid_within_and_crs_alignment(
     with caplog.at_level(logging.WARNING, logger=gen_mixed.logger.name):
         gen_mixed.map_wp_pop(country="RWA", handler=wp_1000)
     assert not [r for r in caplog.records if "smaller than one raster pixel" in r.message]
+
+
+def test_map_polygons_fractional_validation_and_empty_input_order(tmp_path):
+    non_empty = gpd.GeoDataFrame(
+        {
+            "val": [10.0],
+            "geometry": [Polygon([(0.0, 0.0), (0.04, 0.0), (0.04, 0.04), (0.0, 0.04)])],
+        },
+        crs="EPSG:4326",
+    )
+    empty = gpd.GeoDataFrame(
+        {"val": pd.Series(dtype=float), "geometry": []}, crs="EPSG:4326"
+    )
+
+    # Zonal: rejects non-sum on both non-empty and empty inputs
+    for polys in (non_empty, empty):
+        zonal = _make_zonal_gen(tmp_path)
+        with pytest.raises(ValueError) as exc_info:
+            zonal.map_polygons(
+                polys,
+                value_columns="val",
+                aggregation="mean",
+                predicate="fractional",
+            )
+        msg = str(exc_info.value)
+        assert "mean" in msg
+        assert "sum" in msg
+        assert "intersects" in msg
+        assert "within" in msg
+
+        with pytest.raises(ValueError, match="max"):
+            zonal.map_polygons(
+                polys,
+                value_columns=["val"],
+                aggregation={"val": "max"},
+                predicate="fractional",
+            )
+
+    # POI without map_radius_meters: "map_radius_meters must be provided" comes first
+    for polys in (non_empty, empty):
+        poi = _make_poi_gen(tmp_path)
+        with pytest.raises(ValueError, match="map_radius_meters must be provided"):
+            poi.map_polygons(
+                polys,
+                value_columns="val",
+                aggregation="mean",
+                predicate="fractional",
+            )
+
+    # POI with map_radius_meters: rejects non-sum even when empty
+    for polys in (non_empty, empty):
+        poi = _make_poi_gen(tmp_path)
+        with pytest.raises(ValueError, match="mean"):
+            poi.map_polygons(
+                polys,
+                value_columns="val",
+                aggregation="mean",
+                predicate="fractional",
+                map_radius_meters=500,
+            )
+
+    # Polygon counting (value_columns=None) and sum still work on empty input
+    zonal_ok = _make_zonal_gen(tmp_path)
+    zonal_ok.map_polygons(empty, value_columns=None, aggregation="count", predicate="fractional")
+    assert list(zonal_ok.view["polygon_count"]) == [0]
+    zonal_ok.map_polygons(
+        empty,
+        value_columns="val",
+        aggregation="sum",
+        predicate="fractional",
+        output_column="val_sum",
+    )
+    assert zonal_ok.view["val_sum"].isna().all()
+
+
+def test_poi_map_zonal_stats_fractional_validation_and_empty_input_order(tmp_path):
+    non_empty = gpd.GeoDataFrame(
+        {
+            "val": [10.0],
+            "geometry": [Polygon([(0.0, 0.0), (0.04, 0.0), (0.04, 0.04), (0.0, 0.04)])],
+        },
+        crs="EPSG:4326",
+    )
+    empty = gpd.GeoDataFrame(
+        {"val": pd.Series(dtype=float), "geometry": []}, crs="EPSG:4326"
+    )
+
+    # Without map_radius_meters: "map_radius_meters must be provided" comes first
+    for polys in (non_empty, empty):
+        poi = _make_poi_gen(tmp_path)
+        with pytest.raises(ValueError, match="map_radius_meters must be provided"):
+            poi.map_zonal_stats(
+                polys,
+                value_column="val",
+                predicate="fractional",
+            )
+
+    # With map_radius_meters and default stat="mean": raises ValueError even when empty
+    for polys in (non_empty, empty):
+        poi = _make_poi_gen(tmp_path)
+        with pytest.raises(ValueError) as exc_info:
+            poi.map_zonal_stats(
+                polys,
+                value_column="val",
+                map_radius_meters=500,
+                predicate="fractional",
+            )
+        msg = str(exc_info.value)
+        assert "mean" in msg
+        assert "sum" in msg
+        assert "intersects" in msg
+        assert "within" in msg
+
+    # Empty input with omitted value_column and default stat="mean" also raises
+    poi_empty_default = _make_poi_gen(tmp_path)
+    with pytest.raises(ValueError, match="mean"):
+        poi_empty_default.map_zonal_stats(
+            empty,
+            map_radius_meters=500,
+            predicate="fractional",
+        )
+
+    # stat="sum" with value_column and stat="count" without value_column work on empty input
+    poi_ok = _make_poi_gen(tmp_path)
+    poi_ok.map_zonal_stats(
+        empty,
+        stat="sum",
+        value_column="val",
+        map_radius_meters=500,
+        predicate="fractional",
+        output_column="val_sum",
+    )
+    assert poi_ok.view["val_sum"].isna().all()
+    poi_ok.map_zonal_stats(
+        empty,
+        stat="count",
+        value_column=None,
+        map_radius_meters=500,
+        predicate="fractional",
+        output_column="poly_cnt",
+    )
+    assert list(poi_ok.view["poly_cnt"]) == [0, 0]
+
+
+def test_map_wp_pop_degree_of_urbanization_rejects_fractional_before_loading_and_subpixel_warning(
+    tmp_path, make_worldpop_handler, caplog, monkeypatch
+):
+    store = LocalDataStore(base_path=tmp_path)
+    degurba = make_worldpop_handler(
+        project="degree_of_urbanization",
+        resolution=1000,
+        subdir="wp_degurba",
+    )
+
+    load_calls = []
+
+    def _fail_load(*args, **kwargs):
+        load_calls.append(("load", args, kwargs))
+        raise AssertionError("handler should not load data when fractional is rejected")
+
+    monkeypatch.setattr(degurba, "load_data", _fail_load)
+    monkeypatch.setattr(degurba, "load_into_geodataframe", _fail_load)
+
+    # Zonal generator: explicit fractional rejected before loading
+    zonal = _make_zonal_gen(tmp_path)
+    with pytest.raises(ValueError) as exc_info:
+        zonal.map_wp_pop(country="RWA", predicate="fractional", handler=degurba)
+    msg = str(exc_info.value)
+    assert "median" in msg
+    assert "degree_of_urbanization" in msg
+    assert not load_calls
+
+    # Buffered POI generator: explicit fractional rejected before loading
+    poi = _make_poi_gen(tmp_path)
+    with pytest.raises(ValueError, match="median"):
+        poi.map_wp_pop(
+            country="RWA",
+            map_radius_meters=500,
+            predicate="fractional",
+            handler=degurba,
+        )
+    assert not load_calls
+
+    # Bare POI generator without radius still raises map_radius_meters error first
+    with pytest.raises(ValueError, match="map_radius_meters must be provided"):
+        poi.map_wp_pop(country="RWA", predicate="fractional", handler=degurba)
+
+    # Sub-pixel warning under centroid_within does NOT suggest "fractional" for degree_of_urbanization
+    degurba_real = make_worldpop_handler(
+        release="GR2",
+        project="degree_of_urbanization",
+        year=2020,
+        resolution=1000,
+        constrained=True,
+        dug_level="L1",
+        subdir="wp_degurba_subpixel",
+        country_rasters={
+            "RWA": [
+                (
+                    "https://data.worldpop.org/GIS/dug/rwa_GRID_L1_2020.tif",
+                    np.full((4, 4), 21.0, dtype=np.float32),
+                    (0.0, 0.0, 0.04, 0.04),
+                )
+            ]
+        },
+    )
+    tiny_zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["t1", "t2"],
+            "geometry": [
+                Polygon([(0.001, 0.001), (0.001, 0.003), (0.003, 0.003), (0.003, 0.001)]),
+                Polygon([(0.011, 0.011), (0.011, 0.013), (0.013, 0.013), (0.013, 0.011)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    gen_tiny = ZonalViewGenerator(tiny_zones, data_store=store)
+    with caplog.at_level(logging.WARNING, logger=gen_tiny.logger.name):
+        gen_tiny.map_wp_pop(country="RWA", handler=degurba_real)
+
+    subpixel_msgs = [
+        r.message for r in caplog.records if "smaller than one raster pixel" in r.message
+    ]
+    assert len(subpixel_msgs) == 1
+    assert "fractional" not in subpixel_msgs[0].lower()
