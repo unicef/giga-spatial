@@ -4,7 +4,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 
 import gigaspatial
 import gigaspatial.processing
@@ -712,3 +712,364 @@ def test_detect_coordinate_columns_excludes_ambiguous_columns_from_both():
     ambiguous_only = pd.DataFrame({"lat-lon": ["1,2"], "id": [1]})
     with pytest.raises(ValueError, match="No latitude or longitude columns found"):
         detect_coordinate_columns(ambiguous_only)
+
+
+def _assert_matches_sjoin(monkeypatch, points, zones, **kwargs):
+    """Compare aggregate_points_to_zones against the original gpd.sjoin path."""
+    actual = aggregate_points_to_zones(points, zones, **kwargs)
+    with monkeypatch.context() as mp:
+        mp.setattr(geo_module, "_REVERSED_POINT_ZONE_PREDICATES", {})
+        expected = aggregate_points_to_zones(points, zones, **kwargs)
+    pd.testing.assert_frame_equal(actual, expected, check_dtype=True)
+    if isinstance(actual, gpd.GeoDataFrame):
+        assert actual.crs == expected.crs
+    return actual
+
+
+def _make_complex_zones() -> gpd.GeoDataFrame:
+    """Zones covering shared edges/corners, overlap, a hole, a multipolygon, None, and empty."""
+    left_box = Polygon([(0, 0), (0, 2), (2, 2), (2, 0)])
+    # Shares edge x=2 and corner (2, 2) with left_box
+    right_box = Polygon([(2, 0), (2, 2), (4, 2), (4, 0)])
+    # Shares corner (2, 2) with left_box and right_box
+    top_right_box = Polygon([(2, 2), (2, 4), (4, 4), (4, 2)])
+    # Overlaps left_box and right_box across [1, 3] x [0.5, 1.5]
+    overlap_box = Polygon([(1, 0.5), (1, 1.5), (3, 1.5), (3, 0.5)])
+    # Polygon with a square hole at [5.4, 6.6] x [0.4, 1.6]
+    holed_poly = Polygon(
+        [(5, 0), (5, 2), (7, 2), (7, 0)],
+        [[(5.4, 0.4), (5.4, 1.6), (6.6, 1.6), (6.6, 0.4)]],
+    )
+    # MultiPolygon with two disjoint parts
+    multi_poly = MultiPolygon(
+        [
+            Polygon([(8, 0), (8, 1), (9, 1), (9, 0)]),
+            Polygon([(10, 0), (10, 1), (11, 1), (11, 0)]),
+        ]
+    )
+    # Zone with no matching points
+    isolated_box = Polygon([(50, 50), (50, 51), (51, 51), (51, 50)])
+
+    return gpd.GeoDataFrame(
+        {
+            "zone_id": [
+                "z_none",
+                "z_left",
+                "z_right",
+                "z_top_right",
+                "z_overlap",
+                "z_empty",
+                "z_hole",
+                "z_multi",
+                "z_isolated",
+            ],
+            "zone_tag": ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"],
+            "geometry": [
+                None,
+                left_box,
+                right_box,
+                top_right_box,
+                overlap_box,
+                Polygon(),
+                holed_poly,
+                multi_poly,
+                isolated_box,
+            ],
+        },
+        crs="EPSG:4326",
+    )
+
+
+def _make_complex_points() -> gpd.GeoDataFrame:
+    """Points covering interiors, shared edges/corners, holes, multipolygons, None, empty, and scrambled order."""
+    rng = np.random.default_rng(7)
+    geoms = [
+        None,
+        Point(),
+        Point(2.0, 1.0),  # shared edge between z_left and z_right, inside z_overlap
+        Point(2.0, 2.0),  # shared corner of z_left, z_right, z_top_right
+        Point(1.5, 1.0),  # inside z_left and z_overlap
+        Point(6.0, 1.0),  # inside hole of z_hole (must not match z_hole)
+        Point(5.4, 1.0),  # on boundary of hole of z_hole
+        Point(5.2, 0.2),  # inside exterior ring of z_hole
+        Point(8.5, 0.5),  # first part of z_multi
+        Point(9.5, 0.5),  # gap between parts of z_multi
+        Point(10.5, 0.5),  # second part of z_multi
+        Point(30.0, 30.0),  # outside all zones
+    ]
+    # Add 40 scattered points inside z_left so STRtree traversal order differs from row order
+    xs = rng.uniform(0.1, 1.9, size=40)
+    ys = rng.uniform(0.1, 1.9, size=40)
+    geoms.extend(Point(float(x), float(y)) for x, y in zip(xs, ys))
+    geoms.extend([None, Point()])
+
+    n = len(geoms)
+    vals = np.arange(1, n + 1, dtype=float)
+    scores = np.linspace(0.5, 10.0, n)
+    scores[::5] = np.nan
+    labels = [f"p_{i}" for i in range(n)]
+    return gpd.GeoDataFrame(
+        {
+            "val": vals,
+            "score": scores,
+            "label": labels,
+            "geometry": geoms,
+        },
+        crs="EPSG:4326",
+    )
+
+
+_FAST_PATH_PREDICATES = (
+    "intersects",
+    "covered_by",
+    "covers",
+    "contains",
+    "touches",
+    "crosses",
+    "overlaps",
+)
+
+
+@pytest.mark.parametrize("predicate", (*_FAST_PATH_PREDICATES, "within", "contains_properly"))
+@pytest.mark.parametrize(
+    "value_columns,aggregation,output_suffix,drop_geometry",
+    [
+        (None, "count", "", False),
+        (None, "count", "_n", True),
+        ("val", "count", "", True),
+        ("val", "sum", "_sum", True),
+        ("score", "mean", "", False),
+        ("label", "first", "", True),
+        ("label", "last", "", True),
+        (
+            ["val", "score", "label"],
+            {"val": "sum", "score": "mean", "label": "first"},
+            "_agg",
+            True,
+        ),
+        (
+            ["val", "score"],
+            {"val": "count", "score": "mean"},
+            "",
+            False,
+        ),
+    ],
+)
+def test_aggregate_points_to_zones_matches_sjoin_across_predicates_and_aggs(
+    monkeypatch, predicate, value_columns, aggregation, output_suffix, drop_geometry
+):
+    zones = _make_complex_zones()
+    pts = _make_complex_points()
+
+    _assert_matches_sjoin(
+        monkeypatch,
+        pts,
+        zones,
+        value_columns=value_columns,
+        aggregation=aggregation,
+        point_zone_predicate=predicate,
+        zone_id_column="zone_id",
+        output_suffix=output_suffix,
+        drop_geometry=drop_geometry,
+    )
+
+
+@pytest.mark.parametrize("predicate", _FAST_PATH_PREDICATES)
+def test_aggregate_points_to_zones_non_point_geometries_match_sjoin(
+    monkeypatch, predicate
+):
+    """Exercise directional and dimensional predicates (covers, contains, crosses, overlaps) with non-empty matches."""
+    zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["z_small", "z_large", "z_touch"],
+            "geometry": [
+                Polygon([(0.2, 0.2), (0.2, 0.8), (0.8, 0.8), (0.8, 0.2)]),
+                Polygon([(0, 0), (0, 2), (2, 2), (2, 0)]),
+                Polygon([(2, 0), (2, 2), (4, 2), (4, 0)]),
+            ],
+        },
+        crs="EPSG:4326",
+    )
+    features = gpd.GeoDataFrame(
+        {
+            "val": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "label": ["enclosing", "inner", "overlapping", "crossing", "touching", "none"],
+            "geometry": [
+                Polygon([(-1, -1), (-1, 3), (3, 3), (3, -1)]),  # contains & covers z_small, z_large
+                Polygon([(0.3, 0.3), (0.3, 0.7), (0.7, 0.7), (0.7, 0.3)]),  # covered_by z_small, z_large
+                Polygon([(1, 0), (1, 2), (3, 2), (3, 0)]),  # overlaps z_large, z_touch
+                LineString([(-0.5, 0.5), (1.5, 0.5)]),  # crosses z_small, z_large
+                Point(2.0, 1.0),  # touches z_large, z_touch
+                None,
+            ],
+        },
+        crs="EPSG:4326",
+    )
+
+    for vcols, agg in [
+        (None, "count"),
+        (["val", "label"], {"val": "sum", "label": "first"}),
+    ]:
+        actual = _assert_matches_sjoin(
+            monkeypatch,
+            features,
+            zones,
+            value_columns=vcols,
+            aggregation=agg,
+            point_zone_predicate=predicate,
+            drop_geometry=True,
+        )
+        # Every fast-path predicate should produce at least one match on this fixture
+        if vcols is None:
+            assert actual["point_count"].sum() > 0
+
+
+@pytest.mark.parametrize("predicate", ("intersects", "covered_by", "touches"))
+@pytest.mark.parametrize(
+    "case_name",
+    ("empty_points", "empty_zones", "both_empty", "no_matches", "all_none_and_empty"),
+)
+def test_aggregate_points_to_zones_empty_and_no_match_match_sjoin(
+    monkeypatch, predicate, case_name
+):
+    zones_ok = _make_zones()
+    zones_empty = gpd.GeoDataFrame(
+        {"zone_id": pd.Series(dtype=object), "zone_tag": pd.Series(dtype=object)},
+        geometry=gpd.GeoSeries([], crs="EPSG:4326"),
+        crs="EPSG:4326",
+    )
+    pts_empty = gpd.GeoDataFrame(
+        {"val": pd.Series(dtype=float), "label": pd.Series(dtype=object)},
+        geometry=gpd.GeoSeries([], crs="EPSG:4326"),
+        crs="EPSG:4326",
+    )
+    pts_far = gpd.GeoDataFrame(
+        {"val": [1.0, 2.0], "label": ["a", "b"], "geometry": [Point(9.0, 9.0), Point(8.0, 8.0)]},
+        crs="EPSG:4326",
+    )
+    pts_null = gpd.GeoDataFrame(
+        {"val": [1.0, 2.0], "label": ["a", "b"], "geometry": [None, Point()]},
+        crs="EPSG:4326",
+    )
+
+    cases = {
+        "empty_points": (pts_empty, zones_ok),
+        "empty_zones": (pts_far, zones_empty),
+        "both_empty": (pts_empty, zones_empty),
+        "no_matches": (pts_far, zones_ok),
+        "all_none_and_empty": (pts_null, zones_ok),
+    }
+    pts, zones = cases[case_name]
+
+    for vcols, agg in [
+        (None, "count"),
+        ("val", "count"),
+        ("val", "sum"),
+        ("val", "mean"),
+        ("label", "first"),
+        (["val", "label"], {"val": "sum", "label": "first"}),
+    ]:
+        _assert_matches_sjoin(
+            monkeypatch,
+            pts,
+            zones,
+            value_columns=vcols,
+            aggregation=agg,
+            point_zone_predicate=predicate,
+        )
+
+
+@pytest.mark.parametrize("predicate", ("intersects", "covered_by"))
+def test_aggregate_points_to_zones_duplicate_index_labels_match_sjoin(
+    monkeypatch, predicate
+):
+    zones = gpd.GeoDataFrame(
+        {
+            "zone_id": ["z1", "z2", "z3"],
+            "geometry": [
+                Polygon([(0, 0), (0, 1), (1, 1), (1, 0)]),
+                Polygon([(1, 0), (1, 1), (2, 1), (2, 0)]),
+                Polygon([(5, 5), (5, 6), (6, 6), (6, 5)]),
+            ],
+        },
+        index=["dup_z", "dup_z", "other_z"],
+        crs="EPSG:4326",
+    )
+    pts = gpd.GeoDataFrame(
+        {
+            "val": [10.0, 20.0, 30.0, 40.0, 50.0],
+            "label": ["p0", "p1", "p2", "p3", "p4"],
+            "geometry": [
+                Point(0.8, 0.8),
+                Point(0.2, 0.2),
+                Point(1.0, 0.5),  # shared edge
+                Point(1.5, 0.5),
+                Point(9.0, 9.0),
+            ],
+        },
+        index=["dup_p", "dup_p", "dup_p", "x", "x"],
+        crs="EPSG:4326",
+    )
+
+    for vcols, agg in [
+        (None, "count"),
+        ("val", "sum"),
+        ("val", "mean"),
+        ("label", "first"),
+        ("label", "last"),
+        (["val", "label"], {"val": "sum", "label": "first"}),
+    ]:
+        _assert_matches_sjoin(
+            monkeypatch,
+            pts,
+            zones,
+            value_columns=vcols,
+            aggregation=agg,
+            point_zone_predicate=predicate,
+        )
+
+
+@pytest.mark.parametrize("predicate", ("intersects", "covered_by"))
+def test_aggregate_points_to_zones_mismatched_crs_matches_sjoin(monkeypatch, predicate):
+    zones_4326 = _make_zones()
+    zones_3857 = zones_4326.to_crs("EPSG:3857")
+    pts_4326 = gpd.GeoDataFrame(
+        {
+            "val": [1.0, 2.0, 3.0],
+            "label": ["a", "b", "c"],
+            "geometry": [Point(0.2, 0.2), Point(0.8, 0.8), Point(2.5, 2.5)],
+        },
+        crs="EPSG:4326",
+    )
+    pts_3857 = pts_4326.to_crs("EPSG:3857")
+    pts_df = pd.DataFrame(
+        {"latitude": [0.2, 0.8, 2.5], "longitude": [0.2, 0.8, 2.5], "val": [1.0, 2.0, 3.0]}
+    )
+
+    for pts, zones in [
+        (pts_4326, zones_3857),
+        (pts_3857, zones_4326),
+        (pts_df, zones_3857),
+    ]:
+        _assert_matches_sjoin(
+            monkeypatch,
+            pts,
+            zones,
+            value_columns="val",
+            aggregation="sum",
+            point_zone_predicate=predicate,
+        )
+
+
+def test_aggregate_points_to_zones_unmapped_and_unknown_predicates():
+    zones = _make_zones()
+    pts = gpd.GeoDataFrame(
+        {"val": [1.0], "geometry": [Point(0.5, 0.5)]},
+        crs="EPSG:4326",
+    )
+
+    with pytest.raises(ValueError, match="predicate"):
+        aggregate_points_to_zones(pts, zones, point_zone_predicate="not_a_predicate")
+
+    with pytest.raises(ValueError, match="distance"):
+        aggregate_points_to_zones(pts, zones, point_zone_predicate="dwithin")

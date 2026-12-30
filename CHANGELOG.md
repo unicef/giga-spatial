@@ -20,6 +20,8 @@ All notable changes to this project will be documented in this file.
 
 -   `PoiViewGenerator.map_wp_pop` now logs a warning when `predicate="intersects"` (including the buffered-POI default) is used with `map_radius_meters <= 2 * resolution`, explaining that `all_touched=True` overcounts population at small radii and suggesting `resolution=100` with `predicate="centroid_within"`, or `predicate="fractional"` at 1000 m. Default parameter values are unchanged.
 
+-   `aggregate_points_to_zones` now indexes the points and queries with the zone polygons for `"intersects"` and other invertible predicates, instead of calling `gpd.sjoin(points, zones)` which tested each point against unprepared polygons. On 200,000 points against a 20,000-vertex polygon with `"intersects"`, runtime drops from 11.9 s to 0.25 s; on 1,000,000 points against 27,077 H3 cells it stays around 0.62 s. Output values, dtypes, row order, and the `"within"` and unmapped predicate paths are unchanged.
+
 ### Fixed
 
 -   `read_kmz` no longer loads every layer when the requested `layer` is missing from a KML file. It skips that file, and raises `ValueError` if no KML in the archive has the layer. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)

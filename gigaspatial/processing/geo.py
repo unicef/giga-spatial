@@ -593,6 +593,74 @@ def calculate_distance(lat1, lon1, lat2, lon2, R=EARTH_RADIUS_M):
     return haversine(lat1, lon1, lat2, lon2, earth_radius_m=R)
 
 
+# Map point-to-zone predicates to their zone-to-point equivalents for
+# points.sindex.query(zones.geometry, predicate=...).
+# "within" stays on gpd.sjoin, which already indexes the left frame (points)
+# and queries with the right frame (zones) under "contains".
+# Unmapped predicates ("contains_properly", "dwithin", unknown values) also
+# stay on gpd.sjoin so their behaviour and errors do not change.
+_REVERSED_POINT_ZONE_PREDICATES: Dict[str, str] = {
+    "intersects": "intersects",
+    "covered_by": "covers",
+    "covers": "covered_by",
+    "contains": "within",
+    "touches": "touches",
+    "crosses": "crosses",
+    "overlaps": "overlaps",
+}
+
+
+def _match_points_to_zones(
+    points_gdf: gpd.GeoDataFrame,
+    minimal_zones: gpd.GeoDataFrame,
+    zone_id_column: str,
+    point_zone_predicate: str,
+    value_columns: Optional[List[str]],
+) -> pd.DataFrame:
+    """Match points to zones, indexing points when the predicate can be inverted."""
+    reversed_predicate = (
+        _REVERSED_POINT_ZONE_PREDICATES.get(point_zone_predicate)
+        if isinstance(point_zone_predicate, str)
+        else None
+    )
+    if reversed_predicate is None or zone_id_column in points_gdf.columns:
+        return gpd.sjoin(
+            points_gdf, minimal_zones, how="inner", predicate=point_zone_predicate
+        )
+
+    if len(minimal_zones) and len(points_gdf) and points_gdf.sindex:
+        zone_idx, point_idx = points_gdf.sindex.query(
+            minimal_zones.geometry,
+            predicate=reversed_predicate,
+            sort=False,
+        )
+    else:
+        zone_idx = np.array([], dtype=np.intp)
+        point_idx = np.array([], dtype=np.intp)
+
+    if value_columns is None:
+        return pd.DataFrame(
+            {
+                zone_id_column: minimal_zones[zone_id_column]
+                .iloc[zone_idx]
+                .reset_index(drop=True)
+            }
+        )
+
+    # Restore point-positional order so order-sensitive aggregations such as
+    # "first" and "last" match gpd.sjoin(points, zones).
+    if len(point_idx) > 1:
+        order = np.argsort(point_idx, kind="stable")
+        point_idx = point_idx[order]
+        zone_idx = zone_idx[order]
+
+    joined = points_gdf[value_columns].iloc[point_idx].reset_index(drop=True)
+    joined[zone_id_column] = (
+        minimal_zones[zone_id_column].iloc[zone_idx].reset_index(drop=True)
+    )
+    return joined
+
+
 def aggregate_points_to_zones(
     points: Union[pd.DataFrame, gpd.GeoDataFrame],
     zones: gpd.GeoDataFrame,
@@ -698,8 +766,12 @@ def aggregate_points_to_zones(
     # --- Spatial join ---
     result = zones.copy()
     minimal_zones = zones[[zone_id_column, "geometry"]]
-    joined = gpd.sjoin(
-        points_gdf, minimal_zones, how="inner", predicate=point_zone_predicate
+    joined = _match_points_to_zones(
+        points_gdf,
+        minimal_zones,
+        zone_id_column=zone_id_column,
+        point_zone_predicate=point_zone_predicate,
+        value_columns=None if "__count" in agg_funcs else list(agg_funcs),
     )
 
     # --- Aggregation ---
