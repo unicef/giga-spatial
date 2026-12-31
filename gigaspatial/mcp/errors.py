@@ -27,6 +27,8 @@ class McpToolError(Exception):
 
     Callers must keep ``message`` and ``hint`` free of row cell values and
     absolute filesystem paths. Cleaned names and IDs of manifest boundaries are allowed.
+    Hints may suggest a fix for malformed input, but must not tell the agent to replace
+    a value the user chose; they should tell it to explain why and ask.
     """
 
     def __init__(

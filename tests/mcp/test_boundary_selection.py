@@ -434,7 +434,9 @@ def test_boundary_name_needs_a_dataset_with_names(tmp_path: Path, data_dir: Path
 
     assert _error(ws, manifest, boundary_name="City of Kigali") == (
         "invalid_argument: Dataset 'geoboundaries-rwa-adm1' has no named boundaries. "
-        "Omit boundary_name to use the whole dataset."
+        "The area cannot be selected by name in this dataset. Tell the user and ask "
+        "before changing the area, or pick a dataset with named boundaries from "
+        "list_catalog(kind='boundary')."
     )
 
 
@@ -449,7 +451,9 @@ def test_boundary_name_is_refused_for_zones_artifacts_without_naming_them(
 
     assert _error(ws, manifest, area=zones, boundary_name="MARKER") == (
         "invalid_argument: boundary_name works only with a boundary dataset. "
-        "Omit boundary_name to use the whole zones artifact."
+        "The area cannot be selected by name in a zones artifact. Tell the user and ask "
+        "before changing the area, or pick a dataset with named boundaries from "
+        "list_catalog(kind='boundary')."
     )
 
 
