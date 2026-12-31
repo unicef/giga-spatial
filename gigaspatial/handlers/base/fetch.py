@@ -124,7 +124,8 @@ def extract_zip_to_store(
     Download a zip archive and store its matching members in a directory.
 
     The archive goes to a local temporary file, which is always deleted.
-    Members are stored flat, under their base names.
+    Members are stored flat, under their base names. Any members already
+    written are removed if extraction fails.
 
     Args:
         url: The remote zip archive.
@@ -169,12 +170,18 @@ def extract_zip_to_store(
                 raise FileNotFoundError(
                     f"No member of {url} matches the pattern {pattern!r}"
                 )
-            stored = []
-            for name in members:
-                path = dest_dir / Path(name).name
-                with zf.open(name) as member:
-                    store.write_file(str(path), member)
-                stored.append(path)
+            stored: List[Path] = []
+            try:
+                for name in members:
+                    path = dest_dir / Path(name).name
+                    stored.append(path)
+                    with zf.open(name) as member:
+                        store.write_file(str(path), member)
+            except BaseException:
+                for path in stored:
+                    if store.file_exists(str(path)):
+                        store.remove(str(path))
+                raise
     return stored
 
 

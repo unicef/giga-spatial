@@ -1,9 +1,11 @@
 """Abstract downloader for dataset handlers (`BaseHandlerDownloader`)."""
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+import logging
+import time
 from typing import Any, ClassVar, List, Optional, Iterable, Type, Union
 import pandas as pd
-import logging
+import requests
 from tqdm import tqdm
 
 from gigaspatial.config import config as global_config
@@ -11,6 +13,9 @@ from gigaspatial.core.io.data_store import DataStore
 from gigaspatial.core.io.local_data_store import LocalDataStore
 from gigaspatial.handlers.base.config import BaseHandlerConfig, build_component_config
 from gigaspatial.handlers.base.options import DownloadOptions, sort_options
+
+
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
 class BaseHandlerDownloader(ABC):
@@ -63,6 +68,28 @@ class BaseHandlerDownloader(ABC):
         )
 
     PROGRAMMING_ERRORS = (TypeError, AttributeError, NameError)
+    TRANSIENT_RETRIES: ClassVar[int] = 2
+    RETRY_BACKOFF: ClassVar[float] = 1.0
+
+    @staticmethod
+    def _is_transient_error(error: Exception) -> bool:
+        """Return True for network or server errors worth retrying."""
+        if isinstance(
+            error,
+            (
+                requests.ConnectionError,
+                requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+            ),
+        ):
+            return True
+        if isinstance(error, requests.HTTPError):
+            response = error.response
+            return (
+                response is not None
+                and response.status_code in _TRANSIENT_HTTP_STATUSES
+            )
+        return False
 
     @abstractmethod
     def download_data_unit(self, unit: Any, options):
@@ -91,7 +118,10 @@ class BaseHandlerDownloader(ABC):
         """
         Download multiple data units, in ``config.n_workers`` threads.
 
-        A unit that fails is logged and skipped; the other units still
+        Units that fail with a transient network or server error (connection
+        errors, timeouts, truncated responses, or HTTP 429, 500, 502, 503,
+        504) are retried up to twice sequentially after the parallel pass.
+        A unit that still fails is logged and skipped; the other units still
         download.
 
         Args:
@@ -141,6 +171,22 @@ class BaseHandlerDownloader(ABC):
                 )
         else:
             outcomes = [_attempt(unit) for unit in tqdm(units_list, **progress)]
+
+        for idx, (unit, (_, error)) in enumerate(zip(units_list, outcomes)):
+            if error is None or not self._is_transient_error(error):
+                continue
+            for retry in range(1, self.TRANSIENT_RETRIES + 1):
+                delay = self.RETRY_BACKOFF * (2 ** (retry - 1))
+                self.logger.warning(
+                    f"Download failed for unit {unit} ({error}); "
+                    f"retrying in {delay:.1f}s ({retry}/{self.TRANSIENT_RETRIES})"
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                result, error = _attempt(unit)
+                outcomes[idx] = (result, error)
+                if error is None or not self._is_transient_error(error):
+                    break
 
         flattened, failures = [], []
         for unit, (result, error) in zip(units_list, outcomes):

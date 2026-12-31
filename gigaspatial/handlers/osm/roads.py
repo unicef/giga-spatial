@@ -401,6 +401,8 @@ class OSMRoadsDownloader(BaseHandlerDownloader):
 
     options_type = DownloadOptions
     config_type = OSMRoadsConfig
+    # download_data_unit already retries stalled downloads up to _DOWNLOAD_ATTEMPTS times.
+    TRANSIENT_RETRIES = 0
 
     def download_data_unit(self, unit: dict, options: DownloadOptions) -> Path:
         """

@@ -19,6 +19,7 @@ from pydantic import (
 from pathlib import Path
 import os
 import time
+import warnings
 from typing import Optional, Union, Literal, List, Dict, Any, Tuple
 import pandas as pd
 import geopandas as gpd
@@ -60,7 +61,7 @@ class WorldPopRestClient:
     def __init__(
         self,
         base_url: str = "https://www.worldpop.org/rest/data",
-        stats_url: str = "https://api.worldpop.org/v1/services/stats",
+        stats_url: Optional[str] = None,
         api_key: Optional[str] = None,
         timeout: int = 600,
         logger: Optional[logging.Logger] = None,
@@ -72,7 +73,8 @@ class WorldPopRestClient:
 
         Args:
             base_url: Base endpoint for the WorldPop REST API.
-            stats_url: Endpoint for the WorldPop statistics service.
+            stats_url: Deprecated and ignored; will be removed in the next
+                release.
             api_key: Optional API key for authentication and higher rate limits.
             timeout: Request timeout duration in seconds.
             logger: Component logger instance.
@@ -88,8 +90,15 @@ class WorldPopRestClient:
         """
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
+        if stats_url is not None:
+            warnings.warn(
+                "`stats_url` is deprecated and unused (the WorldPop v1 stats "
+                "endpoint is no longer available); this argument will be "
+                "removed in the next release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.base_url = base_url.rstrip("/")
-        self.stats_url = stats_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self.logger = logger or logging.getLogger(self.__class__.__name__)
@@ -1012,7 +1021,8 @@ class WPPopulationConfig(BaseHandlerConfig):
         description=(
             "WorldPop dataset release. "
             "'GR1': years 2000-2020, pop & age_structures, constrained & unconstrained. "
-            "'GR2': years 2015-2030, pop only, constrained only, no UN adjustment."
+            "'GR2': years 2015-2030, pop & age_structures (including under_18), "
+            "constrained only, no UN adjustment."
         ),
     )
     project: Literal["pop", "age_structures", "degree_of_urbanization"] = Field(...)
@@ -1224,11 +1234,15 @@ class WPPopulationConfig(BaseHandlerConfig):
         output_dir = self.get_data_unit_path(unit).parent
         if not self.data_store.is_dir(str(output_dir)):
             return []
-        return [
+        return sorted(
             Path(f)
             for f in self.data_store.list_files(str(output_dir))
             if f.lower().endswith(".tif")
-        ]
+            and (
+                not Path(f).parent.name
+                or Path(f).parent.name == output_dir.name
+            )
+        )
 
     # ── Search key ────────────────────────────────────────────────────────────
 

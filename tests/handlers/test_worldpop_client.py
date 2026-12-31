@@ -163,6 +163,22 @@ class TestGetDatasets:
         with pytest.raises(ValueError, match="max_attempts"):
             WorldPopRestClient(max_attempts=0)
 
+    def test_default_init_does_not_warn_or_expose_stats_url(self):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            client = WorldPopRestClient()
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert not hasattr(client, "stats_url")
+
+    def test_passing_stats_url_emits_deprecation_warning(self):
+        with pytest.warns(DeprecationWarning, match="stats_url"):
+            client = WorldPopRestClient(
+                stats_url="https://api.worldpop.org/v1/services/stats"
+            )
+        assert not hasattr(client, "stats_url")
+
 
 def _config(client):
     config = WPPopulationConfig(
