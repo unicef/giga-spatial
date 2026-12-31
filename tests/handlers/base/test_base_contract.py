@@ -9,6 +9,7 @@ Run with:
     pytest tests/handlers/base -v
 """
 
+import logging
 from pathlib import Path
 
 import geopandas as gpd
@@ -16,6 +17,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import rasterio
+import requests
 from rasterio.transform import from_bounds
 from shapely.geometry import Point, box
 
@@ -355,6 +357,203 @@ def test_download_data_units_flattens_lists_and_drops_none(handler):
     handler.downloader.download_data_unit = lambda unit, options: next(results)
 
     assert handler.downloader.download_data_units(["x", "y", "z"]) == ["a", "b", "c"]
+
+
+def _http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    response.url = "https://example.test/unit"
+    return requests.HTTPError(f"{status} error", response=response)
+
+
+@pytest.fixture
+def retry_sleeps(monkeypatch):
+    slept = []
+    monkeypatch.setattr(
+        "gigaspatial.handlers.base.downloader.time.sleep", slept.append
+    )
+    return slept
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda: requests.ConnectionError("Remote end closed connection"),
+        lambda: requests.Timeout("read timed out"),
+        lambda: requests.exceptions.ChunkedEncodingError("truncated"),
+        lambda: _http_error(429),
+        lambda: _http_error(500),
+        lambda: _http_error(502),
+        lambda: _http_error(503),
+        lambda: _http_error(504),
+    ],
+)
+def test_transient_download_error_is_retried_and_succeeds(
+    tmp_path, retry_sleeps, caplog, make_error
+):
+    handler = FakeHandler(base_path=tmp_path / "fake", n_workers=2)
+    download = handler.downloader.download_data_unit
+    attempts = {"t00": 0, "t10": 0}
+
+    def _flaky(unit, options):
+        attempts[unit] += 1
+        if unit == "t00" and attempts[unit] == 1:
+            raise make_error()
+        return download(unit, options)
+
+    handler.downloader.download_data_unit = _flaky
+
+    with caplog.at_level(logging.WARNING, logger=handler.downloader.logger.name):
+        assert handler.ensure_data_available(WIDE_AOI) is True
+
+    assert attempts == {"t00": 2, "t10": 1}
+    assert stored(handler, "t00") and stored(handler, "t10")
+    assert len(retry_sleeps) == 1 and retry_sleeps[0] > 0
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(warnings) == 1
+    assert errors == []
+
+
+def test_persistent_transient_error_retries_twice_and_reports_failure(
+    tmp_path, retry_sleeps, caplog
+):
+    handler = FakeHandler(base_path=tmp_path / "fake", n_workers=2)
+    download = handler.downloader.download_data_unit
+    attempts = {"t00": 0, "t10": 0}
+
+    def _always_drops(unit, options):
+        attempts[unit] += 1
+        if unit == "t00":
+            raise requests.ConnectionError("Remote end closed connection")
+        return download(unit, options)
+
+    handler.downloader.download_data_unit = _always_drops
+
+    with caplog.at_level(logging.WARNING, logger=handler.downloader.logger.name):
+        assert handler.ensure_data_available(WIDE_AOI) is False
+
+    assert attempts == {"t00": 3, "t10": 1}
+    assert not stored(handler, "t00")
+    assert stored(handler, "t10")
+    assert len(retry_sleeps) == 2 and retry_sleeps[1] > retry_sleeps[0] > 0
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(warnings) == 2
+    assert any("t00" in r.message for r in errors)
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda: _http_error(404),
+        lambda: _http_error(403),
+        lambda: requests.HTTPError("no response", response=None),
+        lambda: ValueError("corrupt payload"),
+        lambda: ConnectionError("builtin connection error"),
+    ],
+)
+def test_non_transient_download_error_is_not_retried(
+    tmp_path, retry_sleeps, caplog, make_error
+):
+    handler = FakeHandler(base_path=tmp_path / "fake", n_workers=2)
+    download = handler.downloader.download_data_unit
+    attempts = {"t00": 0, "t10": 0}
+
+    def _fail_permanent(unit, options):
+        attempts[unit] += 1
+        if unit == "t00":
+            raise make_error()
+        return download(unit, options)
+
+    handler.downloader.download_data_unit = _fail_permanent
+
+    with caplog.at_level(logging.WARNING, logger=handler.downloader.logger.name):
+        assert handler.ensure_data_available(WIDE_AOI) is False
+
+    assert attempts == {"t00": 1, "t10": 1}
+    assert not stored(handler, "t00")
+    assert stored(handler, "t10")
+    assert retry_sleeps == []
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == []
+
+
+def test_retry_stops_if_subsequent_error_is_non_transient(tmp_path, retry_sleeps):
+    handler = FakeHandler(base_path=tmp_path / "fake", n_workers=1)
+    attempts = 0
+
+    def _drop_then_404(unit, options):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise requests.ConnectionError("connection dropped")
+        raise _http_error(404)
+
+    handler.downloader.download_data_unit = _drop_then_404
+
+    assert handler.ensure_data_available(SMALL_AOI) is False
+    assert attempts == 2
+    assert len(retry_sleeps) == 1
+
+
+def test_programming_error_during_retry_still_propagates(tmp_path, retry_sleeps):
+    handler = FakeHandler(base_path=tmp_path / "fake", n_workers=1)
+    attempts = 0
+
+    def _drop_then_type_error(unit, options):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise requests.ConnectionError("connection dropped")
+        raise TypeError("bug in downloader")
+
+    handler.downloader.download_data_unit = _drop_then_type_error
+
+    with pytest.raises(TypeError, match="bug in downloader"):
+        handler.ensure_data_available(SMALL_AOI)
+
+
+def test_retries_run_sequentially_after_parallel_pass(tmp_path, retry_sleeps):
+    import threading
+
+    handler = FakeHandler(base_path=tmp_path / "fake", n_workers=2)
+    download = handler.downloader.download_data_unit
+    both_started = threading.Barrier(2, timeout=5)
+    retry_threads = set()
+    active_retries = 0
+    max_concurrent_retries = 0
+    lock = threading.Lock()
+    attempts = {"t00": 0, "t10": 0}
+    parallel_finished = set()
+
+    def _track(unit, options):
+        nonlocal active_retries, max_concurrent_retries
+        with lock:
+            attempts[unit] += 1
+            attempt = attempts[unit]
+        if attempt == 1:
+            both_started.wait()
+            with lock:
+                parallel_finished.add(unit)
+            raise requests.ConnectionError("dropped")
+        with lock:
+            assert parallel_finished == {"t00", "t10"}
+            active_retries += 1
+            max_concurrent_retries = max(max_concurrent_retries, active_retries)
+            retry_threads.add(threading.current_thread().ident)
+        try:
+            return download(unit, options)
+        finally:
+            with lock:
+                active_retries -= 1
+
+    handler.downloader.download_data_unit = _track
+
+    assert handler.ensure_data_available(WIDE_AOI) is True
+    assert max_concurrent_retries == 1
+    assert len(retry_threads) == 1
+    assert stored(handler, "t00") and stored(handler, "t10")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

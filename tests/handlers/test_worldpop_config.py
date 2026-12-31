@@ -757,3 +757,64 @@ def test_documented_under_18_and_school_age_handler_configs(tmp_path):
     assert school_age.config.year == 2020
     assert school_age.config.constrained is False
     assert school_age.config.dataset_category == "sapya1km"
+
+
+def test_gr2_release_field_description_mentions_age_structures():
+    from gigaspatial.handlers.worldpop import WPPopulationConfig
+
+    desc = WPPopulationConfig.__pydantic_fields__["release"].description
+    assert desc is not None
+    assert "pop only" not in desc
+    assert "age_structures" in desc
+
+
+def test_extracted_tifs_are_sorted_and_ignore_subdirectory_files(tmp_path):
+    from gigaspatial.core.io.local_data_store import LocalDataStore
+    from gigaspatial.handlers.worldpop import WPPopulationConfig, WPResolveOptions
+
+    class _RecursiveListStore(LocalDataStore):
+        def list_files(self, path: str):
+            full_path = self._resolve_path(path)
+            return [
+                str(f.relative_to(self.base_path))
+                for f in full_path.rglob("*")
+                if f.is_file()
+            ]
+
+    store = _RecursiveListStore(base_path=tmp_path)
+    config = WPPopulationConfig(
+        release="GR2",
+        project="age_structures",
+        year=2025,
+        resolution=100,
+        un_adjusted=False,
+        constrained=True,
+        school_age=False,
+        under_18=True,
+        base_path=tmp_path / "worldpop",
+        data_store=store,
+    )
+
+    zip_url = (
+        "https://data.worldpop.org/GIS/AgeSex_structures/Global_2015_2030/"
+        "R2025A/2025/SMR/v1/100m/smr_u18_2025.zip"
+    )
+    nested_tif_url = (
+        "https://data.worldpop.org/GIS/AgeSex_structures/Global_2015_2030/"
+        "R2025A/2025/SMR/v1/100m/constrained/SMR_T_Under_18_2025.tif"
+    )
+    store.write_file(str(config.get_data_unit_path(nested_tif_url)), b"tif")
+
+    assert config.get_stored_paths(zip_url) == []
+    assert config.is_unit_available(zip_url, []) is False
+
+    output_dir = config.get_data_unit_path(zip_url).parent
+    for name in ("SMR_M_Under_18_2025.tif", "SMR_F_Under_18_2025.tif"):
+        store.write_file(str(output_dir / name), b"tif")
+
+    stored = config.get_stored_paths(zip_url, WPResolveOptions(sex=["F", "M"]))
+    assert [Path(p).name for p in stored] == [
+        "SMR_F_Under_18_2025.tif",
+        "SMR_M_Under_18_2025.tif",
+    ]
+    assert config.is_unit_available(zip_url, stored) is True

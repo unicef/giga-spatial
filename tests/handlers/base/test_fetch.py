@@ -140,6 +140,30 @@ def test_extract_zip_raises_for_a_non_zip_body(respond, tmp_path):
         fetch.extract_zip_to_store("https://x/a.zip", tmp_path, LocalDataStore())
 
 
+def test_extract_zip_removes_already_extracted_members_on_failure(respond, tmp_path):
+    respond(_Response(chunks=[_zip(**{"a.tif": b"A", "b.tif": b"B"})]))
+    store = LocalDataStore(base_path=tmp_path)
+    out = tmp_path / "out"
+    original_write = store.write_file
+    calls = 0
+
+    def _fail_on_second(path, data, encoding=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            original_write(path, b"partial")
+            raise OSError("disk full")
+        return original_write(path, data, encoding=encoding)
+
+    store.write_file = _fail_on_second
+
+    with pytest.raises(OSError, match="disk full"):
+        fetch.extract_zip_to_store("https://x/a.zip", out, store, r".*\.tif$")
+
+    assert not (out / "a.tif").exists()
+    assert not (out / "b.tif").exists()
+
+
 def test_tiles_intersecting_reprojects_the_geometry_to_the_grid():
     tiles = gpd.GeoDataFrame(
         {"tile_id": ["a", "b"]},

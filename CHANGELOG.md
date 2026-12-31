@@ -24,6 +24,8 @@ All notable changes to this project will be documented in this file.
 
 -   `aggregate_points_to_zones` now indexes the points and queries with the zone polygons for `"intersects"` and other invertible predicates, instead of calling `gpd.sjoin(points, zones)` which tested each point against unprepared polygons. On 200,000 points against a 20,000-vertex polygon with `"intersects"`, runtime drops from 11.9 s to 0.25 s; on 1,000,000 points against 27,077 H3 cells it stays around 0.62 s. Output values, dtypes, row order, and the `"within"` and unmapped predicate paths are unchanged.
 
+-   `WorldPopRestClient` deprecates the unused `stats_url` argument (which pointed to the retired WorldPop v1 stats endpoint) and removes the `stats_url` attribute. Passing `stats_url` still works for one release and emits a `DeprecationWarning`.
+
 ### Fixed
 
 -   `read_kmz` no longer loads every layer when the requested `layer` is missing from a KML file. It skips that file, and raises `ValueError` if no KML in the archive has the layer. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
@@ -37,6 +39,10 @@ All notable changes to this project will be documented in this file.
 -   `H3Hexagons.from_geometry` now deduplicates H3 cells in order, so multi-part geometries whose parts overlap the same cells no longer make `H3ViewGenerator` fail with a duplicate zone-ID `ValueError`. Bumped the `h3` dependency floor to `>=4.5.1` for upstream `h3-py` fixes on multi-polygon duplicates, empty polygons, closed rings, and antimeridian handling.
 
 -   `PoiViewGenerator.find_nearest_buildings` now masks `nearest_building_distance_m` to `NaN` when the nearest building in the loaded file or tile is farther than `search_radius` (with `find_nearest_globally=False`), matching `building_within_{search_radius}m == False` and the user guide. Global searches (`find_nearest_globally=True`) are unchanged.
+
+-   Fixed the `WPPopulationConfig.release` field description, which still described GR2 as `pop only` instead of covering `pop` and `age_structures` (including `under_18`). `WPPopulationConfig._extracted_tifs` now returns sorted paths and ignores `.tif` files inside child directories on recursive data stores.
+
+-   `BaseHandlerDownloader` now retries data units that fail in the parallel download pass with a transient error (`requests.ConnectionError`, `Timeout`, `ChunkedEncodingError`, or HTTP 429, 500, 502, 503, and 504) up to two more times sequentially with backoff, and logs a warning before each retry instead of immediately failing `ensure_data_available`. Non-transient errors (such as HTTP 404) are not retried. `extract_zip_to_store` also removes any members already written if zip extraction fails midway.
 
 ### Security
 
