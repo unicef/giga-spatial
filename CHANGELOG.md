@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
--   Local MCP server, installed with `pip install "giga-spatial[mcp]"`. An MCP client can count population or buildings in an area, including a single administrative boundary, enrich points, route over roads, and check radio links. It works offline on datasets downloaded with `python -m gigaspatial.mcp fetch`.
+-   Local MCP server, installed with `pip install "giga-spatial[mcp]"`. An MCP client can count population or buildings in an area, including a single administrative boundary, enrich points, route over roads, and check radio links. It works offline on datasets downloaded with `python -m gigaspatial.mcp fetch`. When a tool rejects a value the user chose, its error hint tells the client to explain why and ask before changing it.
 
 -   An agent skill ships inside the package at `gigaspatial/skills/gigaspatial/SKILL.md`. It helps coding agents write GigaSpatial code for grids and population, points and buildings, road networks, and radio links.
 

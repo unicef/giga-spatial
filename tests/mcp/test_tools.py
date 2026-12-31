@@ -710,6 +710,12 @@ def test_build_h3_view_refuses_out_of_coverage_and_invalid_inputs_without_artifa
                 metrics=["population"],
             )
         assert exc_info.value.code == "invalid_argument"
+        assert exc_info.value.message == "h3_resolution must be an integer between 4 and 9"
+        assert exc_info.value.hint == (
+            "The requested H3 resolution is not available. If the user chose it, "
+            "tell them and ask instead of using the nearest one. Supported resolutions "
+            "are 4 to 9 (6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2)."
+        )
 
 
 # ----- enrich_points tests
@@ -2043,6 +2049,13 @@ def test_analyze_road_network_argument_and_artifact_validation(
             max_distance_km=5.0,
         )
     assert exc1.value.code == "invalid_argument"
+    assert exc1.value.message == "max_distance_km can only be used with minimise='distance'"
+    assert exc1.value.hint == (
+        "max_distance_km cannot be combined with minimise='travel_time'. "
+        "Switching minimise changes the question, so tell the user and ask first. "
+        "Valid combinations are max_travel_time_min with minimise='travel_time', "
+        "or max_distance_km with minimise='distance'."
+    )
 
     with pytest.raises(McpToolError) as exc2:
         run_analyze_road_network(
@@ -2054,6 +2067,13 @@ def test_analyze_road_network_argument_and_artifact_validation(
             max_travel_time_min=15.0,
         )
     assert exc2.value.code == "invalid_argument"
+    assert exc2.value.message == "max_travel_time_min can only be used with minimise='travel_time'"
+    assert exc2.value.hint == (
+        "max_travel_time_min cannot be combined with minimise='distance'. "
+        "Switching minimise changes the question, so tell the user and ask first. "
+        "Valid combinations are max_distance_km with minimise='distance', "
+        "or max_travel_time_min with minimise='travel_time'."
+    )
 
     # Bad parameter values / bounds
     for bad_kwargs in (
@@ -2457,7 +2477,7 @@ def test_evaluate_rf_link_refusals_happen_before_loading_elevation(
     assert both_out.value.code == "out_of_coverage"
     assert "2 endpoints" in str(both_out.value)
 
-    # 3. P.1812 frequency > 6,000 MHz -> invalid_argument suggesting itu_p526
+    # 3. P.1812 frequency > 6,000 MHz -> invalid_argument asking before switching to itu_p526
     with pytest.raises(McpToolError) as freq_exc:
         run_evaluate_rf_link(
             ws,
@@ -2467,10 +2487,14 @@ def test_evaluate_rf_link_refusals_happen_before_loading_elevation(
             propagation_model="p1812",
         )
     assert freq_exc.value.code == "invalid_argument"
-    assert "6,000" in str(freq_exc.value) or "6000" in str(freq_exc.value)
-    assert freq_exc.value.hint is not None and "itu_p526" in freq_exc.value.hint
+    assert freq_exc.value.message == "propagation_model='p1812' accepts 30 to 6,000 MHz only (got 6500 MHz)"
+    assert freq_exc.value.hint == (
+        "P.1812 cannot be used at this frequency. If the user chose P.1812, "
+        "tell them and ask before switching models. propagation_model='itu_p526' "
+        "covers frequencies above 6,000 MHz."
+    )
 
-    # 4. P.1812 latitude outside [-80, 80] -> invalid_argument suggesting itu_p526
+    # 4. P.1812 latitude outside [-80, 80] -> invalid_argument asking before switching to itu_p526
     with pytest.raises(McpToolError) as lat_exc:
         run_evaluate_rf_link(
             ws,
@@ -2480,7 +2504,12 @@ def test_evaluate_rf_link_refusals_happen_before_loading_elevation(
             propagation_model="p1812",
         )
     assert lat_exc.value.code == "invalid_argument"
-    assert lat_exc.value.hint is not None and "itu_p526" in lat_exc.value.hint
+    assert lat_exc.value.message == "propagation_model='p1812' requires endpoint latitudes within [-80, 80] degrees"
+    assert lat_exc.value.hint == (
+        "P.1812 cannot be used at latitudes beyond 80 degrees. If the user chose P.1812, "
+        "tell them and ask before switching models. propagation_model='itu_p526' "
+        "covers latitudes beyond 80 degrees."
+    )
 
     # 5. Coincident endpoints -> invalid_argument
     with pytest.raises(McpToolError) as zero_exc:

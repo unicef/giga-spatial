@@ -662,7 +662,9 @@ def _select_boundary(
         raise McpToolError(
             "invalid_argument",
             f"Dataset '{dataset.dataset_id}' has no named boundaries",
-            "Omit boundary_name to use the whole dataset.",
+            "The area cannot be selected by name in this dataset. Tell the user and ask "
+            "before changing the area, or pick a dataset with named boundaries from "
+            "list_catalog(kind='boundary').",
         )
 
     matches = index.find(boundary_name)
@@ -732,7 +734,9 @@ def run_build_h3_view(
         raise McpToolError(
             "invalid_argument",
             f"h3_resolution must be an integer between {_MIN_H3_RESOLUTION} and {_MAX_H3_RESOLUTION}",
-            "Choose a resolution from 4 to 9 (6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2).",
+            "The requested H3 resolution is not available. If the user chose it, "
+            "tell them and ask instead of using the nearest one. Supported resolutions "
+            "are 4 to 9 (6 is 36 km2, 7 is 5 km2, 8 is 0.7 km2, 9 is 0.1 km2).",
         )
 
     metric_list = list(metrics)
@@ -770,7 +774,9 @@ def run_build_h3_view(
             raise McpToolError(
                 "invalid_argument",
                 "boundary_name works only with a boundary dataset",
-                "Omit boundary_name to use the whole zones artifact.",
+                "The area cannot be selected by name in a zones artifact. Tell the user and ask "
+                "before changing the area, or pick a dataset with named boundaries from "
+                "list_catalog(kind='boundary').",
             )
 
     boundary_dataset: Optional[LoadedDataset] = None
@@ -1637,7 +1643,10 @@ def run_analyze_road_network(
             raise McpToolError(
                 "invalid_argument",
                 "max_distance_km can only be used with minimise='distance'",
-                "Use max_travel_time_min with minimise='travel_time', or set minimise='distance'.",
+                "max_distance_km cannot be combined with minimise='travel_time'. "
+                "Switching minimise changes the question, so tell the user and ask first. "
+                "Valid combinations are max_travel_time_min with minimise='travel_time', "
+                "or max_distance_km with minimise='distance'.",
             )
         resolved_max_distance_km = _validate_positive_bound(
             max_distance_km,
@@ -1652,7 +1661,10 @@ def run_analyze_road_network(
             raise McpToolError(
                 "invalid_argument",
                 "max_travel_time_min can only be used with minimise='travel_time'",
-                "Use max_distance_km with minimise='distance', or set minimise='travel_time'.",
+                "max_travel_time_min cannot be combined with minimise='distance'. "
+                "Switching minimise changes the question, so tell the user and ask first. "
+                "Valid combinations are max_distance_km with minimise='distance', "
+                "or max_travel_time_min with minimise='travel_time'.",
             )
         resolved_max_travel_time_min = _validate_positive_bound(
             max_travel_time_min,
@@ -2228,8 +2240,9 @@ def run_evaluate_rf_link(
             raise McpToolError(
                 "invalid_argument",
                 f"propagation_model='p1812' accepts 30 to 6,000 MHz only (got {freq_mhz:g} MHz)",
-                "Use propagation_model='itu_p526' for frequencies above 6,000 MHz, "
-                "or choose a frequency up to 6,000 MHz.",
+                "P.1812 cannot be used at this frequency. If the user chose P.1812, "
+                "tell them and ask before switching models. propagation_model='itu_p526' "
+                "covers frequencies above 6,000 MHz.",
             )
         if not (-_P1812_MAX_LAT_DEG <= tx_lat_val <= _P1812_MAX_LAT_DEG) or not (
             -_P1812_MAX_LAT_DEG <= rx_lat_val <= _P1812_MAX_LAT_DEG
@@ -2237,7 +2250,9 @@ def run_evaluate_rf_link(
             raise McpToolError(
                 "invalid_argument",
                 "propagation_model='p1812' requires endpoint latitudes within [-80, 80] degrees",
-                "Use propagation_model='itu_p526' for latitudes beyond 80 degrees.",
+                "P.1812 cannot be used at latitudes beyond 80 degrees. If the user chose P.1812, "
+                "tell them and ask before switching models. propagation_model='itu_p526' "
+                "covers latitudes beyond 80 degrees.",
             )
 
     # Check elevation polygon coverage for both ends BEFORE opening SRTM files.

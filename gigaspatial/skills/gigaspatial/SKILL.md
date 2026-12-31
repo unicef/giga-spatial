@@ -31,6 +31,7 @@ Read the one that matches the task before writing code.
 6. Use metres for every radius and distance. WorldPop and GHSL population rasters hold people per pixel, so pass `stat="sum"` to `map_rasters()`, which averages by default.
 7. Check coverage before trusting a 0 or a NaN. A count is 0 both where there is nothing and where the dataset has no data. A raster value is NaN on nodata and outside the raster.
 8. Name the dataset by its year and resolution in code and in results, such as "WorldPop 2025, 100 m". The defaults can change between releases.
+9. If GigaSpatial or one of its tools rejects a value the user chose, such as a dataset, year, resolution or model, tell them why and ask before changing it.
 
 Each `map_*` method adds its columns to the generator's view and returns a copy of it. A column that already exists raises `ValueError`. Pass `overwrite=True` to replace it or, where the method has one, a different `output_column`.
 
