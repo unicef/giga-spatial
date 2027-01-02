@@ -393,9 +393,11 @@ def add_spatial_jitter(
         np.random.seed(seed)
 
     try:
-        # Find duplicated coordinates
-        duplicate_mask = df_work.duplicated(subset=columns, keep=False)
-        n_duplicates = duplicate_mask.sum()
+        # Exclude rows with NaN coordinates since NaN + jitter stays NaN
+        valid_mask = df_work[columns].notna().all(axis=1)
+        # Find duplicated coordinates among valid rows
+        duplicate_mask = valid_mask & df_work.duplicated(subset=columns, keep=False)
+        n_duplicates = int(duplicate_mask.sum())
 
         if n_duplicates > 0:
             # Add jitter to each column separately
@@ -407,14 +409,14 @@ def add_spatial_jitter(
                 )
                 df_work.loc[duplicate_mask, col] += jitter
 
-            # Validate results (ensure no remaining duplicates)
-            if df_work.duplicated(subset=columns, keep=False).any():
-                # If duplicates remain, recursively add more jitter
+            # Validate results (ensure no remaining valid duplicates)
+            if (valid_mask & df_work.duplicated(subset=columns, keep=False)).any():
+                # If duplicates remain, recursively add more jitter without resetting the seed
                 df_work = add_spatial_jitter(
                     df_work,
                     columns=columns,
                     amount={col: amt * 2 for col, amt in jitter_amounts.items()},
-                    seed=seed,
+                    seed=None,
                     copy=False,
                 )
 
