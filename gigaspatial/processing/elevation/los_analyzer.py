@@ -917,8 +917,11 @@ class LOSAnalyzer:
         profile["clearance_worst_case_m"] = clearance_worst
 
         # Visual LOS relies purely on the median clearance > 0
-        # We slice [1:-1] to ignore the exact TX and RX mast locations
-        is_visual_los = bool((clearance_median[1:-1] >= 0.0).all())
+        # We slice [1:-1] to ignore the exact TX and RX mast locations when interior points exist
+        has_interior = len(profile) > 2
+        inner = slice(1, -1) if has_interior else slice(None)
+        idx_offset = 1 if has_interior else 0
+        is_visual_los = bool((clearance_median[inner] >= 0.0).all())
 
         # 7. Optional RF Fresnel Analysis
         wavelength_m: Optional[float] = None
@@ -943,30 +946,30 @@ class LOSAnalyzer:
             profile["fresnel_margin_median_m"] = margin_median
             profile["fresnel_margin_worst_case_m"] = margin_worst
 
-            # Calculate pass/fail using the internal span [1:-1]
-            passes_median = bool((margin_median[1:-1] >= 0.0).all())
-            passes_worst = bool((margin_worst[1:-1] >= 0.0).all())
+            # Calculate pass/fail using the internal span [1:-1] when interior points exist
+            passes_median = bool((margin_median[inner] >= 0.0).all())
+            passes_worst = bool((margin_worst[inner] >= 0.0).all())
 
             # Bottleneck identification
-            min_margin_median = float(np.min(margin_median[1:-1]))
-            min_margin_worst = float(np.min(margin_worst[1:-1]))
+            min_margin_median = float(np.min(margin_median[inner]))
+            min_margin_worst = float(np.min(margin_worst[inner]))
 
-            # np.argmin on [1:-1] shifts index by -1, add 1 to map back to original array
-            bottleneck_idx_median = int(np.argmin(margin_median[1:-1])) + 1
-            bottleneck_idx_worst = int(np.argmin(margin_worst[1:-1])) + 1
+            # Map argmin index back to original array
+            bottleneck_idx_median = int(np.argmin(margin_median[inner])) + idx_offset
+            bottleneck_idx_worst = int(np.argmin(margin_worst[inner])) + idx_offset
 
-            obstruction_count_worst = int((margin_worst[1:-1] < 0.0).sum())
+            obstruction_count_worst = int((margin_worst[inner] < 0.0).sum())
 
         else:
             passes_median = None
             passes_worst = None
-            min_margin_median = float(np.min(clearance_median[1:-1]))
-            min_margin_worst = float(np.min(clearance_worst[1:-1]))
+            min_margin_median = float(np.min(clearance_median[inner]))
+            min_margin_worst = float(np.min(clearance_worst[inner]))
 
-            bottleneck_idx_median = int(np.argmin(clearance_median[1:-1])) + 1
-            bottleneck_idx_worst = int(np.argmin(clearance_worst[1:-1])) + 1
+            bottleneck_idx_median = int(np.argmin(clearance_median[inner])) + idx_offset
+            bottleneck_idx_worst = int(np.argmin(clearance_worst[inner])) + idx_offset
 
-            obstruction_count_worst = int((clearance_worst[1:-1] < 0.0).sum())
+            obstruction_count_worst = int((clearance_worst[inner] < 0.0).sum())
 
         # Extract bottleneck distances
         bottleneck_dist_median_km = float(distances_km[bottleneck_idx_median])
