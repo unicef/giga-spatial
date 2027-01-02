@@ -525,6 +525,36 @@ def test_map_points_within_polygons_does_not_mutate_input():
     assert result.crs == original_crs
 
 
+def test_map_points_within_polygons_uses_row_positions_for_duplicate_labels():
+    polygons = _make_zones()
+    polygons.loc[1, "geometry"] = Polygon([(0, 0), (0, 2), (2, 2), (2, 0)])
+    points = gpd.GeoDataFrame(
+        {"pid": ["inside_both", "outside", "boundary"]},
+        geometry=[Point(0.5, 0.5), Point(3, 3), Point(0, 0.5)],
+        index=["a", "a", "b"],
+        crs=polygons.crs,
+    )
+    original = points.copy()
+
+    result = map_points_within_polygons(points, polygons)
+
+    assert result["is_within"].tolist() == [True, False, False]
+    assert result.drop(columns="is_within").equals(original)
+    assert result.crs == original.crs
+    assert points.equals(original)
+
+
+def test_map_points_within_polygons_empty_points():
+    polygons = _make_zones()
+    points = gpd.GeoDataFrame(geometry=[], crs=polygons.crs)
+
+    result = map_points_within_polygons(points, polygons)
+
+    assert result.empty
+    assert result["is_within"].dtype == bool
+    assert result.crs == points.crs
+
+
 class _FakeAdminBoundaries:
     def __init__(self, gdf: gpd.GeoDataFrame):
         self._gdf = gdf
