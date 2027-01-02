@@ -147,7 +147,11 @@ def detect_coordinate_columns(
     def find_matching_columns(columns, pattern, case_sensitive) -> List:
         """Find columns matching the pattern."""
         flags = 0 if case_sensitive else re.IGNORECASE
-        return [col for col in columns if re.search(pattern, col, flags=flags)]
+        return [
+            col
+            for col in columns
+            if isinstance(col, str) and re.search(pattern, col, flags=flags)
+        ]
 
     try:
         # Create patterns

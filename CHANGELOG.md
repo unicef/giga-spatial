@@ -28,6 +28,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   `detect_coordinate_columns` now skips non-string column names (such as integers or tuples) instead of failing with `RuntimeError`. ([#158](https://github.com/unicef/giga-spatial/issues/158))
+
 -   `read_kmz` no longer loads every layer when the requested `layer` is missing from a KML file. It skips that file, and raises `ValueError` if no KML in the archive has the layer. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
 
 -   `detect_coordinate_columns` now ignores columns that match both latitude and longitude keywords, such as `lat-lon`. They used to stay in the list of longitude candidates. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
