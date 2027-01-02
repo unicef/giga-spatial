@@ -42,7 +42,7 @@ These helpers take a DataFrame or a GeoDataFrame:
 - `buffer_geodataframe` buffers geometries in meters
 - `aggregate_points_to_zones` and `aggregate_polygons_to_zones` summarize features onto zones
 - `calculate_distance` returns the distance between two latitude/longitude pairs
-- `map_points_within_polygons` finds which polygon contains each point
+- `map_points_within_polygons` marks each point strictly inside any polygon, even when index labels repeat
 
 ```python
 import pandas as pd

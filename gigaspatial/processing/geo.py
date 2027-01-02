@@ -539,7 +539,8 @@ def map_points_within_polygons(base_points_gdf, polygon_gdf):
 
     Returns:
         A new GeoDataFrame copied from `base_points_gdf` with an additional
-        `is_within` boolean column.
+        `is_within` boolean column. Each row is evaluated independently,
+        even when points share an index label.
 
     Raises:
         ValueError: If geometries are invalid or match is impossible (CRS mismatch).
@@ -557,15 +558,11 @@ def map_points_within_polygons(base_points_gdf, polygon_gdf):
 
     result = base_points_gdf.copy()
 
-    # Perform spatial join to check if points fall within any polygon
-    joined_gdf = gpd.sjoin(
-        result, polygon_gdf[["geometry"]], how="left", predicate="within"
-    )
-
-    # Add `is_within` column to the copied GeoDataFrame
-    result["is_within"] = result.index.isin(
-        set(joined_gdf.index[~joined_gdf.index_right.isna()])
-    )
+    # Query by position because different points can share an index label.
+    point_idx, _ = polygon_gdf.sindex.query(result.geometry, predicate="within")
+    is_within = np.zeros(len(result), dtype=bool)
+    is_within[point_idx] = True
+    result["is_within"] = is_within
 
     return result
 
