@@ -32,6 +32,8 @@ All notable changes to this project will be documented in this file.
 
 -   `detect_coordinate_columns` now ignores columns that match both latitude and longitude keywords, such as `lat-lon`. They used to stay in the list of longitude candidates. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
 
+-   `aggregate_points_to_zones` and `aggregate_polygons_to_zones` now leave sums missing for unmatched zones with categorical IDs on pandas 2, consistent with pandas 3. Counts still default to zero.
+
 -   `GoogleMSBuildingsHandler.load_centroids` now decodes GeoArrow-encoded GeoParquet geometry columns (in addition to WKB binary), handles empty Parquet files, and falls back to returning centroids in memory with a warning when writing `*_centroids.npz` fails with `PermissionError` or `OSError` (for example in a read-only data directory). `GoogleMSBuildingsEngine.count_buildings_in_zones` and `GoogleMSBuildingsEngine.nearest_buildings_to_pois` now raise `RuntimeError` with the failing file path when `load_centroids` fails instead of silently returning zero counts or `inf` distances.
 
 -   H3, S2 and Mercator grid filters now retain matching cells when given an iterator or generator. ([#134](https://github.com/unicef/giga-spatial/pull/134), thanks @AndreLBGit)
