@@ -852,9 +852,9 @@ def annotate_with_admin_regions(
     shared border or overlapping boundary), ties are resolved deterministically
     by sorting candidate matches ascending by
     ``(admin1_id<suffix>, admin2_id<suffix>)`` with missing IDs sorted last and
-    keeping the first match. Pre-existing ``admin1_id<suffix>`` or
-    ``admin2_id<suffix>`` columns on the input are dropped from the working copy
-    with a warning before the spatial join.
+    keeping the first match. For non-empty inputs, pre-existing ``admin1``,
+    ``admin2``, ``admin1_id<suffix>`` and ``admin2_id<suffix>`` columns are dropped
+    from the working copy with a warning before the spatial join.
 
     Args:
         gdf: GeoDataFrame containing points to annotate.
@@ -945,10 +945,11 @@ def annotate_with_admin_regions(
         LOGGER.info(f"Reprojecting from {work_gdf.crs} to EPSG:4326")
         work_gdf = work_gdf.to_crs(epsg=4326)
 
-    # Drop pre-existing admin ID columns on the working copy so sjoin does not
-    # suffix them into _left/_right and break tie-breaking.
+    # Avoid _left/_right suffixes on region names and IDs used for tie-breaking.
     existing_admin_cols = [
-        col for col in (admin1_id_col, admin2_id_col) if col in work_gdf.columns
+        col
+        for col in (admin1_id_col, admin2_id_col, "admin1", "admin2")
+        if col in work_gdf.columns
     ]
     if existing_admin_cols:
         LOGGER.warning(

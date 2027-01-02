@@ -28,6 +28,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+-   `annotate_with_admin_regions` now replaces existing `admin1` and `admin2` values when annotating non-empty data again, avoiding duplicate `_left` and `_right` columns.
+
 -   `read_kmz` no longer loads every layer when the requested `layer` is missing from a KML file. It skips that file, and raises `ValueError` if no KML in the archive has the layer. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
 
 -   `detect_coordinate_columns` now ignores columns that match both latitude and longitude keywords, such as `lat-lon`. They used to stay in the list of longitude candidates. ([#149](https://github.com/unicef/giga-spatial/pull/149), thanks @edengilbertus)
