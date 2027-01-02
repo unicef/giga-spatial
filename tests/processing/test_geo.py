@@ -934,6 +934,31 @@ def test_detect_coordinate_columns_excludes_ambiguous_columns_from_both():
         detect_coordinate_columns(ambiguous_only)
 
 
+def test_detect_coordinate_columns_skips_non_string_columns():
+    from gigaspatial.processing.geo import detect_coordinate_columns
+
+    df = pd.DataFrame(
+        [[1.0, 2.0, 10, 20]],
+        columns=["lat", "lon", 2025, ("meta", "year")],
+    )
+    assert detect_coordinate_columns(df) == ("lat", "lon")
+
+    custom_df = pd.DataFrame(
+        [[1.0, 2.0, 10, 20]],
+        columns=["Latitude", "Longitude", 2025, ("meta", "year")],
+    )
+    assert detect_coordinate_columns(
+        custom_df,
+        lat_keywords=["Latitude"],
+        lon_keywords=["Longitude"],
+        case_sensitive=True,
+    ) == ("Latitude", "Longitude")
+
+    non_string_only = pd.DataFrame([[1.0, 2.0]], columns=[2025, ("meta", "lat")])
+    with pytest.raises(ValueError, match="No latitude or longitude columns found"):
+        detect_coordinate_columns(non_string_only)
+
+
 def _assert_matches_sjoin(monkeypatch, points, zones, **kwargs):
     """Compare aggregate_points_to_zones against the original gpd.sjoin path."""
     actual = aggregate_points_to_zones(points, zones, **kwargs)
