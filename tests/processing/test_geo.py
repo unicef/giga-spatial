@@ -714,6 +714,51 @@ def test_annotate_with_admin_regions_preexisting_admin_id_with_tie(monkeypatch):
     assert result.loc["row_2", "admin2_id"] == "ADM2_B"
 
 
+@pytest.mark.parametrize("suffix", ["", "_new"])
+@pytest.mark.parametrize("names", [("admin1",), ("admin2",), ("admin1", "admin2")])
+def test_annotate_with_admin_regions_replaces_existing_names(
+    monkeypatch, caplog, suffix, names
+):
+    from gigaspatial.handlers.boundaries import AdminBoundaries
+
+    admin1_gdf, admin2_gdf = _make_admin_fixtures()
+
+    def _fake_create(country_code, admin_level, data_store=None):
+        return _FakeAdminBoundaries(admin1_gdf if admin_level == 1 else admin2_gdf)
+
+    monkeypatch.setattr(AdminBoundaries, "create", staticmethod(_fake_create))
+    points = gpd.GeoDataFrame(
+        {name: ["old value"] * 2 for name in names},
+        geometry=[Point(0.5, 1), Point(3, 3)],
+        crs="EPSG:4326",
+    )
+    original = points.copy()
+
+    with caplog.at_level(logging.WARNING, logger=geo_module.LOGGER.name):
+        result = annotate_with_admin_regions(points, "RWA", admin_id_column_suffix=suffix)
+
+    assert points.equals(original)
+    columns = ["admin1", "admin2", f"admin1_id{suffix}", f"admin2_id{suffix}"]
+    assert set(result.columns) == {"geometry", *columns}
+    assert result.loc[0, columns].tolist() == [
+        "Region B",
+        "District B",
+        "ADM1_B",
+        "ADM2_B",
+    ]
+    assert result.loc[1, columns].isna().all()
+    assert any(
+        record.levelno == logging.WARNING
+        and all(name in record.message for name in names)
+        for record in caplog.records
+    )
+
+    snapshot = result.copy()
+    repeated = annotate_with_admin_regions(result, "RWA", admin_id_column_suffix=suffix)
+    assert result.equals(snapshot)
+    assert repeated.equals(snapshot)
+
+
 def test_buffer_geodataframe_high_latitude_matches_utm_not_web_mercator():
     oslo = gpd.GeoDataFrame(geometry=[Point(10.7522, 59.9139)], crs="EPSG:4326")
     radius_m = 1000.0
