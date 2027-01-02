@@ -37,6 +37,53 @@ def _make_zones() -> gpd.GeoDataFrame:
     )
 
 
+@pytest.mark.parametrize("predicate", ["within", "intersects"])
+def test_point_totals_with_categorical_zone_ids(predicate):
+    zones = _make_zones()
+    zones["zone_id"] = zones["zone_id"].astype("category")
+    points = gpd.GeoDataFrame(
+        {"value": [0.0], "samples": [1]}, geometry=[Point(0.5, 0.5)], crs=zones.crs
+    )
+
+    result = aggregate_points_to_zones(
+        points,
+        zones,
+        value_columns=["value", "samples"],
+        aggregation={"value": "sum", "samples": "count"},
+        point_zone_predicate=predicate,
+    )
+
+    pd.testing.assert_series_equal(result["zone_id"], zones["zone_id"])
+    assert result.loc[0, "value"] == 0
+    assert pd.isna(result.loc[1, "value"])
+    assert result["samples"].tolist() == [1, 0]
+
+    counts = aggregate_points_to_zones(points, zones, point_zone_predicate=predicate)
+    assert counts["point_count"].tolist() == [1, 0]
+
+
+@pytest.mark.parametrize("predicate", ["intersects", "within", "fractional"])
+def test_polygon_totals_with_categorical_zone_ids(predicate):
+    zones = _make_zones()
+    zones["zone_id"] = zones["zone_id"].astype("category")
+    polygons = gpd.GeoDataFrame(
+        {"value": [0.0]},
+        geometry=[Polygon([(0.2, 0.2), (0.2, 0.4), (0.4, 0.4), (0.4, 0.2)])],
+        crs=zones.crs,
+    )
+
+    result = aggregate_polygons_to_zones(
+        polygons, zones, value_columns="value", aggregation="sum", predicate=predicate
+    )
+
+    pd.testing.assert_series_equal(result["zone_id"], zones["zone_id"])
+    assert result.loc[0, "value"] == 0
+    assert pd.isna(result.loc[1, "value"])
+
+    counts = aggregate_polygons_to_zones(polygons, zones, predicate=predicate)
+    assert counts["polygon_count"].tolist() == [1, 0]
+
+
 def test_aggregate_points_to_zones_count_without_value_columns():
     zones = _make_zones()
     pts = gpd.GeoDataFrame(

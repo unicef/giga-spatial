@@ -53,4 +53,6 @@ places = convert_to_geodataframe(points)
 buffered = buffer_geodataframe(places, buffer_distance_meters=500)
 ```
 
+When you aggregate points or polygons, a zone with no matches has a count of zero and a missing sum (`NaN`). A sum of zero can therefore be distinguished from a zone with no matches, even with categorical zone IDs.
+
 `buffer_distance_meters` is the argument name on `buffer_geodataframe`. Check the [processing reference](../api/processing.md) if you call the others.

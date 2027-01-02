@@ -678,7 +678,7 @@ def aggregate_points_to_zones(
     ``point_count`` (with ``output_suffix`` appended). When ``value_columns``
     is provided, counts or aggregates non-null values into each column.
 
-    For zones with no overlapping points:
+    For zones with no overlapping points, including categorical zone IDs:
     - ``"count"`` aggregation fills missing values with ``0``.
     - All other aggregations fill missing values with ``np.nan``.
 
@@ -777,7 +777,7 @@ def aggregate_points_to_zones(
     # --- Aggregation ---
     if "__count" in agg_funcs:
         counts = (
-            joined.groupby(zone_id_column)
+            joined.groupby(zone_id_column, observed=True)
             .size()
             .reset_index(name=f"point_count{output_suffix}")
         )
@@ -790,7 +790,10 @@ def aggregate_points_to_zones(
         if "geometry" in joined.columns:
             joined = joined.drop(columns=["geometry"])
 
-        aggregated = joined.groupby(zone_id_column).agg(agg_funcs).reset_index()
+        # Unobserved categories would give unmatched zones a sum of zero.
+        aggregated = (
+            joined.groupby(zone_id_column, observed=True).agg(agg_funcs).reset_index()
+        )
 
         # Flatten MultiIndex columns produced by some pandas agg paths
         if isinstance(aggregated.columns, pd.MultiIndex):
@@ -1018,6 +1021,9 @@ def aggregate_polygons_to_zones(
     into ``output_column`` or ``f"polygon_count{output_suffix}"`` without
     mutating the input ``polygons`` GeoDataFrame.
 
+    Zones with no matching polygons have a count of zero and a missing sum,
+    including when the zone IDs are categorical.
+
     Under ``predicate="fractional"``, each polygon's values are scaled by the
     share of its area overlapping each zone, so only ``aggregation="sum"`` is
     supported when ``value_columns`` are given (other methods raise
@@ -1237,7 +1243,7 @@ def _count_polygons_per_zone(
             LOGGER.warning("No intersections found during fractional polygon counting")
             return _empty_count_frame(zones, zone_id_column, count_col)
         return (
-            overlayed.groupby(zone_id_column)["__poly_idx"]
+            overlayed.groupby(zone_id_column, observed=True)["__poly_idx"]
             .nunique()
             .reset_index(name=count_col)
         )
@@ -1248,7 +1254,9 @@ def _count_polygons_per_zone(
     if joined.empty:
         LOGGER.warning(f"No {predicate} relationships found during polygon counting")
         return _empty_count_frame(zones, zone_id_column, count_col)
-    return joined.groupby(zone_id_column).size().reset_index(name=count_col)
+    return (
+        joined.groupby(zone_id_column, observed=True).size().reset_index(name=count_col)
+    )
 
 
 def _process_aggregation_methods(aggregation, value_columns):
@@ -1408,7 +1416,9 @@ def _fractional_aggregation(
             gdf_overlayed[col] = gdf_overlayed[col] * gdf_overlayed["area_fraction"]
 
         # Aggregate by zone ID
-        aggregated = gdf_overlayed.groupby(zone_id_column)[value_columns].agg(agg_funcs)
+        aggregated = gdf_overlayed.groupby(zone_id_column, observed=True)[
+            value_columns
+        ].agg(agg_funcs)
 
         # Handle column naming for multi-level index
         aggregated = _handle_multiindex_columns(aggregated)
@@ -1452,7 +1462,9 @@ def _simple_aggregation(
     joined_subset = joined[agg_cols].copy()
 
     # Group by zone ID and aggregate
-    aggregated = joined_subset.groupby(zone_id_column)[value_columns].agg(agg_funcs)
+    aggregated = joined_subset.groupby(zone_id_column, observed=True)[
+        value_columns
+    ].agg(agg_funcs)
 
     # Handle column naming for multi-level index
     aggregated = _handle_multiindex_columns(aggregated)
